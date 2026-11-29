@@ -419,84 +419,130 @@ fn parse_proc_status_ids(status: &str) -> Result<(Vec<u32>, Vec<u32>, u64), Stri
     Ok((uids, gids, cap_eff | cap_prm))
 }
 
-/// Linux `CAP_DAC_OVERRIDE` bit (bit 1 in `CapEff`).
-const CAP_DAC_OVERRIDE: u64 = 1 << 1;
+/// Linux capability bits that allow bypassing cgroup.procs DAC ownership/permissions or
+/// mutating file permissions/credentials to escape a cgroup leaf:
+/// CAP_CHOWN (0), CAP_DAC_OVERRIDE (1), CAP_FOWNER (3), CAP_SETGID (6), CAP_SETUID (7),
+/// CAP_SYS_ADMIN (21).
+const CGROUP_ESCAPE_CAPS: u64 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 6) | (1 << 7) | (1 << 21);
 
-/// Enforces Linux cgroup v2's common-ancestor confinement boundary: to migrate out of leaf `C`
-/// (to `parent(C)`, a sibling, or any ancestor), the kernel requires write permission on
-/// `parent(C)/cgroup.procs`. A non-root process without `CAP_DAC_OVERRIDE` whose UIDs/GIDs cannot
-/// write `parent(C)/cgroup.procs` is kernel-confined to `C` (`EACCES` on any escape attempt).
-fn check_parent_procs_confining(
-    parent_uid: u32,
-    parent_gid: u32,
-    parent_mode: u32,
+/// Enforces Linux cgroup v2's common-ancestor confinement rule on ONE strict ancestor `A` of the
+/// worker's leaf `C`: to migrate out of `C` to any destination `D` outside `C`, the kernel
+/// requires write permission on `LCA(C, D)/cgroup.procs`, and `LCA(C, D)` is always a strict
+/// ancestor of `C`. Checking EVERY strict ancestor from `parent(C)` through `/sys/fs/cgroup` with
+/// this rule guarantees no escape to parent, sibling, cousin, or higher ancestor:
+/// - Worker must be non-root and hold none of [`CGROUP_ESCAPE_CAPS`] in `CapEff | CapPrm`.
+/// - `A/cgroup.procs` must NOT be owned by any worker UID (even at mode `0444`, the owner can
+///   `chmod u+w` it back).
+/// - `A/cgroup.procs` must NOT be world-writable (`0o002`) or group-writable (`0o020`) by any of
+///   the worker's GIDs/supplementary groups.
+fn check_ancestor_procs_confining(
+    ancestor_uid: u32,
+    ancestor_gid: u32,
+    ancestor_mode: u32,
     proc_uids: &[u32],
     proc_gids: &[u32],
-    cap_eff: u64,
+    cap_eff_or_prm: u64,
 ) -> Result<(), String> {
     if proc_uids.is_empty() || proc_uids.contains(&0) {
         return Err("root worker process is not confined by DAC cgroup.procs permissions".to_string());
     }
-    if cap_eff & CAP_DAC_OVERRIDE != 0 {
-        return Err("worker process holds CAP_DAC_OVERRIDE and can bypass parent cgroup.procs permissions".to_string());
-    }
-    if parent_mode & 0o002 != 0 {
-        return Err(format!("parent cgroup.procs is world-writable (mode {:o})", parent_mode & 0o777));
-    }
-    if parent_mode & 0o200 != 0 && proc_uids.contains(&parent_uid) {
+    if cap_eff_or_prm & CGROUP_ESCAPE_CAPS != 0 {
         return Err(format!(
-            "parent cgroup.procs is writable by worker uid {parent_uid} (worker can migrate out of leaf)"
+            "worker process holds privileged escape capability (mask 0x{:x})",
+            cap_eff_or_prm & CGROUP_ESCAPE_CAPS
         ));
     }
-    if parent_mode & 0o020 != 0 && proc_gids.contains(&parent_gid) {
+    if proc_uids.contains(&ancestor_uid) {
         return Err(format!(
-            "parent cgroup.procs is group-writable by worker gid {parent_gid} (worker can migrate out of leaf)"
+            "ancestor cgroup.procs is owned by worker uid {ancestor_uid} (worker can chmod/write and migrate out of leaf)"
+        ));
+    }
+    if ancestor_mode & 0o002 != 0 {
+        return Err(format!("ancestor cgroup.procs is world-writable (mode {:o})", ancestor_mode & 0o777));
+    }
+    if ancestor_mode & 0o020 != 0 && proc_gids.contains(&ancestor_gid) {
+        return Err(format!(
+            "ancestor cgroup.procs is group-writable by worker gid {ancestor_gid} (worker can migrate out of leaf)"
         ));
     }
     Ok(())
 }
 
-/// Linux unified cgroup v2: parses `0::<rel_path>` from `/proc/<pid>/cgroup`, maps it under
-/// `/sys/fs/cgroup`, and verifies BOTH dedicated leaf naming AND kernel common-ancestor
-/// confinement (that `parent/cgroup.procs` is a non-symlink regular file not writable by the
-/// worker's UIDs/GIDs so the worker cannot migrate out of the leaf).
-fn read_proc_cgroup(pid: u32) -> Result<String, String> {
+/// Validates leaf directory + `cgroup.procs` and walks EVERY strict ancestor from `parent(leaf)`
+/// up through `cgroup_root` (inclusive), enforcing [`check_ancestor_procs_confining`] on each
+/// ancestor's `cgroup.procs` and ensuring no ancestor is a symlink.
+fn verify_cgroup_tree_confining(
+    cgroup_root: &std::path::Path,
+    rel: &str,
+    proc_uids: &[u32],
+    proc_gids: &[u32],
+    cap_eff_or_prm: u64,
+) -> Result<String, String> {
     use std::os::unix::fs::MetadataExt;
-    let text =
-        std::fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|e| format!("/proc/{pid}/cgroup: {e}"))?;
-    let rel = parse_dedicated_cgroup_v2_rel(&text).map_err(|e| format!("pid {pid}: {e}"))?;
-    let full = format!("/sys/fs/cgroup{rel}");
-    let full_path = std::path::Path::new(&full);
-    let leaf_meta = std::fs::symlink_metadata(full_path).map_err(|e| format!("stat {full}: {e}"))?;
+    let rel_trimmed = rel.strip_prefix('/').ok_or_else(|| format!("cgroup {rel:?} must start with '/'"))?;
+    let full_path = cgroup_root.join(rel_trimmed);
+    let leaf_meta = std::fs::symlink_metadata(&full_path).map_err(|e| format!("stat {}: {e}", full_path.display()))?;
     if !leaf_meta.file_type().is_dir() {
-        return Err(format!("cgroup path {full} is not a real directory"));
+        return Err(format!("cgroup path {} is not a real directory", full_path.display()));
     }
     let procs_path = full_path.join("cgroup.procs");
     let procs_meta =
         std::fs::symlink_metadata(&procs_path).map_err(|e| format!("stat {}: {e}", procs_path.display()))?;
     if !procs_meta.file_type().is_file() {
-        return Err(format!("cgroup path {full} has no readable regular cgroup.procs"));
+        return Err(format!("cgroup path {} has no readable regular cgroup.procs", full_path.display()));
     }
-    let parent_procs =
-        full_path.parent().ok_or_else(|| format!("cgroup path {full} has no parent"))?.join("cgroup.procs");
-    let parent_meta =
-        std::fs::symlink_metadata(&parent_procs).map_err(|e| format!("stat {}: {e}", parent_procs.display()))?;
-    if !parent_meta.file_type().is_file() {
-        return Err(format!("parent {} is not a regular file", parent_procs.display()));
+    let mut cur = full_path.parent();
+    let mut checked_ancestors = 0usize;
+    let mut reached_root = false;
+    while let Some(anc) = cur {
+        if !anc.starts_with(cgroup_root) {
+            break;
+        }
+        let anc_meta = std::fs::symlink_metadata(anc).map_err(|e| format!("stat {}: {e}", anc.display()))?;
+        if !anc_meta.file_type().is_dir() {
+            return Err(format!("ancestor {} is not a real directory", anc.display()));
+        }
+        let anc_procs = anc.join("cgroup.procs");
+        let anc_procs_meta =
+            std::fs::symlink_metadata(&anc_procs).map_err(|e| format!("stat {}: {e}", anc_procs.display()))?;
+        if !anc_procs_meta.file_type().is_file() {
+            return Err(format!("ancestor {} is not a regular file", anc_procs.display()));
+        }
+        check_ancestor_procs_confining(
+            anc_procs_meta.uid(),
+            anc_procs_meta.gid(),
+            anc_procs_meta.mode(),
+            proc_uids,
+            proc_gids,
+            cap_eff_or_prm,
+        )
+        .map_err(|e| format!("ancestor {}: {e}", anc.display()))?;
+        checked_ancestors += 1;
+        if anc == cgroup_root {
+            reached_root = true;
+            break;
+        }
+        cur = anc.parent();
     }
+    if checked_ancestors == 0 || !reached_root {
+        return Err(format!("cgroup path {} did not reach cgroup root {}", full_path.display(), cgroup_root.display()));
+    }
+    Ok(full_path.to_string_lossy().into_owned())
+}
+
+/// Linux unified cgroup v2: parses `0::<rel_path>` from `/proc/<pid>/cgroup`, maps it under
+/// `/sys/fs/cgroup`, and verifies BOTH dedicated leaf naming AND kernel common-ancestor
+/// confinement across every strict ancestor from `parent(leaf)` through `/sys/fs/cgroup`.
+fn read_proc_cgroup(pid: u32) -> Result<String, String> {
+    let text =
+        std::fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|e| format!("/proc/{pid}/cgroup: {e}"))?;
+    let rel = parse_dedicated_cgroup_v2_rel(&text).map_err(|e| format!("pid {pid}: {e}"))?;
     let status =
         std::fs::read_to_string(format!("/proc/{pid}/status")).map_err(|e| format!("/proc/{pid}/status: {e}"))?;
-    let (proc_uids, proc_gids, cap_eff) = parse_proc_status_ids(&status).map_err(|e| format!("pid {pid}: {e}"))?;
-    check_parent_procs_confining(
-        parent_meta.uid(),
-        parent_meta.gid(),
-        parent_meta.mode(),
-        &proc_uids,
-        &proc_gids,
-        cap_eff,
-    )
-    .map_err(|e| format!("pid {pid} cgroup {rel:?}: {e}"))?;
-    Ok(full)
+    let (proc_uids, proc_gids, cap_eff_or_prm) =
+        parse_proc_status_ids(&status).map_err(|e| format!("pid {pid}: {e}"))?;
+    verify_cgroup_tree_confining(std::path::Path::new("/sys/fs/cgroup"), &rel, &proc_uids, &proc_gids, cap_eff_or_prm)
+        .map_err(|e| format!("pid {pid} cgroup {rel:?}: {e}"))
 }
 
 /// Linux: `/proc/<pid>/stat` field 5 (`pgrp`, index 2 after `)`).
@@ -650,7 +696,7 @@ mod tests {
     }
 
     #[test]
-    fn parent_cgroup_procs_confinement_rejects_same_uid_migration_and_accepts_root_parent() {
+    fn ancestor_cgroup_procs_confinement_rejects_owner_chmod_higher_ancestor_and_caps() {
         let (uids, gids, cap_eff) = parse_proc_status_ids(
             "Name:\tsleep\nUid:\t1001\t1001\t1001\t1001\nGid:\t1001\t1001\t1001\t1001\nGroups:\t27 1001\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n",
         )
@@ -662,20 +708,57 @@ mod tests {
             "Uid:\t1001\t1001\t1001\t1001\nGid:\t1001\t1001\t1001\t1001\nCapPrm:\t0000000000000002\nCapEff:\t0000000000000000\n",
         )
         .unwrap();
-        assert!(check_parent_procs_confining(0, 0, 0o100644, &uids, &gids, prm_cap).is_err());
+        assert!(check_ancestor_procs_confining(0, 0, 0o100644, &uids, &gids, prm_cap).is_err());
 
-        // Root-owned parent cgroup.procs (0644) confines non-root worker uid 1001 without CAP_DAC_OVERRIDE.
-        assert!(check_parent_procs_confining(0, 0, 0o100644, &uids, &gids, cap_eff).is_ok());
+        // Root-owned ancestor cgroup.procs (0644) confines non-root worker uid 1001 without escape caps.
+        assert!(check_ancestor_procs_confining(0, 0, 0o100644, &uids, &gids, cap_eff).is_ok());
 
-        // Same-UID user systemd parent (e.g. user@1001.service/.../t3code.service owned by 1001 mode 0644) MUST be rejected!
-        assert!(check_parent_procs_confining(1001, 1001, 0o100644, &uids, &gids, 0).is_err());
-        // Group-writable parent matching supplementary group 27 MUST be rejected!
-        assert!(check_parent_procs_confining(0, 27, 0o100664, &uids, &gids, 0).is_err());
-        // World-writable parent MUST be rejected!
-        assert!(check_parent_procs_confining(0, 0, 0o100646, &uids, &gids, 0).is_err());
-        // Root worker process MUST be rejected even on a non-root 0444 parent!
-        assert!(check_parent_procs_confining(1001, 1001, 0o100444, &[0], &[0], 0).is_err());
-        // Non-root worker with CAP_DAC_OVERRIDE MUST be rejected!
-        assert!(check_parent_procs_confining(0, 0, 0o100644, &uids, &gids, CAP_DAC_OVERRIDE).is_err());
+        // Owner-owned ancestor MUST be rejected EVEN AT MODE 0444 (owner can chmod u+w and migrate out!).
+        assert!(check_ancestor_procs_confining(1001, 1001, 0o100444, &uids, &gids, 0).is_err());
+        assert!(check_ancestor_procs_confining(1001, 1001, 0o100644, &uids, &gids, 0).is_err());
+        // Group-writable ancestor matching supplementary group 27 MUST be rejected!
+        assert!(check_ancestor_procs_confining(0, 27, 0o100664, &uids, &gids, 0).is_err());
+        // World-writable ancestor MUST be rejected!
+        assert!(check_ancestor_procs_confining(0, 0, 0o100646, &uids, &gids, 0).is_err());
+        // Root worker process MUST be rejected even on a non-root 0444 ancestor!
+        assert!(check_ancestor_procs_confining(1001, 1001, 0o100444, &[0], &[0], 0).is_err());
+        // CAP_FOWNER / CAP_CHOWN / CAP_SYS_ADMIN / CAP_DAC_OVERRIDE MUST be rejected!
+        for bit in [0u64, 1, 3, 6, 7, 21] {
+            assert!(check_ancestor_procs_confining(0, 0, 0o100644, &uids, &gids, 1 << bit).is_err());
+        }
+
+        // Full strict-ancestor tree walk: a writable HIGHER ancestor (grandparent) MUST cause rejection
+        // even when the immediate parent is 0444!
+        use std::os::unix::fs::PermissionsExt;
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        let grand = root.join("app.slice");
+        let parent = grand.join("t3code.service");
+        let leaf = parent.join("t3-acp-123-abcdef1234567890");
+        std::fs::create_dir_all(&leaf).unwrap();
+        for dir in [root, &grand, &parent, &leaf] {
+            std::fs::write(dir.join("cgroup.procs"), "").unwrap();
+            std::fs::set_permissions(dir.join("cgroup.procs"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        // Use a synthetic non-owner worker uid (different from current test process uid) so the
+        // owner check passes on all ancestors, then test higher-ancestor world-writable rejection!
+        let my_uid = rustix::process::getuid().as_raw();
+        let other_uid = if my_uid == 65000 { 65001 } else { 65000 };
+        let rel = "/app.slice/t3code.service/t3-acp-123-abcdef1234567890";
+        assert!(
+            verify_cgroup_tree_confining(root, rel, &[other_uid], &[other_uid], 0).is_ok(),
+            "all ancestors non-owned 0444 must pass"
+        );
+        // Same-uid worker (my_uid owns all ancestors at 0444) MUST FAIL CLOSED!
+        assert!(
+            verify_cgroup_tree_confining(root, rel, &[my_uid], &[other_uid], 0).is_err(),
+            "owner-owned 0444 ancestor must fail closed"
+        );
+        // Grandparent (higher ancestor) world-writable while immediate parent stays 0444 MUST FAIL CLOSED!
+        std::fs::set_permissions(grand.join("cgroup.procs"), std::fs::Permissions::from_mode(0o646)).unwrap();
+        assert!(
+            verify_cgroup_tree_confining(root, rel, &[other_uid], &[other_uid], 0).is_err(),
+            "writable higher ancestor must fail closed even when immediate parent is 0444"
+        );
     }
 }

@@ -3097,15 +3097,16 @@ mutate $ht '                Read::Unreadable(unread) => return Read::Unreadable(
 mutate $ht '                    _ => return Err("a provider row has no readable native_id".to_string()),' '                    _ => {}'
 mutate $ht '                raise PayloadError(f"a provider row of thread {r['"'"'thread_id'"'"']} has no native id yet")' '                continue'
 # Live Linux T3 dogfood: dedicated cgroup v2 parsing accepts real t3-acp-<digits>-<hex> leaves,
-# rejects root/traversal/shared slices, and enforces parent cgroup.procs non-writability by the worker.
+# rejects root/traversal/shared slices, and walks every strict ancestor cgroup.procs through root.
 mutate crates/hosts/src/attribution.rs '            if !rel.starts_with('\''/'\'') || rel == "/" || rel.ends_with('\''/'\'') || rel.contains("..") {' '            if false {'
 mutate crates/hosts/src/attribution.rs '            if !is_dedicated {' '            if false {'
 mutate crates/hosts/src/attribution.rs 'let is_dedicated = is_t3_acp_leaf(leaf)' 'let is_dedicated = false'
 mutate crates/hosts/src/attribution.rs '    if proc_uids.is_empty() || proc_uids.contains(&0) {' '    if false {'
-mutate crates/hosts/src/attribution.rs '    if cap_eff & CAP_DAC_OVERRIDE != 0 {' '    if false {'
-mutate crates/hosts/src/attribution.rs '    if parent_mode & 0o002 != 0 {' '    if false {'
-mutate crates/hosts/src/attribution.rs '    if parent_mode & 0o200 != 0 && proc_uids.contains(&parent_uid) {' '    if false {'
-mutate crates/hosts/src/attribution.rs '    if parent_mode & 0o020 != 0 && proc_gids.contains(&parent_gid) {' '    if false {'
+mutate crates/hosts/src/attribution.rs '    if cap_eff_or_prm & CGROUP_ESCAPE_CAPS != 0 {' '    if false {'
+mutate crates/hosts/src/attribution.rs '    if proc_uids.contains(&ancestor_uid) {' '    if false {'
+mutate crates/hosts/src/attribution.rs '    if ancestor_mode & 0o002 != 0 {' '    if false {'
+mutate crates/hosts/src/attribution.rs '    if ancestor_mode & 0o020 != 0 && proc_gids.contains(&ancestor_gid) {' '    if false {'
+mutate crates/hosts/src/attribution.rs '        cur = anc.parent();' '        break;'
 echo "mutation  $killed of $total killed (shard $shard_i/$shard_n of $seen mutants)"
 [ "$total" -gt 0 ] || { echo "shard $shard_i/$shard_n ran no mutant"; failed=1; }
 exit $failed
