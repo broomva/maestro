@@ -336,37 +336,48 @@ impl ProcessReader for SystemProcesses {
     }
 }
 
-/// Linux unified cgroup v2: parses `0::<rel_path>` from `/proc/<pid>/cgroup` and maps it under
-/// `/sys/fs/cgroup`. Rejects root (`/`) and generic user login sessions (`session-*.scope`) so
-/// only a dedicated worker cgroup (e.g. `maestro-worker-*`, `paseo-worker-*`, `t3-worker-*`, or a
-/// container/pod leaf scope) is attested as containment.
-fn read_proc_cgroup(pid: u32) -> Result<String, String> {
-    let text =
-        std::fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|e| format!("/proc/{pid}/cgroup: {e}"))?;
+/// Dedicated per-worker or container cgroup v2 leaf prefixes accepted as containment.
+/// Includes T3 Code's real Linux per-worker ACP leaf (`t3-acp-<pid>-<uuid>` under `t3code.service`),
+/// explicit worker scopes (`maestro-worker-*`, `paseo-worker-*`, `t3-worker-*`), and container
+/// runtime leaves (`docker-*`, `libpod-*`, `containerd-*`). Excludes shared daemon/session cgroups
+/// such as `t3code.service`, `session-*.scope`, `user@*.service`, `run-*.scope`, and `/`.
+const DEDICATED_CGROUP_PREFIXES: &[&str] =
+    &["maestro-worker-", "paseo-worker-", "t3-worker-", "t3-acp-", "docker-", "libpod-", "containerd-"];
+
+/// Parses `/proc/<pid>/cgroup` text and returns the validated unified v2 relative path (`/...`)
+/// when the leaf is a dedicated worker/container cgroup.
+fn parse_dedicated_cgroup_v2_rel(text: &str) -> Result<String, String> {
     for line in text.lines() {
         if let Some(rel) = line.strip_prefix("0::") {
             let rel = rel.trim();
-            if rel.is_empty() || rel == "/" || rel.contains("..") {
-                return Err(format!("pid {pid} is in root cgroup (not contained)"));
+            if !rel.starts_with('/') || rel == "/" || rel.ends_with('/') || rel.contains("..") {
+                return Err(format!("cgroup {rel:?} is root or malformed (not contained)"));
             }
             let leaf = rel.rsplit('/').next().unwrap_or("");
-            let is_dedicated = leaf.starts_with("maestro-worker-")
-                || leaf.starts_with("paseo-worker-")
-                || leaf.starts_with("t3-worker-")
-                || leaf.starts_with("docker-")
-                || leaf.starts_with("libpod-")
-                || leaf.starts_with("containerd-");
+            let is_dedicated = DEDICATED_CGROUP_PREFIXES
+                .iter()
+                .any(|prefix| leaf.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()));
             if !is_dedicated {
-                return Err(format!("pid {pid} cgroup {rel:?} is not a dedicated worker cgroup"));
+                return Err(format!("cgroup {rel:?} is not a dedicated worker cgroup"));
             }
-            let full = format!("/sys/fs/cgroup{rel}");
-            if std::path::Path::new(&full).join("cgroup.procs").is_file() {
-                return Ok(full);
-            }
-            return Err(format!("cgroup path {full} has no readable cgroup.procs"));
+            return Ok(rel.to_string());
         }
     }
-    Err(format!("/proc/{pid}/cgroup has no unified v2 entry"))
+    Err("cgroup file has no unified v2 entry".to_string())
+}
+
+/// Linux unified cgroup v2: parses `0::<rel_path>` from `/proc/<pid>/cgroup` and maps it under
+/// `/sys/fs/cgroup`. Rejects root (`/`) and generic/shared slices (`t3code.service`,
+/// `session-*.scope`, `run-*.scope`) so only a dedicated worker or container leaf is attested.
+fn read_proc_cgroup(pid: u32) -> Result<String, String> {
+    let text =
+        std::fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|e| format!("/proc/{pid}/cgroup: {e}"))?;
+    let rel = parse_dedicated_cgroup_v2_rel(&text).map_err(|e| format!("pid {pid}: {e}"))?;
+    let full = format!("/sys/fs/cgroup{rel}");
+    if std::path::Path::new(&full).join("cgroup.procs").is_file() {
+        return Ok(full);
+    }
+    Err(format!("cgroup path {full} has no readable cgroup.procs"))
 }
 
 /// Linux: `/proc/<pid>/stat` field 5 (`pgrp`, index 2 after `)`).
@@ -483,5 +494,36 @@ mod tests {
         let facts = process_facts(&SystemProcesses, std::process::id(), vec![]);
         assert!(facts.uid.is_some() && facts.start_time.is_some(), "{facts:?}");
         assert!(facts.ancestors.as_ref().is_some_and(|a| !a.is_empty()), "{facts:?}");
+    }
+
+    #[test]
+    fn dedicated_cgroup_v2_accepts_t3_acp_and_worker_leaves_and_rejects_shared_or_root() {
+        let t3_acp = "0::/user.slice/user-1001.slice/user@1001.service/app.slice/t3code.service/t3-acp-1149622-d1e4a1b81ea84f30a5a60c4513ac76e0\n";
+        assert_eq!(
+            parse_dedicated_cgroup_v2_rel(t3_acp).unwrap(),
+            "/user.slice/user-1001.slice/user@1001.service/app.slice/t3code.service/t3-acp-1149622-d1e4a1b81ea84f30a5a60c4513ac76e0"
+        );
+        let maestro_scope = "0::/user.slice/user-1001.slice/user@1001.service/app.slice/maestro-worker-dogfood.scope\n";
+        assert_eq!(
+            parse_dedicated_cgroup_v2_rel(maestro_scope).unwrap(),
+            "/user.slice/user-1001.slice/user@1001.service/app.slice/maestro-worker-dogfood.scope"
+        );
+        for rejected in [
+            "0::/\n",
+            "0::\n",
+            "0::relative/t3-acp-123\n",
+            "0::/user.slice/t3-acp-123/\n",
+            "0::/user.slice/../t3-acp-123\n",
+            "0::/user.slice/t3-acp-\n",
+            "0::/user.slice/user-1001.slice/user@1001.service/app.slice/t3code.service\n",
+            "0::/user.slice/user-1001.slice/session-1.scope\n",
+            "0::/user.slice/user-1001.slice/user@1001.service/app.slice/run-r34296176.scope\n",
+            "1:name=systemd:/t3-acp-123\n",
+        ] {
+            assert!(
+                parse_dedicated_cgroup_v2_rel(rejected).is_err(),
+                "expected rejection for cgroup input {rejected:?}"
+            );
+        }
     }
 }

@@ -3096,6 +3096,11 @@ mutate $ht '                        Ok(true) | Err(_) => Resolution::Unresolved(
 mutate $ht '                Read::Unreadable(unread) => return Read::Unreadable(unread),' '                Read::Unreadable(_) => {}'
 mutate $ht '                    _ => return Err("a provider row has no readable native_id".to_string()),' '                    _ => {}'
 mutate $ht '                raise PayloadError(f"a provider row of thread {r['"'"'thread_id'"'"']} has no native id yet")' '                continue'
+# Live Linux T3 dogfood: dedicated cgroup v2 parsing accepts real t3-acp-* worker leaves and
+# rejects root, traversal, and shared daemon/session cgroups.
+mutate crates/hosts/src/attribution.rs '            if !rel.starts_with('\''/'\'') || rel == "/" || rel.ends_with('\''/'\'') || rel.contains("..") {' '            if false {'
+mutate crates/hosts/src/attribution.rs '            if !is_dedicated {' '            if false {'
+mutate crates/hosts/src/attribution.rs '"t3-worker-", "t3-acp-", "docker-"' '"t3-worker-", "docker-"'
 echo "mutation  $killed of $total killed (shard $shard_i/$shard_n of $seen mutants)"
 [ "$total" -gt 0 ] || { echo "shard $shard_i/$shard_n ran no mutant"; failed=1; }
 exit $failed
