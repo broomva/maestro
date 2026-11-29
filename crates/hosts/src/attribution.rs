@@ -337,12 +337,28 @@ impl ProcessReader for SystemProcesses {
 }
 
 /// Dedicated per-worker or container cgroup v2 leaf prefixes accepted as containment.
-/// Includes T3 Code's real Linux per-worker ACP leaf (`t3-acp-<pid>-<uuid>` under `t3code.service`),
-/// explicit worker scopes (`maestro-worker-*`, `paseo-worker-*`, `t3-worker-*`), and container
-/// runtime leaves (`docker-*`, `libpod-*`, `containerd-*`). Excludes shared daemon/session cgroups
-/// such as `t3code.service`, `session-*.scope`, `user@*.service`, `run-*.scope`, and `/`.
+/// Includes explicit worker scopes (`maestro-worker-*`, `paseo-worker-*`, `t3-worker-*`),
+/// container runtime leaves (`docker-*`, `libpod-*`, `containerd-*`), and T3 Code's Linux ACP
+/// leaf (`t3-acp-<digits>-<hex>`). Excludes shared daemon/session cgroups such as
+/// `t3code.service`, `session-*.scope`, `user@*.service`, `run-*.scope`, and `/`.
 const DEDICATED_CGROUP_PREFIXES: &[&str] =
-    &["maestro-worker-", "paseo-worker-", "t3-worker-", "t3-acp-", "docker-", "libpod-", "containerd-"];
+    &["maestro-worker-", "paseo-worker-", "t3-worker-", "docker-", "libpod-", "containerd-"];
+
+/// Validates T3 Code's Linux per-worker ACP leaf shape: `t3-acp-<digits>-<hex_or_uuid>`.
+fn is_t3_acp_leaf(leaf: &str) -> bool {
+    let Some(rest) = leaf.strip_prefix("t3-acp-") else {
+        return false;
+    };
+    let Some((pid_part, id_part)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid_part.is_empty()
+        && pid_part.bytes().all(|b| b.is_ascii_digit())
+        && id_part.len() >= 8
+        && !id_part.starts_with('-')
+        && !id_part.ends_with('-')
+        && id_part.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+}
 
 /// Parses `/proc/<pid>/cgroup` text and returns the validated unified v2 relative path (`/...`)
 /// when the leaf is a dedicated worker/container cgroup.
@@ -354,9 +370,10 @@ fn parse_dedicated_cgroup_v2_rel(text: &str) -> Result<String, String> {
                 return Err(format!("cgroup {rel:?} is root or malformed (not contained)"));
             }
             let leaf = rel.rsplit('/').next().unwrap_or("");
-            let is_dedicated = DEDICATED_CGROUP_PREFIXES
-                .iter()
-                .any(|prefix| leaf.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()));
+            let is_dedicated = is_t3_acp_leaf(leaf)
+                || DEDICATED_CGROUP_PREFIXES
+                    .iter()
+                    .any(|prefix| leaf.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty()));
             if !is_dedicated {
                 return Err(format!("cgroup {rel:?} is not a dedicated worker cgroup"));
             }
@@ -366,18 +383,120 @@ fn parse_dedicated_cgroup_v2_rel(text: &str) -> Result<String, String> {
     Err("cgroup file has no unified v2 entry".to_string())
 }
 
-/// Linux unified cgroup v2: parses `0::<rel_path>` from `/proc/<pid>/cgroup` and maps it under
-/// `/sys/fs/cgroup`. Rejects root (`/`) and generic/shared slices (`t3code.service`,
-/// `session-*.scope`, `run-*.scope`) so only a dedicated worker or container leaf is attested.
+/// Parses `/proc/<pid>/status` `Uid:`, `Gid:`, `Groups:`, `CapEff:`, and `CapPrm:` lines into
+/// `(uids, gids, cap_eff_or_prm)`. Missing `CapEff` or `CapPrm` fails closed (returns `Err`).
+fn parse_proc_status_ids(status: &str) -> Result<(Vec<u32>, Vec<u32>, u64), String> {
+    let mut uids = Vec::new();
+    let mut gids = Vec::new();
+    let mut cap_eff: Option<u64> = None;
+    let mut cap_prm: Option<u64> = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            for tok in rest.split_whitespace() {
+                uids.push(tok.parse::<u32>().map_err(|_| format!("invalid Uid token {tok:?}"))?);
+            }
+        } else if let Some(rest) = line.strip_prefix("Gid:") {
+            for tok in rest.split_whitespace() {
+                gids.push(tok.parse::<u32>().map_err(|_| format!("invalid Gid token {tok:?}"))?);
+            }
+        } else if let Some(rest) = line.strip_prefix("Groups:") {
+            for tok in rest.split_whitespace() {
+                gids.push(tok.parse::<u32>().map_err(|_| format!("invalid Groups token {tok:?}"))?);
+            }
+        } else if let Some(rest) = line.strip_prefix("CapEff:") {
+            let hex = rest.trim();
+            cap_eff = Some(u64::from_str_radix(hex, 16).map_err(|_| format!("invalid CapEff {hex:?}"))?);
+        } else if let Some(rest) = line.strip_prefix("CapPrm:") {
+            let hex = rest.trim();
+            cap_prm = Some(u64::from_str_radix(hex, 16).map_err(|_| format!("invalid CapPrm {hex:?}"))?);
+        }
+    }
+    if uids.is_empty() || gids.is_empty() {
+        return Err("proc status missing Uid or Gid".to_string());
+    }
+    let cap_eff = cap_eff.ok_or_else(|| "proc status missing CapEff".to_string())?;
+    let cap_prm = cap_prm.ok_or_else(|| "proc status missing CapPrm".to_string())?;
+    Ok((uids, gids, cap_eff | cap_prm))
+}
+
+/// Linux `CAP_DAC_OVERRIDE` bit (bit 1 in `CapEff`).
+const CAP_DAC_OVERRIDE: u64 = 1 << 1;
+
+/// Enforces Linux cgroup v2's common-ancestor confinement boundary: to migrate out of leaf `C`
+/// (to `parent(C)`, a sibling, or any ancestor), the kernel requires write permission on
+/// `parent(C)/cgroup.procs`. A non-root process without `CAP_DAC_OVERRIDE` whose UIDs/GIDs cannot
+/// write `parent(C)/cgroup.procs` is kernel-confined to `C` (`EACCES` on any escape attempt).
+fn check_parent_procs_confining(
+    parent_uid: u32,
+    parent_gid: u32,
+    parent_mode: u32,
+    proc_uids: &[u32],
+    proc_gids: &[u32],
+    cap_eff: u64,
+) -> Result<(), String> {
+    if proc_uids.is_empty() || proc_uids.contains(&0) {
+        return Err("root worker process is not confined by DAC cgroup.procs permissions".to_string());
+    }
+    if cap_eff & CAP_DAC_OVERRIDE != 0 {
+        return Err("worker process holds CAP_DAC_OVERRIDE and can bypass parent cgroup.procs permissions".to_string());
+    }
+    if parent_mode & 0o002 != 0 {
+        return Err(format!("parent cgroup.procs is world-writable (mode {:o})", parent_mode & 0o777));
+    }
+    if parent_mode & 0o200 != 0 && proc_uids.contains(&parent_uid) {
+        return Err(format!(
+            "parent cgroup.procs is writable by worker uid {parent_uid} (worker can migrate out of leaf)"
+        ));
+    }
+    if parent_mode & 0o020 != 0 && proc_gids.contains(&parent_gid) {
+        return Err(format!(
+            "parent cgroup.procs is group-writable by worker gid {parent_gid} (worker can migrate out of leaf)"
+        ));
+    }
+    Ok(())
+}
+
+/// Linux unified cgroup v2: parses `0::<rel_path>` from `/proc/<pid>/cgroup`, maps it under
+/// `/sys/fs/cgroup`, and verifies BOTH dedicated leaf naming AND kernel common-ancestor
+/// confinement (that `parent/cgroup.procs` is a non-symlink regular file not writable by the
+/// worker's UIDs/GIDs so the worker cannot migrate out of the leaf).
 fn read_proc_cgroup(pid: u32) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
     let text =
         std::fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|e| format!("/proc/{pid}/cgroup: {e}"))?;
     let rel = parse_dedicated_cgroup_v2_rel(&text).map_err(|e| format!("pid {pid}: {e}"))?;
     let full = format!("/sys/fs/cgroup{rel}");
-    if std::path::Path::new(&full).join("cgroup.procs").is_file() {
-        return Ok(full);
+    let full_path = std::path::Path::new(&full);
+    let leaf_meta = std::fs::symlink_metadata(full_path).map_err(|e| format!("stat {full}: {e}"))?;
+    if !leaf_meta.file_type().is_dir() {
+        return Err(format!("cgroup path {full} is not a real directory"));
     }
-    Err(format!("cgroup path {full} has no readable cgroup.procs"))
+    let procs_path = full_path.join("cgroup.procs");
+    let procs_meta =
+        std::fs::symlink_metadata(&procs_path).map_err(|e| format!("stat {}: {e}", procs_path.display()))?;
+    if !procs_meta.file_type().is_file() {
+        return Err(format!("cgroup path {full} has no readable regular cgroup.procs"));
+    }
+    let parent_procs =
+        full_path.parent().ok_or_else(|| format!("cgroup path {full} has no parent"))?.join("cgroup.procs");
+    let parent_meta =
+        std::fs::symlink_metadata(&parent_procs).map_err(|e| format!("stat {}: {e}", parent_procs.display()))?;
+    if !parent_meta.file_type().is_file() {
+        return Err(format!("parent {} is not a regular file", parent_procs.display()));
+    }
+    let status =
+        std::fs::read_to_string(format!("/proc/{pid}/status")).map_err(|e| format!("/proc/{pid}/status: {e}"))?;
+    let (proc_uids, proc_gids, cap_eff) = parse_proc_status_ids(&status).map_err(|e| format!("pid {pid}: {e}"))?;
+    check_parent_procs_confining(
+        parent_meta.uid(),
+        parent_meta.gid(),
+        parent_meta.mode(),
+        &proc_uids,
+        &proc_gids,
+        cap_eff,
+    )
+    .map_err(|e| format!("pid {pid} cgroup {rel:?}: {e}"))?;
+    Ok(full)
 }
 
 /// Linux: `/proc/<pid>/stat` field 5 (`pgrp`, index 2 after `)`).
@@ -511,19 +630,52 @@ mod tests {
         for rejected in [
             "0::/\n",
             "0::\n",
-            "0::relative/t3-acp-123\n",
-            "0::/user.slice/t3-acp-123/\n",
-            "0::/user.slice/../t3-acp-123\n",
+            "0::relative/t3-acp-123-abcdef12\n",
+            "0::/user.slice/t3-acp-123-abcdef12/\n",
+            "0::/user.slice/../t3-acp-123-abcdef12\n",
             "0::/user.slice/t3-acp-\n",
+            "0::/user.slice/t3-acp-notapid-abcdef12\n",
+            "0::/user.slice/t3-acp-123-short\n",
+            "0::/user.slice/t3-acp-123-zzzzzzzz\n",
             "0::/user.slice/user-1001.slice/user@1001.service/app.slice/t3code.service\n",
             "0::/user.slice/user-1001.slice/session-1.scope\n",
             "0::/user.slice/user-1001.slice/user@1001.service/app.slice/run-r34296176.scope\n",
-            "1:name=systemd:/t3-acp-123\n",
+            "1:name=systemd:/t3-acp-123-abcdef12\n",
         ] {
             assert!(
                 parse_dedicated_cgroup_v2_rel(rejected).is_err(),
                 "expected rejection for cgroup input {rejected:?}"
             );
         }
+    }
+
+    #[test]
+    fn parent_cgroup_procs_confinement_rejects_same_uid_migration_and_accepts_root_parent() {
+        let (uids, gids, cap_eff) = parse_proc_status_ids(
+            "Name:\tsleep\nUid:\t1001\t1001\t1001\t1001\nGid:\t1001\t1001\t1001\t1001\nGroups:\t27 1001\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n",
+        )
+        .unwrap();
+        assert_eq!(uids, vec![1001, 1001, 1001, 1001]);
+        assert!(gids.contains(&27) && gids.contains(&1001));
+        assert_eq!(cap_eff, 0);
+        let (_, _, prm_cap) = parse_proc_status_ids(
+            "Uid:\t1001\t1001\t1001\t1001\nGid:\t1001\t1001\t1001\t1001\nCapPrm:\t0000000000000002\nCapEff:\t0000000000000000\n",
+        )
+        .unwrap();
+        assert!(check_parent_procs_confining(0, 0, 0o100644, &uids, &gids, prm_cap).is_err());
+
+        // Root-owned parent cgroup.procs (0644) confines non-root worker uid 1001 without CAP_DAC_OVERRIDE.
+        assert!(check_parent_procs_confining(0, 0, 0o100644, &uids, &gids, cap_eff).is_ok());
+
+        // Same-UID user systemd parent (e.g. user@1001.service/.../t3code.service owned by 1001 mode 0644) MUST be rejected!
+        assert!(check_parent_procs_confining(1001, 1001, 0o100644, &uids, &gids, 0).is_err());
+        // Group-writable parent matching supplementary group 27 MUST be rejected!
+        assert!(check_parent_procs_confining(0, 27, 0o100664, &uids, &gids, 0).is_err());
+        // World-writable parent MUST be rejected!
+        assert!(check_parent_procs_confining(0, 0, 0o100646, &uids, &gids, 0).is_err());
+        // Root worker process MUST be rejected even on a non-root 0444 parent!
+        assert!(check_parent_procs_confining(1001, 1001, 0o100444, &[0], &[0], 0).is_err());
+        // Non-root worker with CAP_DAC_OVERRIDE MUST be rejected!
+        assert!(check_parent_procs_confining(0, 0, 0o100644, &uids, &gids, CAP_DAC_OVERRIDE).is_err());
     }
 }
