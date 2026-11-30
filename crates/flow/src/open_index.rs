@@ -66,23 +66,23 @@ pub(crate) fn read_raw(root: &Dir) -> Option<OpenIndex> {
 }
 
 /// Ensures `index` contains every live directory currently under `instances/` when upgrading from
-/// a pre-index ledger or recovering from an out-of-band/crashed write (Finding #9).
-pub(crate) fn seed_if_stale(root: &Dir, index: &mut OpenIndex) {
-    let cur_stat = root.stat_key(INSTANCES);
-    if index.dir_stat == cur_stat && !index.entries.is_empty() {
-        return;
+/// a pre-index ledger or recovering from an out-of-band/crashed write, returning the `dir_stat`
+/// sampled BEFORE enumerating `subdirs()` (Item #9: any concurrent child spawn after sampling
+/// advances `instances/` mtime/ctime, making the stamped `dir_stat` visibly stale so readers
+/// never omit the concurrent child).
+pub(crate) fn seed_if_stale(root: &Dir, index: &mut OpenIndex) -> String {
+    let sampled_stat = root.stat_key(INSTANCES);
+    if index.dir_stat == sampled_stat && !index.entries.is_empty() {
+        return sampled_stat;
     }
     let Ok(Some(inst_dir)) = root.dir(INSTANCES) else {
-        return;
+        return sampled_stat;
     };
     let Ok(names) = inst_dir.subdirs() else {
-        return;
+        return sampled_stat;
     };
     let live: std::collections::BTreeSet<String> = names.into_iter().collect();
-    // Prune entries that are no longer live under instances/.
     index.entries.retain(|k, _| live.contains(k));
-    // Seed any pre-existing live instance not yet tracked as open (terminal=false) so readers
-    // never silently hide it!
     let now = clock::now().to_string();
     for id in live {
         index.entries.entry(id).or_insert_with(|| OpenEntry {
@@ -93,6 +93,7 @@ pub(crate) fn seed_if_stale(root: &Dir, index: &mut OpenIndex) {
             updated_at: now.clone(),
         });
     }
+    sampled_stat
 }
 
 /// Updates one instance's entry in `open_index.json` atomically under `index.lock` (<1 ms).
@@ -109,7 +110,7 @@ pub(crate) fn upsert_entry(
 ) -> Result<()> {
     let _index_lock = lock::acquire_named(root, INDEX_LOCK, true, wait)?;
     let mut index = read_raw(root).unwrap_or_else(|| OpenIndex::empty(String::new()));
-    seed_if_stale(root, &mut index);
+    let sampled_stat = seed_if_stale(root, &mut index);
     if retired {
         index.entries.remove(id.as_str());
     } else {
@@ -124,7 +125,7 @@ pub(crate) fn upsert_entry(
             },
         );
     }
-    index.dir_stat = root.stat_key(INSTANCES);
+    index.dir_stat = sampled_stat;
     let bytes = serde_json::to_vec(&index).map_err(|_| crate::error::FlowError::Invalid {
         what: "open_index",
         value: id.to_string(),

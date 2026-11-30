@@ -429,7 +429,12 @@ nodes:
         &Limits::default(),
     )
     .unwrap();
-    let _c1 = kernel::claim(&mut ledger, &owner, &fi, "fanout").unwrap();
+    let c1 = kernel::claim(&mut ledger, &owner, &fi, "fanout").unwrap();
+    assert_eq!(
+        c1.inputs.get("__map_item_key").map(String::as_str),
+        Some("second"),
+        "real jq `| reverse` must dispatch `second` BEFORE `first` (item_order preserved)"
+    );
     let log = ledger.lock_instance(&fi).unwrap().log(&fi).unwrap();
     let expanded = log.events.iter().find(|e| e.kind == "MapExpanded").unwrap();
     let keys: Vec<&str> =
@@ -719,4 +724,143 @@ nodes:
 
     t1.join().expect("thread 1 must finish cleanly");
     t2.join().expect("thread 2 must finish cleanly");
+}
+
+/// Round 3 Item #11: User output literally shaped like `{ "$blob_ref": { ... } }` written with
+/// `MAESTRO_BLOB_REFS=0` (or in a legacy v10 log) MUST read back verbatim as user data and NEVER
+/// fail with `blob_missing`!
+#[test]
+fn d13_gate_off_literal_blob_ref_user_output_preserved_verbatim() {
+    let _env_guard = ENV_LOCK.lock().unwrap();
+    let (_tmp, mut ledger) = make_ledger();
+    let yaml = r#"
+flow: literal_blob_user
+version: 1
+params: []
+workdir: /tmp
+nodes:
+  work:
+    class: pure
+    run: [/usr/bin/true]
+"#;
+    let compiled = compile_with_path(yaml, None).unwrap();
+    let owner = owner_session("s-lit-blob");
+    maestro_flow::blobs::set_blob_refs_override(Some(false));
+    let fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
+    let fake_hex = "a".repeat(64);
+    let literal_user_val = json!({
+        "$blob_ref": {
+            "sha256": fake_hex,
+            "bytes": 99999,
+            "rel_path": format!("blobs/{fake_hex}.json"),
+        }
+    });
+    let c = kernel::claim(&mut ledger, &owner, &fi, "work").unwrap();
+    let done = kernel::complete(&mut ledger, &owner, &c.token, literal_user_val.clone(), &Limits::default()).unwrap();
+    maestro_flow::blobs::set_blob_refs_override(None);
+    assert!(matches!(done, Completion::Completed { .. }));
+
+    // Reading back MUST return the exact user JSON, NOT `blob_missing`!
+    let log = ledger.lock().unwrap().log(&fi).unwrap();
+    let comp = log.events.iter().find(|e| e.kind == "Completed").unwrap();
+    assert!(!comp.externalized_blobs, "gate-off event must not set externalized_blobs");
+    assert_eq!(comp.body["outputs"], literal_user_val);
+}
+
+/// Round 3 Item #8: In-place prefix tampering on a warm cached log MUST fail closed even when
+/// new bytes are appended afterward on the same inode!
+#[test]
+fn d10_warm_cache_detects_in_place_prefix_corruption_on_growth() {
+    let (tmp, mut ledger) = make_ledger();
+    let yaml = r#"
+flow: tamper_flow
+version: 1
+params: []
+workdir: /tmp
+nodes:
+  a:
+    class: pure
+    run: [/usr/bin/true]
+"#;
+    let compiled = compile_with_path(yaml, None).unwrap();
+    let owner = owner_session("s-tamper");
+    let fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
+    // Populate warm in-process cache.
+    let _warm = ledger.lock_instance(&fi).unwrap().log(&fi).unwrap();
+
+    // Corrupt a byte inside the cached prefix AND append extra bytes (simulating same-inode growth).
+    let log_path = tmp.path().join("flows/instances").join(fi.as_str()).join("events.jsonl");
+    let mut raw = std::fs::read(&log_path).unwrap();
+    let idx = raw.iter().position(|&b| b == b't').unwrap();
+    raw[idx] = b'T';
+    raw.extend_from_slice(b"\n");
+    std::fs::write(&log_path, &raw).unwrap();
+
+    let err = ledger
+        .lock_instance(&fi)
+        .unwrap()
+        .log(&fi)
+        .expect_err("in-place prefix corruption MUST fail closed even with a warm cache");
+    assert!(
+        matches!(err.code(), "corrupt" | "torn_tail" | "chain_broken"),
+        "expected log corruption error, got {}",
+        err.code()
+    );
+}
+
+/// Round 3 Additional #4: `OnItemFailure::CollectAll` MUST settle the aggregate parent `Completed`
+/// receipt when the final item expires during reap (never stalling)!
+#[test]
+fn d1_collect_all_settles_aggregate_when_last_item_expires_on_reap() {
+    let (tmp, mut ledger) = make_ledger();
+    let subflows = tmp.path().join("subflows");
+    std::fs::create_dir_all(&subflows).unwrap();
+    std::fs::write(
+        subflows.join("leaf.yaml"),
+        "flow: leaf\nversion: 1\nparams: [item_key]\nworkdir: /tmp\nnodes:\n  w:\n    class: pure\n    run: [/usr/bin/true]\n",
+    )
+    .unwrap();
+    let parent_yaml = r#"
+flow: collect_all_reap
+version: 1
+params: []
+workdir: /tmp
+nodes:
+  plan:
+    class: pure
+    run: [/usr/bin/true]
+  fanout:
+    class: map
+    needs: [plan]
+    over: ".nodes.plan.outputs.items"
+    item_key: ".id"
+    uses: leaf@1
+    max_items: 4
+    cancel: {after: 1s}
+    item_retry: {max: 0}
+    on_item_failure: collect_all
+"#;
+    let def_path = tmp.path().join("collect_all.yaml");
+    std::fs::write(&def_path, parent_yaml).unwrap();
+    let compiled = compile_with_path(parent_yaml, Some(&def_path)).unwrap();
+    let owner = owner_session("s-collect");
+    let fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
+
+    let cp = kernel::claim(&mut ledger, &owner, &fi, "plan").unwrap();
+    kernel::complete(&mut ledger, &owner, &cp.token, json!({ "items": [{ "id": "only" }] }), &Limits::default())
+        .unwrap();
+
+    let _c1 = kernel::claim(&mut ledger, &owner, &fi, "fanout").unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+
+    // Reap runs on next claim -> with item_retry=0 and collect_all, aggregate map settles to Done!
+    let err = kernel::claim(&mut ledger, &owner, &fi, "fanout").expect_err("settled map must be done");
+    assert_eq!(err.code(), "not_enabled");
+    let log = ledger.lock_instance(&fi).unwrap().log(&fi).unwrap();
+    let comp = log
+        .events
+        .iter()
+        .find(|e| e.kind == "Completed" && e.body["node"] == "fanout")
+        .expect("CollectAll map MUST emit aggregate Completed receipt when final item expires on reap");
+    assert_eq!(comp.body["outputs"]["items"]["only"]["status"], json!("failed"));
 }

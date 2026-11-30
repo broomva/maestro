@@ -14,11 +14,6 @@
 //! - Runtime `reserve_providers` / `provider_pool` liveness enforcer (`provider_pool_exhausted`)
 //! - Recursive child performer union attestation for downstream `different_from(map_node)`
 
-use super::events::{
-    Adopted, Answered, Claimed, Completed, EffectReconciled, EffectStarted, KernelEvent, MapExpanded, MapItemSpec,
-    Owner, ParentRef, Performer, Retired, Started, SubflowCompleted, SubflowFailed, SubflowQuiesced, SubflowStarted,
-    Superseded, digest, performers_receipt_digest,
-};
 use super::exec::{self, Feed, Limits, Ran, Search};
 use super::ir::{Class, Iteration, OnItemFailure, ReadyWhen};
 use super::replay::{Reason, State, next_of, pinned};
@@ -26,6 +21,11 @@ use super::write::{PROVIDERS, provider_of};
 use super::writeset::{validate_write_set, verify_worktree_writes_auto, write_sets_intersect};
 use crate::clock;
 use crate::ids::InstanceId;
+use crate::kernel::events::{
+    Adopted, Answered, Claimed, Completed, EffectReconciled, EffectStarted, KernelEvent, MapExpanded, MapItemSpec,
+    Owner, ParentRef, Performer, Refused, Retired, Started, SubflowCompleted, SubflowFailed, SubflowQuiesced,
+    SubflowStarted, Superseded, digest, performers_receipt_digest,
+};
 use crate::ledger::WriteGuard;
 use crate::log::Log;
 use serde_json::{Map, Value};
@@ -169,6 +169,8 @@ fn parent_is_retired(log: &Log) -> bool {
 pub struct MapRuntimeState {
     pub latest_epoch: Option<u64>,
     pub items: BTreeMap<String, MapItemSpec>,
+    /// Evaluated `MapExpanded` item keys in preserved `over:` array order (Item #6).
+    pub item_order: Vec<String>,
     /// Active `SubflowStarted` children not yet completed, failed, or superseded.
     pub in_flight: BTreeMap<String, SubflowStarted>,
     /// Latest completed receipt per `item_key`.
@@ -199,7 +201,9 @@ pub fn fold_map_state(log: &Log, node: &str, iteration: &Iteration) -> MapRuntim
                 {
                     st.latest_epoch = Some(m.map_epoch);
                     st.items.clear();
+                    st.item_order.clear();
                     for item in m.items {
+                        st.item_order.push(item.key.clone());
                         st.items.insert(item.key.clone(), item);
                     }
                 }
@@ -1542,8 +1546,8 @@ pub(crate) fn apply_with_bindings(
 }
 
 /// Inspects a child log to determine whether it reached terminal failure (`State::Failed` or
-/// `State::Exhausted`), returning a kernel-derived error summary (Spec §D1 D14: `SubflowFailed`
-/// must be derived exclusively from child terminal logs, never caller `outputs.failed_error`).
+/// `State::Exhausted`, or a kernel-recorded lease-expiry `Refused`), returning a kernel-derived
+/// error summary (Spec §D1 D14: `SubflowFailed` is derived exclusively from child terminal logs).
 pub fn child_terminal_failure_reason(child_log: &Log) -> Option<String> {
     let child_started = pinned(child_log).ok()?;
     let now = crate::clock::now();
@@ -1553,30 +1557,68 @@ pub fn child_terminal_failure_reason(child_log: &Log) -> Option<String> {
             return Some(format!("child node {nid} reached terminal {:?}", ns.state));
         }
     }
+    for ev in child_log.events.iter().rev() {
+        if ev.kind == Refused::KIND
+            && let Ok(r) = serde_json::from_value::<Refused>(ev.body.clone())
+            && matches!(r.code.as_str(), "claim_lease_expired" | "claim_cancelled")
+        {
+            return Some(r.code);
+        }
+    }
     None
 }
 
-/// Returns `true` iff every node in the child log is terminal `State::Done` (zero enabled, zero
-/// non-done pending nodes, and zero pending repeat `until` verdicts).
+/// Shared single-source-of-truth verification that a child log reached terminal `Done` state:
+/// - zero pending repeat `until` verdicts (`awaiting().is_empty()` — Additional #3),
+/// - zero enabled nodes,
+/// - every node in `next.pending` is either `Done` or an unselected/unreachable Choice branch
+///   (`Reason::Unreachable` | `Reason::Switch` — Item #3),
+/// - and at least one `Completed` or `Answered` receipt exists in `child_log`.
+pub(crate) fn verify_child_terminal_done(child_log: &Log) -> Result<(), String> {
+    let child_started = pinned(child_log).map_err(|e| e.to_string())?;
+    let verdicts = super::replay::awaiting(child_log, &child_started).map_err(|e| e.to_string())?;
+    if !verdicts.is_empty() {
+        return Err(format!("child still has {} pending repeat until verdict(s)", verdicts.len()));
+    }
+    let child_next = next_of(child_log, &child_started, clock::now()).map_err(|e| e.to_string())?;
+    if !child_next.enabled.is_empty() {
+        let names: Vec<&str> = child_next.enabled.iter().map(|e| e.node.as_str()).collect();
+        return Err(format!("enabled nodes still remain: {names:?}"));
+    }
+    let non_done: Vec<(&String, State)> = child_next
+        .pending
+        .iter()
+        .filter(|(_, s)| {
+            !matches!(s.state, State::Done)
+                && !s.unmet.iter().any(|r| matches!(r, Reason::Unreachable { .. } | Reason::Switch { .. }))
+        })
+        .map(|(k, s)| (k, s.state))
+        .collect();
+    if !non_done.is_empty() {
+        return Err(format!("pending non-terminal nodes remain: {non_done:?}"));
+    }
+    let has_terminal_receipt = child_log.events.iter().any(|e| e.kind == Completed::KIND || e.kind == Answered::KIND);
+    if !has_terminal_receipt {
+        return Err("child log contains no Completed or Answered receipt".to_string());
+    }
+    Ok(())
+}
+
+/// Returns `true` iff `verify_child_terminal_done(child_log)` succeeds.
 pub(crate) fn child_is_terminal_done(child_log: &Log) -> bool {
-    let Ok(child_started) = pinned(child_log) else {
-        return false;
-    };
-    let Ok(next) = next_of(child_log, &child_started, crate::clock::now()) else {
-        return false;
-    };
-    let no_verdicts = super::replay::awaiting(child_log, &child_started).is_ok_and(|v| v.is_empty());
-    no_verdicts && next.enabled.is_empty() && next.pending.is_empty()
+    verify_child_terminal_done(child_log).is_ok()
 }
 
 /// Spawns (or idempotently resumes) the deterministic child instance for a standalone
-/// `Class::Subflow` node, applying `with:` bindings (Spec §D1 Wave 0 D1/D2).
+/// `Class::Subflow` node at `retry_attempt`, applying `with:` bindings (Spec §D1 Wave 0 D1/D2 +
+/// Round 2 Item #13).
 #[allow(clippy::too_many_arguments)]
 pub fn claim_subflow(
     guard: &mut WriteGuard,
     parent: &InstanceId,
     node: &str,
     iteration: Iteration,
+    retry_attempt: u32,
     performer: Option<Performer>,
     caller_owner: &Owner,
 ) -> Result<(InstanceId, u64), SubflowError> {
@@ -1592,7 +1634,7 @@ pub fn claim_subflow(
     let Class::Subflow { uses, subflow_ir_hash, with } = &n.class else {
         return Err(SubflowError::WrongClass(node.to_string()));
     };
-    let child_id = child_instance_id(parent, node, &iteration, 0, "__subflow__", 0)?;
+    let child_id = child_instance_id(parent, node, &iteration, 0, "__subflow__", retry_attempt)?;
     let child_ir = started
         .ir
         .subflows
@@ -1622,7 +1664,7 @@ pub fn claim_subflow(
                 iteration: iteration.clone(),
                 map_epoch: 0,
                 item_key: "__subflow__".to_string(),
-                retry_attempt: 0,
+                retry_attempt,
             }),
             audit: None,
         };
@@ -1630,7 +1672,6 @@ pub fn claim_subflow(
         guard.append(&child_id, 0, ev).map_err(|e| SubflowError::Storage(e.to_string()))?;
     }
 
-    // Record SubflowStarted on parent idempotently if not already present.
     let already_started = parent_log.events.iter().any(|e| {
         e.kind == SubflowStarted::KIND
             && serde_json::from_value::<SubflowStarted>(e.body.clone())
@@ -1642,7 +1683,7 @@ pub fn claim_subflow(
             iteration,
             map_epoch: 0,
             item_key: "__subflow__".to_string(),
-            retry_attempt: 0,
+            retry_attempt,
             child_instance: child_id.to_string(),
             child_ir_hash: subflow_ir_hash.clone(),
             owner_epoch,
@@ -1657,8 +1698,9 @@ pub fn claim_subflow(
 }
 
 /// Finalizes a standalone `Class::Subflow` node by reading its child's terminal log under lock
-/// (never trusting caller say-so!). Records `SubflowCompleted` + parent `Completed` when the child
-/// succeeded, or `SubflowFailed` when the child reached a terminal failure.
+/// (never trusting caller say-so!). Returns `Ok(Ok(()))` when `SubflowCompleted` + parent
+/// `Completed` were appended, or `Ok(Err(reason))` when the child reached terminal failure and
+/// `SubflowFailed` was recorded so the caller records a parent `Refused` (Item #13).
 #[allow(clippy::too_many_arguments)]
 pub fn finalize_subflow(
     guard: &mut WriteGuard,
@@ -1669,7 +1711,7 @@ pub fn finalize_subflow(
     child: &InstanceId,
     parent_inputs: BTreeMap<String, String>,
     caller_owner: &Owner,
-) -> Result<bool, SubflowError> {
+) -> Result<Result<(), String>, SubflowError> {
     let parent_log = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?;
     if parent_current_owner(&parent_log).as_ref() != Some(caller_owner) {
         return Err(SubflowError::NotOwner);
@@ -1683,21 +1725,19 @@ pub fn finalize_subflow(
             iteration,
             map_epoch: 0,
             item_key: "__subflow__".to_string(),
-            retry_attempt: 0,
+            retry_attempt: attempt.saturating_sub(1),
             child_instance: child.to_string(),
-            error: reason,
+            error: reason.clone(),
             performers,
         };
         let ev = sf.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
         let seq = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
         guard.append(parent, seq, ev).map_err(|e| SubflowError::Storage(e.to_string()))?;
-        return Ok(false);
+        return Ok(Err(reason));
     }
 
-    if !child_is_terminal_done(&child_log) {
-        return Err(SubflowError::InvalidChild {
-            detail: format!("subflow child {child} has not reached terminal Done state"),
-        });
+    if let Err(detail) = verify_child_terminal_done(&child_log) {
+        return Err(SubflowError::ChildNotTerminal { child: child.to_string(), detail });
     }
     let child_started = pinned(&child_log).map_err(|e| SubflowError::Storage(e.to_string()))?;
     let mut child_outputs = Map::new();
@@ -1740,16 +1780,17 @@ pub fn finalize_subflow(
     let comp_ev = completed.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
     let seq2 = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
     guard.append(parent, seq2, comp_ev).map_err(|e| SubflowError::Storage(e.to_string()))?;
-    Ok(true)
+    Ok(Ok(()))
 }
 
-/// Transitions an expired `in_flight` map item out of `in_flight` (Wave 0 D1 + Findings #2/#3):
-/// - If the child ALREADY reached terminal `Done` before lease expiry, finalizes it cleanly as
-///   `SubflowCompleted` rather than discarding finished work.
-/// - Otherwise appends `SubflowFailed { error }` and, ONLY when the child has zero open
-///   `EffectStarted` entries AND `verify_all_child_workers_dead(&child_log)` proves EVERY recorded
-///   worker process group and cgroup has terminated, appends `SubflowQuiesced` so the item
-///   immediately returns to `ready` (up to `item_retry_max`) or `exhausted`.
+/// Transitions an expired `in_flight` map item out of `in_flight` (Wave 0 D1 + Round 2 Items
+/// #2/#3/#5 + Additional #4):
+/// - If the child ALREADY reached terminal `Done` (including branched children with unselected
+///   Choice arms and zero pending repeat verdicts), finalizes it cleanly as `SubflowCompleted`.
+/// - Otherwise records the kernel-observed expiry refusal in the child's own hash-chained log
+///   FIRST (if the child had not already failed terminally), derives `SubflowFailed` from the
+///   child log, auto-quiesces ONLY when `verify_all_child_workers_dead` succeeds and zero open
+///   effects remain, and settles the `CollectAll` aggregate receipt if all items are now terminal.
 #[allow(clippy::too_many_arguments)]
 pub fn reap_expired_map_item(
     guard: &mut WriteGuard,
@@ -1773,14 +1814,37 @@ pub fn reap_expired_map_item(
     if active.child_instance != child.as_str() {
         return Ok(false);
     }
-    let child_log = guard.log(child).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    let mut child_log = guard.log(child).map_err(|e| SubflowError::Storage(e.to_string()))?;
 
-    // Finding #3: If the child already completed cleanly before lease expiry, finalize it as
-    // succeeded instead of falsely marking it failed!
+    // Item #3: If the child already completed cleanly before lease expiry (including branched
+    // children), finalize it as succeeded instead of falsely marking it failed!
     if child_is_terminal_done(&child_log) && !child_has_open_effect(&child_log) {
         let _ = finalize_map_item(guard, parent, node, iteration, item_key, child, None, parent_inputs, caller_owner)?;
         return Ok(true);
     }
+
+    // Item #5: Seal the kernel-observed lease expiry in the child's OWN hash-chained log first
+    // if the child had not already recorded a terminal failure, so `SubflowFailed` is ALWAYS
+    // derived from an authenticated failure record in the child log!
+    let derived_reason = if let Some(existing) = child_terminal_failure_reason(&child_log) {
+        existing
+    } else {
+        let child_started = pinned(&child_log).map_err(|e| SubflowError::Storage(e.to_string()))?;
+        let target_node = child_started.ir.nodes.keys().next().cloned().unwrap_or_else(|| node.to_string());
+        let child_refused = Refused {
+            node: target_node,
+            iteration: Iteration::default(),
+            attempt: 1,
+            code: reason.to_string(),
+            reason: format!("parent map claim for item {item_key:?} ended with {reason}"),
+            audit: None,
+        };
+        let cr_ev = child_refused.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
+        let cseq = child_log.seq();
+        guard.append(child, cseq, cr_ev).map_err(|e| SubflowError::Storage(e.to_string()))?;
+        child_log = guard.log(child).map_err(|e| SubflowError::Storage(e.to_string()))?;
+        child_terminal_failure_reason(&child_log).unwrap_or_else(|| reason.to_string())
+    };
 
     let map_epoch = state.latest_epoch.unwrap_or(0);
     let retry_attempt = state.failed_attempts.get(item_key).map_or(0, Vec::len) as u32;
@@ -1798,14 +1862,14 @@ pub fn reap_expired_map_item(
         item_key: item_key.to_string(),
         retry_attempt,
         child_instance: child.to_string(),
-        error: reason.to_string(),
+        error: derived_reason,
         performers,
     };
     let ev = fail_ev.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
     let seq = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
     guard.append(parent, seq, ev).map_err(|e| SubflowError::Storage(e.to_string()))?;
 
-    // Finding #2: Auto-quiesce ONLY when zero open effects AND fail-closed verification across
+    // Item #2: Auto-quiesce ONLY when zero open effects AND fail-closed verification across
     // EVERY recorded worker_pgid and EVERY recorded worker_cgroup succeeds!
     if !child_has_open_effect(&child_log)
         && let Ok(dead_pgids) = verify_all_child_workers_dead(&child_log)
@@ -1818,7 +1882,7 @@ pub fn reap_expired_map_item(
         };
         let q_ev = SubflowQuiesced {
             node: node.to_string(),
-            iteration,
+            iteration: iteration.clone(),
             map_epoch,
             item_key: item_key.to_string(),
             child_instance: child.to_string(),
@@ -1828,6 +1892,11 @@ pub fn reap_expired_map_item(
         let seq2 = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
         guard.append(parent, seq2, q).map_err(|e| SubflowError::Storage(e.to_string()))?;
     }
+
+    // Additional #4: If `on_item_failure == CollectAll` and this reap settled the final item
+    // (zero in-flight, zero unquiesced, all items completed or exhausted), emit the aggregate
+    // parent `Completed` receipt right now so `CollectAll` never stalls!
+    let _ = maybe_settle_map_aggregate(guard, parent, node, iteration, parent_inputs)?;
     Ok(true)
 }
 
@@ -1961,7 +2030,7 @@ pub fn finalize_map_item(
     let Some(n) = started.ir.nodes.get(node) else {
         return Err(SubflowError::WrongClass(node.to_string()));
     };
-    let Class::Map { on_item_failure, item_retry_max, ready_when, subflow_ir_hash, .. } = &n.class else {
+    let Class::Map { ready_when, subflow_ir_hash, .. } = &n.class else {
         return Err(SubflowError::WrongClass(node.to_string()));
     };
     let child_log = guard.log(child).map_err(|e| SubflowError::Storage(e.to_string()))?;
@@ -2024,40 +2093,11 @@ pub fn finalize_map_item(
         }
         .map_err(|e| SubflowError::Storage(e.to_string()))?;
     } else {
-        // 2. Verify the child instance is genuinely terminal (never convert an empty or unfinished
-        //    child log into SubflowCompleted with null outputs!).
+        // 2. Verify the child instance is genuinely terminal (including zero pending repeat until
+        //    verdicts — Additional #3 — and allowing unselected/unreachable Choice branches).
         let child_started = pinned(&child_log).map_err(|e| SubflowError::Storage(e.to_string()))?;
-        let child_next =
-            next_of(&child_log, &child_started, clock::now()).map_err(|e| SubflowError::Storage(e.to_string()))?;
-        if !child_next.enabled.is_empty() {
-            let names: Vec<&str> = child_next.enabled.iter().map(|e| e.node.as_str()).collect();
-            return Err(SubflowError::ChildNotTerminal {
-                child: child.to_string(),
-                detail: format!("enabled nodes still remain: {names:?}"),
-            });
-        }
-        let non_done: Vec<(&String, State)> = child_next
-            .pending
-            .iter()
-            .filter(|(_, s)| {
-                !matches!(s.state, State::Done)
-                    && !s.unmet.iter().any(|r| matches!(r, Reason::Unreachable { .. } | Reason::Switch { .. }))
-            })
-            .map(|(k, s)| (k, s.state))
-            .collect();
-        if !non_done.is_empty() {
-            return Err(SubflowError::ChildNotTerminal {
-                child: child.to_string(),
-                detail: format!("pending non-terminal nodes remain: {non_done:?}"),
-            });
-        }
-        let has_terminal_receipt =
-            child_log.events.iter().any(|e| e.kind == Completed::KIND || e.kind == Answered::KIND);
-        if !has_terminal_receipt {
-            return Err(SubflowError::ChildNotTerminal {
-                child: child.to_string(),
-                detail: "child log contains no Completed or Answered receipt".to_string(),
-            });
+        if let Err(detail) = verify_child_terminal_done(&child_log) {
+            return Err(SubflowError::ChildNotTerminal { child: child.to_string(), detail });
         }
 
         // 3. Fail-closed 6-surface post-write isolation check whenever `ready_when: disjoint_writes`
@@ -2145,10 +2185,32 @@ pub fn finalize_map_item(
         .map_err(|e| SubflowError::Storage(e.to_string()))?;
     }
 
-    // Re-read parent log to see if the entire map node is now settled.
+    maybe_settle_map_aggregate(guard, parent, node, iteration, inputs)
+}
+
+/// Emits the aggregate parent `Completed` receipt when every map item in the current epoch has
+/// settled (completed, or exhausted under `OnItemFailure::CollectAll`) with zero unquiesced
+/// children and zero in-flight children (shared by `finalize_map_item` and `reap_expired_map_item`).
+pub(crate) fn maybe_settle_map_aggregate(
+    guard: &mut WriteGuard,
+    parent: &InstanceId,
+    node: &str,
+    iteration: Iteration,
+    inputs: BTreeMap<String, String>,
+) -> Result<bool, SubflowError> {
     let updated_log = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    let started = pinned(&updated_log).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    let Some(n) = started.ir.nodes.get(node) else {
+        return Err(SubflowError::WrongClass(node.to_string()));
+    };
+    let Class::Map { on_item_failure, item_retry_max, subflow_ir_hash, .. } = &n.class else {
+        return Err(SubflowError::WrongClass(node.to_string()));
+    };
     let updated = fold_map_state(&updated_log, node, &iteration);
-    if !updated.superseded_unquiesced.is_empty() || !updated.failed_unquiesced.is_empty() {
+    if !updated.superseded_unquiesced.is_empty()
+        || !updated.failed_unquiesced.is_empty()
+        || !updated.in_flight.is_empty()
+    {
         return Ok(false);
     }
 

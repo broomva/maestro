@@ -130,12 +130,24 @@ pub fn compile(yaml: &str) -> Result<CompiledFlow, CompileError> {
 
 pub fn compile_with_path(yaml: &str, path: Option<&std::path::Path>) -> Result<CompiledFlow, CompileError> {
     let mut visiting = BTreeSet::new();
-    compile_inner(yaml, path, 0, &mut visiting)
+    let root_fd = match path.and_then(|p| p.parent()) {
+        Some(parent_dir) => {
+            let canonical_root = std::fs::canonicalize(parent_dir).map_err(|e| {
+                CompileError::invalid(format!("failed to canonicalize flow root {}: {e}", parent_dir.display()))
+            })?;
+            Some(crate::at::Dir::open_root(&canonical_root).map_err(|e| {
+                CompileError::invalid(format!("failed to open flow root {}: {e}", canonical_root.display()))
+            })?)
+        }
+        None => None,
+    };
+    compile_inner(yaml, path, root_fd.as_ref(), 0, &mut visiting)
 }
 
 fn compile_inner(
     yaml: &str,
     path: Option<&std::path::Path>,
+    dir_fd: Option<&crate::at::Dir>,
     depth: u32,
     visiting: &mut BTreeSet<String>,
 ) -> Result<CompiledFlow, CompileError> {
@@ -153,45 +165,42 @@ fn compile_inner(
     if !visiting.insert(flow_key.clone()) {
         return Err(CompileError::UnboundedLoop { detail: format!("cyclic subflow reference through {flow_key}") });
     }
-    let result = compile_def(def, path, depth, visiting);
+    let result = compile_def(def, path, dir_fd, depth, visiting);
     visiting.remove(&flow_key);
     result
 }
 
+/// Resolves a pinned subflow relative to the ALREADY-OPEN `dir_fd` descriptor (`O_NOFOLLOW` on
+/// every path component), returning both the YAML source and an open descriptor for its directory
+/// so nested recursive subflows never re-canonicalize a pathname (Item #12).
 fn resolve_subflow_source(
     uses: &str,
     inline: &BTreeMap<String, String>,
     parent_path: Option<&std::path::Path>,
-) -> Result<(String, Option<std::path::PathBuf>), CompileError> {
+    dir_fd: Option<&crate::at::Dir>,
+) -> Result<(String, Option<std::path::PathBuf>, Option<crate::at::Dir>), CompileError> {
     if uses.contains("..") || uses.contains('/') || uses.contains('\\') {
         return Err(CompileError::SubflowPathEscape { uses: uses.to_string(), path: uses.to_string() });
     }
     if let Some(src) = inline.get(uses) {
-        return Ok((src.clone(), parent_path.map(std::path::Path::to_path_buf)));
+        return Ok((src.clone(), parent_path.map(std::path::Path::to_path_buf), None));
     }
     let Some((name, _ver)) = ir::parse_pinned_uses(uses) else {
         return Err(CompileError::invalid(format!(
             "subflow reference {uses:?} must be version-pinned as <flow>@<version>"
         )));
     };
-    let Some(parent_dir) = parent_path.and_then(|p| p.parent()) else {
+    let Some(root_fd) = dir_fd else {
         return Err(CompileError::UnknownReference { from: "subflow uses".into(), name: uses.to_string() });
     };
-    let canonical_root = std::fs::canonicalize(parent_dir).map_err(|e| {
-        CompileError::invalid(format!("failed to canonicalize flow root {}: {e}", parent_dir.display()))
-    })?;
-    // Anchor all reads to an open directory descriptor (`O_NOFOLLOW` on every path component) so
-    // a concurrent symlink swap between check and open cannot redirect the read (Finding #12).
-    let root_fd = crate::at::Dir::open_root(&canonical_root)
-        .map_err(|e| CompileError::invalid(format!("failed to open flow root {}: {e}", canonical_root.display())))?;
     let filename = format!("{name}.yaml");
 
-    // Candidate 1: `<root>/<name>.yaml` via openat(..., O_NOFOLLOW).
+    // Candidate 1: `<dir_fd>/<name>.yaml` via openat(..., O_NOFOLLOW).
     match root_fd.read_as(&filename, MAX_SOURCE as u64, "subflow") {
         Ok(Some(bytes)) => {
             let text = String::from_utf8(bytes)
                 .map_err(|e| CompileError::invalid(format!("subflow {filename} is not valid UTF-8: {e}")))?;
-            return Ok((text, Some(canonical_root.join(&filename))));
+            return Ok((text, Some(root_fd.path.join(&filename)), None));
         }
         Ok(None) => {}
         Err(crate::error::FlowError::Symlink { path }) => {
@@ -200,14 +209,15 @@ fn resolve_subflow_source(
         Err(e) => return Err(CompileError::invalid(format!("failed to read subflow {filename}: {e}"))),
     }
 
-    // Candidate 2: `<root>/subflows/<name>.yaml` via openat("subflows", O_NOFOLLOW) -> openat(<name>.yaml, O_NOFOLLOW).
+    // Candidate 2: `<dir_fd>/subflows/<name>.yaml` via openat("subflows", O_NOFOLLOW) -> openat(<name>.yaml, O_NOFOLLOW).
     match root_fd.dir("subflows") {
         Ok(Some(sub_fd)) => match sub_fd.read_as(&filename, MAX_SOURCE as u64, "subflow") {
             Ok(Some(bytes)) => {
                 let text = String::from_utf8(bytes).map_err(|e| {
                     CompileError::invalid(format!("subflow subflows/{filename} is not valid UTF-8: {e}"))
                 })?;
-                return Ok((text, Some(canonical_root.join("subflows").join(&filename))));
+                let child_path = sub_fd.path.join(&filename);
+                return Ok((text, Some(child_path), Some(sub_fd)));
             }
             Ok(None) => {}
             Err(crate::error::FlowError::Symlink { path }) => {
@@ -231,6 +241,7 @@ fn resolve_subflow_source(
 fn compile_def(
     def: Definition,
     path: Option<&std::path::Path>,
+    dir_fd: Option<&crate::at::Dir>,
     depth: u32,
     visiting: &mut BTreeSet<String>,
 ) -> Result<CompiledFlow, CompileError> {
@@ -309,8 +320,9 @@ fn compile_def(
             if let Some(existing) = subflows.get(uses_str) {
                 subflow_ir_hash = ir::content_hash(existing)?;
             } else {
-                let (src, child_path) = resolve_subflow_source(uses_str, &inline_subflows, path)?;
-                let compiled_child = compile_inner(&src, child_path.as_deref(), depth + 1, visiting)?;
+                let (src, child_path, child_fd) = resolve_subflow_source(uses_str, &inline_subflows, path, dir_fd)?;
+                let next_fd = child_fd.as_ref().or(dir_fd);
+                let compiled_child = compile_inner(&src, child_path.as_deref(), next_fd, depth + 1, visiting)?;
                 if compiled_child.ir().flow != name || compiled_child.ir().version != ver {
                     return Err(CompileError::invalid(format!(
                         "node {id} pins {uses_str} but resolved subflow is {}@{}",

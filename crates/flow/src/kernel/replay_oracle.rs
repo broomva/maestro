@@ -159,7 +159,7 @@ fn t0() -> Timestamp {
 }
 
 fn mk(seq: u64, at: Timestamp, kind: &str, body: Value) -> Event {
-    Event { seq, prev_event: None, at: at.to_string(), kind: kind.into(), body }
+    Event { seq, prev_event: None, at: at.to_string(), kind: kind.into(), body, externalized_blobs: false }
 }
 
 type NextView = Vec<(String, Iteration, BTreeMap<String, String>)>;

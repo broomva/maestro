@@ -1763,7 +1763,14 @@ mod tests {
     use crate::kernel::compile;
 
     fn event(seq: u64, kind: &str, body: Value) -> Event {
-        Event { seq, prev_event: None, at: "2026-11-08T00:00:00Z".into(), kind: kind.into(), body }
+        Event {
+            seq,
+            prev_event: None,
+            at: "2026-11-08T00:00:00Z".into(),
+            kind: kind.into(),
+            body,
+            externalized_blobs: false,
+        }
     }
 
     #[test]

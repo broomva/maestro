@@ -781,16 +781,22 @@ pub fn claim_as(
         return Err(Refusal::RoutingViolated { node: node.to_string(), detail }.into());
     }
 
-    // Wire `Class::Subflow` directly into normal kernel `claim_as` (Spec §D1 Wave 0 D1):
-    // spawn (or idempotently resume) the deterministic child under canonical pair lock!
+    // Wire `Class::Subflow` directly into normal kernel `claim_as` (Spec §D1 Wave 0 D1 + Item #13):
+    // spawn (or idempotently resume) the deterministic child at retry_attempt under canonical pair lock!
     let mut subflow_child_meta: Option<String> = None;
     if matches!(&n.class, Class::Subflow { .. }) {
         let caller_owner = owner(session)?;
         let perf = who.clone().unwrap_or_else(|| performer(session));
+        let pre_claims = Claims::fold(&log)?;
+        let retry_attempt =
+            pre_claims.latest_of(&(node.to_string(), enabled.iteration.clone())).map_or(0, |p| p.attempt);
         let target_child =
-            super::subflow::child_instance_id(instance, node, &enabled.iteration, 0, "__subflow__", 0).map_err(
-                |e| Refusal::ChildFenced { child: instance.to_string(), code: e.code(), detail: e.to_string() },
-            )?;
+            super::subflow::child_instance_id(instance, node, &enabled.iteration, 0, "__subflow__", retry_attempt)
+                .map_err(|e| Refusal::ChildFenced {
+                    child: instance.to_string(),
+                    code: e.code(),
+                    detail: e.to_string(),
+                })?;
         drop(guard);
         guard = ledger.lock_instance_pair(instance, &target_child)?;
         let (cid, _epoch) = super::subflow::claim_subflow(
@@ -798,6 +804,7 @@ pub fn claim_as(
             instance,
             node,
             enabled.iteration.clone(),
+            retry_attempt,
             Some(perf),
             &caller_owner,
         )
@@ -810,7 +817,8 @@ pub fn claim_as(
     }
 
     // Wire `Class::Map` directly into normal kernel `claim_as`: expand `over:` on first claim,
-    // reap expired/cancelled in-flight items, pick the next eligible item using indexed MapState,
+    // reap expired/cancelled in-flight items, adopt Crash-Point-B orphans (in_flight with no
+    // parent Claimed), pick the next eligible item in preserved `item_order` using indexed MapState,
     // acquire canonical min->max (parent, child) pair lock with TOCTOU re-verification, and bind!
     let mut map_claim_meta: Option<(String, String)> = None;
     if let Class::Map { over, item_key: item_key_expr, item_retry_max, on_item_failure, ready_when, .. } = &n.class {
@@ -880,27 +888,56 @@ pub fn claim_as(
                 }
             }
         }
+        // Check if reaping settled the map node (e.g., last finished child or CollectAll aggregate!).
+        {
+            let after_reap_log = guard.log(instance)?;
+            let after_reap_next = next_of(&after_reap_log, &started, now)?;
+            if !after_reap_next.enabled.iter().any(|e| e.node == node) {
+                let state = state_name(after_reap_next.pending.get(node).map(|s| s.state));
+                return Err(Refusal::NotEnabled { node: node.to_string(), state }.into());
+            }
+            // Additional #1: Adopt Crash-Point-B orphan (`in_flight` item with NO parent `Claimed`
+            // record in `latest_by_item`, caused by a crash between `SubflowStarted` and `Claimed`).
+            let post_reap_claims = Claims::fold(&after_reap_log)?;
+            let post_reap_st = fold_map_state(&after_reap_log, node, &enabled.iteration);
+            for k in &post_reap_st.item_order {
+                if let Some(started_ev) = post_reap_st.in_flight.get(k) {
+                    let has_live_claim = post_reap_claims
+                        .latest_by_item
+                        .get(&(node.to_string(), enabled.iteration.clone(), k.clone()))
+                        .and_then(|sha| post_reap_claims.recs.get(sha))
+                        .is_some_and(|rec| {
+                            !rec.spent
+                                && rec.inputs.get("__map_child_instance").map(String::as_str)
+                                    == Some(started_ev.child_instance.as_str())
+                        });
+                    if !has_live_claim {
+                        map_claim_meta = Some((k.clone(), started_ev.child_instance.clone()));
+                        break;
+                    }
+                }
+            }
+        }
         let perf = who.clone().unwrap_or_else(|| performer(session));
         let mut last_err: Option<super::subflow::SubflowError> = None;
         let mut attempts_loop = 0usize;
-        // Finding #4 + #10: Indexed pre-filter + TOCTOU re-verify loop under canonical pair lock.
-        loop {
+        // Finding #4 + #6 + #10: Indexed pre-filter in preserved `item_order` + TOCTOU re-verify
+        // loop under canonical pair lock.
+        while map_claim_meta.is_none() {
             attempts_loop += 1;
             let refreshed_log = guard.log(instance)?;
             let st = fold_map_state(&refreshed_log, node, &enabled.iteration);
             if st.items.is_empty() {
                 return Err(Refusal::NotEnabled { node: node.to_string(), state: "done".to_string() }.into());
             }
-            // Check if any item already exhausted retries.
             let mut any_exhausted = false;
-            for k in st.items.keys() {
+            for k in &st.item_order {
                 if !st.completed.contains_key(k)
                     && st.failed_attempts.get(k).map_or(0, Vec::len) as u32 > *item_retry_max
                 {
                     any_exhausted = true;
                 }
             }
-            // Finding #3: Under FailFast, once any item is exhausted, stop dispatching siblings!
             if matches!(on_item_failure, super::ir::OnItemFailure::FailFast) && any_exhausted {
                 return Err(Refusal::AttemptsExhausted { node: node.to_string(), attempts: *item_retry_max }.into());
             }
@@ -908,7 +945,10 @@ pub fn claim_as(
             let map_epoch = st.latest_epoch.unwrap_or(0);
             let mut chosen: Option<(String, u32, InstanceId)> = None;
             let mut skipped_by_conflict = false;
-            for (k, item_spec) in &st.items {
+            for k in &st.item_order {
+                let Some(item_spec) = st.items.get(k) else {
+                    continue;
+                };
                 if st.completed.contains_key(k) || st.in_flight.contains_key(k) {
                     continue;
                 }
@@ -920,7 +960,6 @@ pub fn claim_as(
                     skipped_by_conflict = true;
                     continue;
                 }
-                // Indexed write_set pre-filter (Finding #10) avoids taking pair locks on conflicting items.
                 if matches!(ready_when, Some(super::ir::ReadyWhen::DisjointWrites)) && !item_spec.write_set.is_empty() {
                     let conflict = st.in_flight.values().any(|a| {
                         super::writeset::write_sets_intersect(&item_spec.write_set, &a.write_set).unwrap_or(true)
@@ -969,16 +1008,25 @@ pub fn claim_as(
                 return Err(Refusal::NotEnabled { node: node.to_string(), state: "waiting".to_string() }.into());
             };
 
-            // D12 + Finding #4: Re-acquire canonical min->max pair lock and RE-VERIFY item state
-            // before calling `claim_map_item` so concurrent sibling claims cannot race!
+            // D12 + Round 2 Item #4: Re-acquire canonical min->max pair lock and RE-VERIFY item
+            // state, FailFast exhaustion, and failed_unquiesced before calling `claim_map_item`!
             drop(guard);
             guard = ledger.lock_instance_pair(instance, &target_child)?;
             let post_log = guard.log(instance)?;
             let post_st = fold_map_state(&post_log, node, &enabled.iteration);
+            if matches!(on_item_failure, super::ir::OnItemFailure::FailFast)
+                && post_st.items.keys().any(|ik| {
+                    !post_st.completed.contains_key(ik)
+                        && post_st.failed_attempts.get(ik).map_or(0, Vec::len) as u32 > *item_retry_max
+                })
+            {
+                return Err(Refusal::AttemptsExhausted { node: node.to_string(), attempts: *item_retry_max }.into());
+            }
             let post_fails = post_st.failed_attempts.get(&k).map_or(0, Vec::len) as u32;
             if post_st.latest_epoch != Some(map_epoch)
                 || post_st.completed.contains_key(&k)
                 || post_st.in_flight.contains_key(&k)
+                || post_st.failed_unquiesced.values().any(|f| f.item_key == k)
                 || post_fails != expected_fails
             {
                 if attempts_loop < 32 {
@@ -1005,7 +1053,6 @@ pub fn claim_as(
                     if attempts_loop >= 32 {
                         break;
                     }
-                    // On non-race refusal (e.g. concurrency limit / provider pool exhausted), stop immediately.
                     return Err(Refusal::ChildFenced {
                         child: instance.to_string(),
                         code: last_err.as_ref().map_or("claim_failed", |err| err.code()),
@@ -1510,10 +1557,12 @@ pub fn complete_as(
         return refuse(&mut guard, &held, ("routing_violated", detail), &[]);
     }
 
-    // Wire `Class::Subflow` directly into normal kernel `complete_as` (Spec §D1 Wave 0 D1/D14):
+    // Wire `Class::Subflow` directly into normal kernel `complete_as` (Spec §D1 Wave 0 D1/D14 +
+    // Round 2 Item #13 + Additional #2): enforce ancestor fence FIRST while parent lock is held,
     // bind strictly to the token's `__subflow_child_instance`, reject caller `failed_error`, and
-    // derive completion or failure exclusively from the child's terminal log under pair lock!
+    // derive completion or refusal exclusively from the child's terminal log under pair lock!
     if matches!(held.node()?.class, Class::Subflow { .. }) {
+        check_child_fence_in_guard(&guard, &held.log, &held.started, session, held.rec.owner_epoch, false)?;
         let caller_owner = owner(session)?;
         if outputs.get("failed_error").is_some() {
             return refuse(
@@ -1559,7 +1608,7 @@ pub fn complete_as(
             .filter(|(k, _)| !k.starts_with("__subflow_"))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        if let Err(err) = super::subflow::finalize_subflow(
+        match super::subflow::finalize_subflow(
             &mut guard,
             &instance,
             &held.rec.node,
@@ -1569,7 +1618,18 @@ pub fn complete_as(
             clean_inputs,
             &caller_owner,
         ) {
-            return refuse(&mut guard, &held, (err.code(), err.to_string()), &[]);
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => {
+                let mut held_refreshed = held;
+                held_refreshed.log = guard.log(&instance)?;
+                let res = refuse(&mut guard, &held_refreshed, ("subflow_failed", reason), &[])?;
+                drop(guard);
+                maybe_mark_terminal_in_open_index(ledger, &instance);
+                return Ok(res);
+            }
+            Err(err) => {
+                return refuse(&mut guard, &held, (err.code(), err.to_string()), &[]);
+            }
         }
         let log_after = guard.log(&instance)?;
         let last_ev = log_after
@@ -1590,11 +1650,12 @@ pub fn complete_as(
         return Ok(Completion::Completed { appended, verify, stderr: String::new(), verdicts });
     }
 
-    // Wire `Class::Map` directly into normal kernel `complete_as`: bind strictly to the token's
-    // `(__map_item_key, __map_child_instance)`, reject caller `outputs.failed_error`, and derive
-    // `SubflowCompleted` or `SubflowFailed` exclusively from the child's terminal log under
-    // canonical (parent, child) pair lock (D12 + Finding #5 + Spec D14).
+    // Wire `Class::Map` directly into normal kernel `complete_as`: enforce ancestor fence FIRST
+    // while parent lock is held (Additional #2), bind strictly to the token's `(__map_item_key,
+    // __map_child_instance)`, reject caller `outputs.failed_error`, and derive `SubflowCompleted`
+    // or `SubflowFailed` exclusively from the child's terminal log under canonical pair lock (D12).
     if matches!(held.node()?.class, Class::Map { .. }) {
+        check_child_fence_in_guard(&guard, &held.log, &held.started, session, held.rec.owner_epoch, false)?;
         let caller_owner = owner(session)?;
         if outputs.get("failed_error").is_some() {
             return refuse(

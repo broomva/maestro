@@ -183,18 +183,23 @@ pub(crate) fn read_blob(root: &Dir, val: &Value) -> Result<Value> {
 }
 
 /// Externalizes large payloads (> 16 KiB) when `MAESTRO_BLOB_REFS=1` is enabled (default-off).
-pub(crate) fn externalize_event(root: &Dir, event: &mut NewEvent) -> Result<()> {
+/// Returns `true` iff at least one payload was replaced with a `$blob_ref`.
+pub(crate) fn externalize_event(root: &Dir, event: &mut NewEvent) -> Result<bool> {
     if !blob_refs_enabled() {
-        return Ok(());
+        return Ok(false);
     }
+    let mut externalized = false;
     match event.kind.as_str() {
         "Completed" | "SubflowCompleted" | "EffectReconciled" => {
             if let Some(outputs) = event.body.get("outputs").cloned()
                 && parse_blob_ref(&outputs).is_none()
             {
                 let maybe_ref = write_blob(root, &outputs)?;
-                if let Some(obj) = event.body.as_object_mut() {
-                    obj.insert("outputs".to_string(), maybe_ref);
+                if parse_blob_ref(&maybe_ref).is_some() {
+                    externalized = true;
+                    if let Some(obj) = event.body.as_object_mut() {
+                        obj.insert("outputs".to_string(), maybe_ref);
+                    }
                 }
             }
         }
@@ -205,8 +210,11 @@ pub(crate) fn externalize_event(root: &Dir, event: &mut NewEvent) -> Result<()> 
                         && parse_blob_ref(&input).is_none()
                     {
                         let maybe_ref = write_blob(root, &input)?;
-                        if let Some(obj) = item.as_object_mut() {
-                            obj.insert("input".to_string(), maybe_ref);
+                        if parse_blob_ref(&maybe_ref).is_some() {
+                            externalized = true;
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert("input".to_string(), maybe_ref);
+                            }
                         }
                     }
                 }
@@ -214,12 +222,16 @@ pub(crate) fn externalize_event(root: &Dir, event: &mut NewEvent) -> Result<()> 
         }
         _ => {}
     }
-    Ok(())
+    Ok(externalized)
 }
 
-/// Hydrates any `$blob_ref` inside an event's `outputs` or `MapExpanded.items[].input`, failing
-/// closed on missing or corrupt blobs.
+/// Hydrates any `$blob_ref` inside an event whose envelope carries `externalized_blobs: true`,
+/// failing closed on missing or corrupt blobs. Legacy and gate-off events (`externalized_blobs ==
+/// false`) pass through untouched even if user data happens to share the `$blob_ref` JSON shape.
 pub(crate) fn hydrate_event(root: &Dir, event: &mut Event) -> Result<()> {
+    if !event.externalized_blobs {
+        return Ok(());
+    }
     if let Some(outputs) = event.body.get("outputs")
         && parse_blob_ref(outputs).is_some()
     {
@@ -316,29 +328,32 @@ pub fn repack_inline_blobs(
         let mut prev_hash: Option<String> = None;
 
         for (idx, mut ev) in parsed.events.into_iter().enumerate() {
-            if let Some(outputs) = ev.body.get("outputs")
-                && parse_blob_ref(outputs).is_some()
-            {
-                let hydrated = read_blob(root, outputs)?;
-                if let Some(obj) = ev.body.as_object_mut() {
-                    obj.insert("outputs".to_string(), hydrated);
+            if ev.externalized_blobs {
+                if let Some(outputs) = ev.body.get("outputs")
+                    && parse_blob_ref(outputs).is_some()
+                {
+                    let hydrated = read_blob(root, outputs)?;
+                    if let Some(obj) = ev.body.as_object_mut() {
+                        obj.insert("outputs".to_string(), hydrated);
+                    }
+                    blobs_in_instance += 1;
                 }
-                blobs_in_instance += 1;
-            }
-            if ev.kind == "MapExpanded"
-                && let Some(items) = ev.body.get_mut("items").and_then(Value::as_array_mut)
-            {
-                for item in items {
-                    if let Some(input) = item.get("input")
-                        && parse_blob_ref(input).is_some()
-                    {
-                        let hydrated = read_blob(root, input)?;
-                        if let Some(obj) = item.as_object_mut() {
-                            obj.insert("input".to_string(), hydrated);
+                if ev.kind == "MapExpanded"
+                    && let Some(items) = ev.body.get_mut("items").and_then(Value::as_array_mut)
+                {
+                    for item in items {
+                        if let Some(input) = item.get("input")
+                            && parse_blob_ref(input).is_some()
+                        {
+                            let hydrated = read_blob(root, input)?;
+                            if let Some(obj) = item.as_object_mut() {
+                                obj.insert("input".to_string(), hydrated);
+                            }
+                            blobs_in_instance += 1;
                         }
-                        blobs_in_instance += 1;
                     }
                 }
+                ev.externalized_blobs = false;
             }
             ev.prev_event = prev_hash.clone();
             let line = serde_json::to_vec(&ev).map_err(|_| FlowError::Invalid {

@@ -400,9 +400,9 @@ impl Ledger {
             scope: LockScope::Instance { id: id.clone(), _barrier: barrier, _lock: inst_lock },
         };
         let appended = guard.append(id, 0, event)?;
-        // Seed pre-existing instances if upgrading/stale BEFORE stamping dir_stat (Finding #9).
+        // Seed pre-existing instances if upgrading/stale BEFORE stamping sampled dir_stat (Item #9).
         let mut idx = open_index::read_raw(&guard.root).unwrap_or_else(|| open_index::OpenIndex::empty(String::new()));
-        open_index::seed_if_stale(&guard.root, &mut idx);
+        let sampled_stat = open_index::seed_if_stale(&guard.root, &mut idx);
         idx.entries.insert(
             id.as_str().to_string(),
             open_index::OpenEntry {
@@ -413,7 +413,7 @@ impl Ledger {
                 updated_at: crate::clock::now().to_string(),
             },
         );
-        idx.dir_stat = guard.root.stat_key(INSTANCES);
+        idx.dir_stat = sampled_stat;
         if let Ok(bytes) = serde_json::to_vec(&idx) {
             let _ = guard.root.write_atomic(crate::layout::OPEN_INDEX, &bytes);
         }
@@ -515,7 +515,8 @@ struct CachedLog {
     ino: u64,
     log_bytes: u64,
     stat_key: String,
-    log: Log,
+    prefix_sha256: String,
+    log: std::sync::Arc<Log>,
 }
 
 static VERIFIED_TAIL_CACHE: std::sync::OnceLock<
@@ -555,8 +556,8 @@ pub(crate) fn read_log(root: &Dir, id: &InstanceId) -> Result<Option<Vec<u8>>> {
 }
 
 /// Reads an instance's raw (un-hydrated) log using the process-local authenticated verified tail
-/// cache + O(Δ) incremental tail verification when valid, and falling back to full byte-0
-/// `log::verify` on cold start or any mismatch (Wave 0 D10 + Finding #8).
+/// cache + prefix-SHA256-verified O(Δ) incremental tail verification when valid, falling back to
+/// full byte-0 `log::verify` on cold start or any mismatch/corruption (Wave 0 D10 + Round 2 Item #8).
 fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
     refuse_retired(root, id)?;
     let root_id = root.id()?;
@@ -574,25 +575,53 @@ fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
     let cache_key = (root_id, id.clone());
 
     let cached_opt = tail_cache().lock().ok().and_then(|m| m.get(&cache_key).cloned());
-    if let Some(mut cached) = cached_opt
+    if let Some(cached) = cached_opt
         && cached.ino == cur_ino
     {
         if cached.log_bytes == file_len && cached.stat_key == cur_stat {
-            return Ok(cached.log);
+            return Ok((*cached.log).clone());
         }
         if cached.log_bytes > 0
             && cached.log_bytes < file_len
-            && let Ok(Some(delta)) = dir.read_from(EVENTS, cached.log_bytes, log::MAX_LOG - cached.log_bytes, "log")
-            && let Ok((delta_events, new_last_hash)) =
-                log::verify_delta(id, &delta, cached.log.seq(), cached.log.last_hash.as_deref())
+            && let Some(bytes) = dir.read(EVENTS, log::MAX_LOG)?
         {
-            cached.log.events.extend(delta_events);
-            cached.log.last_hash = new_last_hash;
-            let updated = CachedLog { ino: cur_ino, log_bytes: file_len, stat_key: cur_stat, log: cached.log.clone() };
-            if let Ok(mut map) = tail_cache().lock() {
-                map.insert(cache_key, updated);
+            let prefix_len = cached.log_bytes as usize;
+            if bytes.len() > prefix_len
+                && log::line_hash(&bytes[..prefix_len]) == cached.prefix_sha256
+                && let Ok((delta_events, new_last_hash)) =
+                    log::verify_delta(id, &bytes[prefix_len..], cached.log.seq(), cached.log.last_hash.as_deref())
+            {
+                let mut merged = (*cached.log).clone();
+                merged.events.extend(delta_events);
+                merged.last_hash = new_last_hash;
+                let updated = CachedLog {
+                    ino: cur_ino,
+                    log_bytes: bytes.len() as u64,
+                    stat_key: cur_stat,
+                    prefix_sha256: log::line_hash(&bytes),
+                    log: std::sync::Arc::new(merged.clone()),
+                };
+                if let Ok(mut map) = tail_cache().lock() {
+                    map.insert(cache_key, updated);
+                }
+                return Ok(merged);
             }
-            return Ok(cached.log);
+            // Prefix digest mismatched or delta verification failed: verify strictly from byte 0
+            // so any in-place corruption fails closed identically to a cold read!
+            let verified = log::verify(id, &bytes)?;
+            if let Ok(mut map) = tail_cache().lock() {
+                map.insert(
+                    cache_key,
+                    CachedLog {
+                        ino: cur_ino,
+                        log_bytes: bytes.len() as u64,
+                        stat_key: cur_stat,
+                        prefix_sha256: log::line_hash(&bytes),
+                        log: std::sync::Arc::new(verified.clone()),
+                    },
+                );
+            }
+            return Ok(verified);
         }
     }
 
@@ -606,7 +635,8 @@ fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
                         ino: cur_ino,
                         log_bytes: bytes.len() as u64,
                         stat_key: cur_stat,
-                        log: verified.clone(),
+                        prefix_sha256: log::line_hash(&bytes),
+                        log: std::sync::Arc::new(verified.clone()),
                     },
                 );
             }
@@ -622,9 +652,19 @@ fn write_snapshot_advisory(root: &Dir, dir: &Dir, id: &InstanceId, log: &Log) {
     };
     let stat_key = dir.stat_key(EVENTS);
     if let Ok(root_id) = root.id()
+        && let Ok(Some(raw)) = dir.read(EVENTS, log::MAX_LOG)
         && let Ok(mut map) = tail_cache().lock()
     {
-        map.insert((root_id, id.clone()), CachedLog { ino, log_bytes, stat_key: stat_key.clone(), log: log.clone() });
+        map.insert(
+            (root_id, id.clone()),
+            CachedLog {
+                ino,
+                log_bytes,
+                stat_key: stat_key.clone(),
+                prefix_sha256: log::line_hash(&raw),
+                log: std::sync::Arc::new(log.clone()),
+            },
+        );
     }
     let ckpt = TailCheckpoint {
         version: SNAPSHOT_VERSION,
@@ -756,8 +796,8 @@ impl WriteGuard<'_> {
         }
         // D13: Externalize outputs > 32 KiB to content-addressed `blobs/<sha256>.json`.
         let mut disk_event = event.clone();
-        blobs::externalize_event(&self.root, &mut disk_event)?;
-        let (stored, line) = log::next_line(&log, &disk_event)?;
+        let externalized = blobs::externalize_event(&self.root, &mut disk_event)?;
+        let (stored, line) = log::next_line_with_blobs(&log, &disk_event, externalized)?;
         log::fits(line.len() as u64, existing_len, log.seq())?;
         pause!("append_checked");
         let dir = match dir {
