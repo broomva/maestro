@@ -1590,7 +1590,15 @@ pub(crate) fn verify_child_terminal_done(child_log: &Log) -> Result<(), String> 
         .iter()
         .filter(|(_, s)| {
             !matches!(s.state, State::Done)
-                && !s.unmet.iter().any(|r| matches!(r, Reason::Unreachable { .. } | Reason::Switch { .. }))
+                && !s.unmet.iter().any(|r| {
+                    matches!(
+                        r,
+                        Reason::Unreachable { .. }
+                            | Reason::Switch { .. }
+                            | Reason::RepeatUnreachable { .. }
+                            | Reason::RepeatFinished { .. }
+                    )
+                })
         })
         .map(|(k, s)| (k, s.state))
         .collect();
@@ -1941,7 +1949,7 @@ pub fn quiesce_subflow(
     };
     let ev = SubflowQuiesced {
         node: node.to_string(),
-        iteration,
+        iteration: iteration.clone(),
         map_epoch,
         item_key: item_key.to_string(),
         child_instance: child.to_string(),
@@ -1953,6 +1961,15 @@ pub fn quiesce_subflow(
         guard.append(parent, _seq, new_ev)
     }
     .map_err(|e| SubflowError::Storage(e.to_string()))?;
+    // Additional #4: If this delayed quiescence unblocked the final item of a `CollectAll` map,
+    // settle the aggregate parent `Completed` receipt immediately using the map's current inputs!
+    if let Ok(post_log) = guard.log(parent)
+        && let Ok(post_started) = pinned(&post_log)
+        && let Ok(post_next) = next_of(&post_log, &post_started, clock::now())
+        && let Some(en) = post_next.enabled.iter().find(|e| e.node == node && e.iteration == iteration)
+    {
+        let _ = maybe_settle_map_aggregate(guard, parent, node, iteration, en.inputs.clone());
+    }
     Ok(())
 }
 

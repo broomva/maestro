@@ -79,12 +79,12 @@ pub struct Event {
     pub at: String,
     pub kind: String,
     pub body: serde_json::Value,
-    /// Set to `true` ONLY when the kernel itself externalized a payload in `body` to
-    /// `blobs/<sha256>.json` under `MAESTRO_BLOB_REFS=1`. Omitted when `false` so legacy v10 and
-    /// gate-off events serialize bit-for-bit identically and user data shaped like `$blob_ref` is
-    /// never misinterpreted as storage metadata (Wave 0 D13 / Round 2 Finding #11).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub externalized_blobs: bool,
+    /// Exact field pointers inside `body` (`"outputs"` or `"items[<i>].input"`) that the kernel
+    /// itself externalized to `blobs/<sha256>.json` under `MAESTRO_BLOB_REFS=1`. Omitted when
+    /// empty so legacy v10 and gate-off events serialize bit-for-bit identically, and mixed
+    /// `MapExpanded` events only hydrate fields actually externalized by the kernel (Item #11).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub externalized_fields: Vec<String>,
 }
 
 /// An event to append: the storage layer adds `seq`, `prev_event` and `at`.
@@ -269,16 +269,20 @@ fn check_line(line: &[u8], want_seq: u64, want_prev: Option<&str>) -> Result<Eve
     Ok(event)
 }
 
-/// The line to append after `log`, recording whether the kernel externalized any payload into
-/// content-addressed blob storage.
-pub(crate) fn next_line_with_blobs(log: &Log, event: &NewEvent, externalized_blobs: bool) -> Result<(Event, Vec<u8>)> {
+/// The line to append after `log`, recording the exact fields whose payloads were externalized
+/// into content-addressed blob storage.
+pub(crate) fn next_line_with_blobs(
+    log: &Log,
+    event: &NewEvent,
+    externalized_fields: Vec<String>,
+) -> Result<(Event, Vec<u8>)> {
     let stored = Event {
         seq: log.seq() + 1,
         prev_event: log.last_hash.clone(),
         at: crate::clock::now().to_string(),
         kind: event.kind.clone(),
         body: event.body.clone(),
-        externalized_blobs,
+        externalized_fields,
     };
     let mut line = serde_json::to_vec(&stored).map_err(|e| FlowError::Invalid {
         what: "Event body",

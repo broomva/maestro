@@ -763,12 +763,110 @@ nodes:
     // Reading back MUST return the exact user JSON, NOT `blob_missing`!
     let log = ledger.lock().unwrap().log(&fi).unwrap();
     let comp = log.events.iter().find(|e| e.kind == "Completed").unwrap();
-    assert!(!comp.externalized_blobs, "gate-off event must not set externalized_blobs");
+    assert!(comp.externalized_fields.is_empty(), "gate-off event must have empty externalized_fields");
     assert_eq!(comp.body["outputs"], literal_user_val);
 }
 
-/// Round 3 Item #8: In-place prefix tampering on a warm cached log MUST fail closed even when
-/// new bytes are appended afterward on the same inode!
+/// Round 4 Item #11: With `MAESTRO_BLOB_REFS=1`, a mixed `MapExpanded` containing one >16 KiB
+/// input AND one small literal user JSON shaped like `$blob_ref` MUST externalize/hydrate ONLY
+/// the large item (`items[0].input`) while preserving the literal item verbatim!
+#[test]
+fn d13_mixed_map_expanded_only_hydrates_kernel_externalized_items() {
+    let _env_guard = ENV_LOCK.lock().unwrap();
+    let (tmp, mut ledger) = make_ledger();
+    let def_path = write_map_flow_files(tmp.path(), 0);
+    let yaml = std::fs::read_to_string(&def_path).unwrap();
+    let compiled = compile_with_path(&yaml, Some(&def_path)).unwrap();
+    let owner = owner_session("s-mixed-blob");
+
+    let fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
+    let fake_hex = "b".repeat(64);
+    let literal_user_input = json!({
+        "id": "lit",
+        "$blob_ref": {
+            "sha256": fake_hex,
+            "bytes": 12345,
+            "rel_path": format!("blobs/{fake_hex}.json"),
+        }
+    });
+    let big_input = json!({
+        "id": "big",
+        "payload": "z".repeat(20 * 1024),
+    });
+
+    let cp = kernel::claim(&mut ledger, &owner, &fi, "plan").unwrap();
+    kernel::complete(
+        &mut ledger,
+        &owner,
+        &cp.token,
+        json!({ "items": [big_input.clone(), literal_user_input.clone()] }),
+        &Limits::default(),
+    )
+    .unwrap();
+
+    maestro_flow::blobs::set_blob_refs_override(Some(true));
+    let _c1 = kernel::claim(&mut ledger, &owner, &fi, "fanout").unwrap();
+    maestro_flow::blobs::set_blob_refs_override(None);
+
+    let log = ledger.lock().unwrap().log(&fi).unwrap();
+    let expanded = log.events.iter().find(|e| e.kind == "MapExpanded").unwrap();
+    assert_eq!(expanded.externalized_fields, vec!["items[0].input".to_string()]);
+    let items = expanded.body["items"].as_array().unwrap();
+    assert_eq!(items[0]["input"], big_input);
+    assert_eq!(items[1]["input"], literal_user_input);
+}
+
+/// Round 4 Item #13: Single-node `Class::Subflow` with `retry: {attempts: 1}` MUST NOT latch
+/// terminal upon claiming the last allowed attempt (internal `__subflow_child_instance` binding
+/// must be stripped when replay checks `c.inputs == *inputs`).
+#[test]
+fn d13_single_attempt_standalone_subflow_does_not_prematurely_exhaust() {
+    let (tmp, mut ledger) = make_ledger();
+    let subflows = tmp.path().join("subflows");
+    std::fs::create_dir_all(&subflows).unwrap();
+    std::fs::write(
+        subflows.join("child.yaml"),
+        "flow: child\nversion: 1\nparams: []\nworkdir: /tmp\nnodes:\n  step:\n    class: pure\n    run: [/usr/bin/true]\n",
+    )
+    .unwrap();
+    let parent_yaml = r#"
+flow: parent_sub_retry1
+version: 1
+params: []
+workdir: /tmp
+nodes:
+  run_child:
+    class: subflow
+    uses: child@1
+    retry: {attempts: 1}
+"#;
+    let parent_path = tmp.path().join("parent_sub_retry1.yaml");
+    std::fs::write(&parent_path, parent_yaml).unwrap();
+    let compiled = compile_with_path(parent_yaml, Some(&parent_path)).unwrap();
+    let cg = tmp.path().join("cg_sub1");
+    std::fs::create_dir_all(&cg).unwrap();
+    std::fs::write(cg.join("cgroup.procs"), format!("{}\n", std::process::id())).unwrap();
+    std::fs::write(cg.join("cgroup.events"), "populated 1\n").unwrap();
+    let owner = child_worker_session("s-sub-r1", &cg);
+
+    let fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
+    let c_sub = kernel::claim(&mut ledger, &owner, &fi, "run_child").unwrap();
+    let child_id = maestro_flow::InstanceId::new(c_sub.inputs.get("__subflow_child_instance").unwrap()).unwrap();
+
+    // Replay MUST still see `run_child` as Ready (NOT Exhausted/Failed) while child is running!
+    let reader = maestro_flow::Reader::new(&tmp.path().join("flows"), Options::default()).unwrap();
+    let status_mid = kernel::status(&reader.lock().unwrap(), &fi, maestro_flow::clock::now()).unwrap();
+    assert_eq!(status_mid.nodes["run_child"].state, kernel::State::Ready);
+
+    let c_step = kernel::claim(&mut ledger, &owner, &child_id, "step").unwrap();
+    kernel::complete(&mut ledger, &owner, &c_step.token, json!({ "v": 7 }), &Limits::default()).unwrap();
+    let done_sub = kernel::complete(&mut ledger, &owner, &c_sub.token, json!({}), &Limits::default()).unwrap();
+    assert!(matches!(done_sub, Completion::Completed { .. }));
+}
+
+/// Round 4 Additional P1 (D10): In-place prefix tampering on a warm cached log MUST fail closed
+/// EVEN WHEN a 100%-valid hash-chained delta line (chained to the original uncorrupted line 1)
+/// is appended on the same inode — proving the prefix SHA-256 check itself detects tampering!
 #[test]
 fn d10_warm_cache_detects_in_place_prefix_corruption_on_growth() {
     let (tmp, mut ledger) = make_ledger();
@@ -785,22 +883,33 @@ nodes:
     let compiled = compile_with_path(yaml, None).unwrap();
     let owner = owner_session("s-tamper");
     let fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
-    // Populate warm in-process cache.
-    let _warm = ledger.lock_instance(&fi).unwrap().log(&fi).unwrap();
+    let warm = ledger.lock_instance(&fi).unwrap().log(&fi).unwrap();
+    let orig_last_hash = warm.last_hash.clone().expect("seq 1 must have last_hash");
 
-    // Corrupt a byte inside the cached prefix AND append extra bytes (simulating same-inode growth).
+    // Corrupt a byte inside cached line 1 AND append a 100%-valid seq=2 event chained to the
+    // original uncorrupted line 1 hash so verify_delta alone WOULD have succeeded without the
+    // prefix SHA-256 verification!
     let log_path = tmp.path().join("flows/instances").join(fi.as_str()).join("events.jsonl");
     let mut raw = std::fs::read(&log_path).unwrap();
     let idx = raw.iter().position(|&b| b == b't').unwrap();
     raw[idx] = b'T';
-    raw.extend_from_slice(b"\n");
+    let valid_delta = serde_json::to_vec(&json!({
+        "seq": 2,
+        "prev_event": orig_last_hash,
+        "at": maestro_flow::clock::now().to_string(),
+        "kind": "Note",
+        "body": { "msg": "valid_delta" }
+    }))
+    .unwrap();
+    raw.extend_from_slice(&valid_delta);
+    raw.push(0x0a);
     std::fs::write(&log_path, &raw).unwrap();
 
     let err = ledger
         .lock_instance(&fi)
         .unwrap()
         .log(&fi)
-        .expect_err("in-place prefix corruption MUST fail closed even with a warm cache");
+        .expect_err("in-place prefix corruption with valid appended delta MUST fail closed");
     assert!(
         matches!(err.code(), "corrupt" | "torn_tail" | "chain_broken"),
         "expected log corruption error, got {}",

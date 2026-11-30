@@ -896,10 +896,37 @@ pub fn claim_as(
                 let state = state_name(after_reap_next.pending.get(node).map(|s| s.state));
                 return Err(Refusal::NotEnabled { node: node.to_string(), state }.into());
             }
-            // Additional #1: Adopt Crash-Point-B orphan (`in_flight` item with NO parent `Claimed`
-            // record in `latest_by_item`, caused by a crash between `SubflowStarted` and `Claimed`).
+            // Item #4: Under FailFast, if reaping already exhausted any item, refuse immediately
+            // BEFORE adopting any Crash-Point-B orphan sibling!
             let post_reap_claims = Claims::fold(&after_reap_log)?;
             let post_reap_st = fold_map_state(&after_reap_log, node, &enabled.iteration);
+            if matches!(on_item_failure, super::ir::OnItemFailure::FailFast)
+                && post_reap_st.items.keys().any(|ik| {
+                    !post_reap_st.completed.contains_key(ik)
+                        && post_reap_st.failed_attempts.get(ik).map_or(0, Vec::len) as u32 > *item_retry_max
+                })
+            {
+                return Err(Refusal::AttemptsExhausted { node: node.to_string(), attempts: *item_retry_max }.into());
+            }
+            // Additional #4 (crash recovery): If a crash happened between `SubflowQuiesced` and
+            // `CollectAll` aggregate `Completed`, settle it now!
+            if matches!(on_item_failure, super::ir::OnItemFailure::CollectAll)
+                && post_reap_st.in_flight.is_empty()
+                && post_reap_st.failed_unquiesced.is_empty()
+                && post_reap_st.superseded_unquiesced.is_empty()
+                && super::subflow::maybe_settle_map_aggregate(
+                    &mut guard,
+                    instance,
+                    node,
+                    enabled.iteration.clone(),
+                    enabled.inputs.clone(),
+                )
+                .unwrap_or(false)
+            {
+                return Err(Refusal::NotEnabled { node: node.to_string(), state: "done".to_string() }.into());
+            }
+            // Additional #1: Adopt Crash-Point-B orphan (`in_flight` item with NO parent `Claimed`
+            // record in `latest_by_item`, caused by a crash between `SubflowStarted` and `Claimed`).
             for k in &post_reap_st.item_order {
                 if let Some(started_ev) = post_reap_st.in_flight.get(k) {
                     let has_live_claim = post_reap_claims
@@ -1596,11 +1623,18 @@ pub fn complete_as(
             code: "invalid_child",
             detail: e.to_string(),
         })?;
+        // Additional #2: Hold `(ancestor_parent?, instance, child)` atomically in canonical sorted
+        // order and re-verify `check_child_fence_in_guard` UNDER that same guard before finalization!
+        let ancestor_id = held.started.parent_ref.as_ref().and_then(|pref| InstanceId::new(&pref.parent_instance).ok());
         drop(guard);
-        let mut guard = ledger.lock_instance_pair(&instance, &child_id)?;
+        let mut guard = match ancestor_id.as_ref() {
+            Some(anc) => ledger.lock_instances(&[anc, &instance, &child_id])?,
+            None => ledger.lock_instance_pair(&instance, &child_id)?,
+        };
         let log = guard.log(&instance)?;
         let now = wall(&log)?;
         let held = name(hold(log, session, &instance, &sha, now)?);
+        check_child_fence_in_guard(&guard, &held.log, &held.started, session, held.rec.owner_epoch, false)?;
         let clean_inputs: BTreeMap<String, String> = held
             .rec
             .inputs
@@ -1705,12 +1739,18 @@ pub fn complete_as(
             code: "invalid_child",
             detail: e.to_string(),
         })?;
-        // Re-acquire in canonical min -> max order covering both parent and child (D12).
+        // D12 + Additional #2: Hold `(ancestor_parent?, instance, child)` atomically in canonical
+        // sorted order and re-verify `check_child_fence_in_guard` UNDER that same guard!
+        let ancestor_id = held.started.parent_ref.as_ref().and_then(|pref| InstanceId::new(&pref.parent_instance).ok());
         drop(guard);
-        let mut guard = ledger.lock_instance_pair(&instance, &child_id)?;
+        let mut guard = match ancestor_id.as_ref() {
+            Some(anc) => ledger.lock_instances(&[anc, &instance, &child_id])?,
+            None => ledger.lock_instance_pair(&instance, &child_id)?,
+        };
         let log = guard.log(&instance)?;
         let now = wall(&log)?;
         let held = name(hold(log, session, &instance, &sha, now)?);
+        check_child_fence_in_guard(&guard, &held.log, &held.started, session, held.rec.owner_epoch, false)?;
         let child_log = guard.log(&child_id)?;
         // Spec §D1 D14: Derive SubflowFailed exclusively from child terminal log!
         let derived_failure = super::subflow::child_terminal_failure_reason(&child_log);

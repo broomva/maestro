@@ -26,7 +26,7 @@ impl L {
             at: "2026-11-08T00:00:00Z".into(),
             kind: "Started".into(),
             body: serde_json::to_value(&started).unwrap(),
-            externalized_blobs: false,
+            externalized_fields: Vec::new(),
         };
         L { started, events: vec![ev] }
     }
@@ -49,7 +49,7 @@ impl L {
             at: "2026-11-08T00:00:00Z".into(),
             kind: kind.into(),
             body,
-            externalized_blobs: false,
+            externalized_fields: Vec::new(),
         });
     }
     fn done(&mut self, node: &str, it: Value) {

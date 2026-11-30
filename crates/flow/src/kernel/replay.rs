@@ -992,7 +992,12 @@ impl<'a> Fold<'a> {
                     let claims = self.attempts.entry((id, i)).or_default();
                     if claims.last().is_none_or(|last| c.attempt > last.attempt) {
                         let lease_until = stamp(&c.lease_until)?;
-                        claims.push(Attempt { attempt: c.attempt, lease_until, inputs: c.inputs, spent: false });
+                        let clean_inputs = c
+                            .inputs
+                            .into_iter()
+                            .filter(|(k, _)| !k.starts_with("__map_") && !k.starts_with("__subflow_"))
+                            .collect();
+                        claims.push(Attempt { attempt: c.attempt, lease_until, inputs: clean_inputs, spent: false });
                     }
                 }
                 return Ok(Ok(Change::Inert));
@@ -1769,7 +1774,7 @@ mod tests {
             at: "2026-11-08T00:00:00Z".into(),
             kind: kind.into(),
             body,
-            externalized_blobs: false,
+            externalized_fields: Vec::new(),
         }
     }
 

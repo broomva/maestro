@@ -355,26 +355,29 @@ impl Ledger {
     /// in strict canonical lexicographic order (`min(a, b) -> max(a, b)`) (Wave 0 D12 + Finding #1).
     /// Guarantees deadlock-free concurrent parent-child map handshakes across sibling items.
     pub fn lock_instance_pair(&self, a: &InstanceId, b: &InstanceId) -> Result<WriteGuard<'_>> {
-        if a == b {
-            return self.lock_instance(a);
+        self.lock_instances(&[a, b])
+    }
+
+    /// Acquires the shared maintenance barrier (`flows.lock` SHARED) then exclusive per-instance
+    /// locks for any set of instances in strict canonical lexicographic order (deduplicated)
+    /// (Additional #2: allows nested subflow/map completion to hold `(ancestor, instance, child)`
+    /// atomically with zero lock-drop window and zero deadlock).
+    pub fn lock_instances(&self, ids: &[&InstanceId]) -> Result<WriteGuard<'_>> {
+        let mut unique: Vec<InstanceId> = ids.iter().map(|&id| id.clone()).collect();
+        unique.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        unique.dedup();
+        if unique.len() == 1 {
+            return self.lock_instance(&unique[0]);
         }
-        let (first, second) = if a.as_str() < b.as_str() { (a, b) } else { (b, a) };
         let barrier = self.acquire_maintenance_shared()?;
         let root = self.open_verified_root()?;
         let locks = Self::locks_dir(&root)?;
-        let first_lock = lock::acquire_named(&locks, &instance_lock_name(first), true, self.options.lock_wait)?;
-        let second_lock = lock::acquire_named(&locks, &instance_lock_name(second), true, self.options.lock_wait)?;
-        Ok(WriteGuard {
-            ledger: self,
-            root,
-            scope: LockScope::Pair {
-                first: first.clone(),
-                second: second.clone(),
-                _barrier: barrier,
-                _first_lock: first_lock,
-                _second_lock: second_lock,
-            },
-        })
+        let mut files = Vec::with_capacity(unique.len());
+        for id in &unique {
+            let f = lock::acquire_named(&locks, &instance_lock_name(id), true, self.options.lock_wait)?;
+            files.push(f);
+        }
+        Ok(WriteGuard { ledger: self, root, scope: LockScope::Multi { ids: unique, _barrier: barrier, _locks: files } })
     }
 
     /// Starts a new instance following the strict lock order
@@ -450,11 +453,12 @@ impl Ledger {
 enum LockScope {
     Global,
     Instance { id: InstanceId, _barrier: File, _lock: File },
-    Pair { first: InstanceId, second: InstanceId, _barrier: File, _first_lock: File, _second_lock: File },
+    Multi { ids: Vec<InstanceId>, _barrier: File, _locks: Vec<File> },
 }
 
 /// An exclusive write guard on either the whole ledger (`Ledger::lock`), a single instance
-/// (`Ledger::lock_instance`), or a canonical-ordered pair (`Ledger::lock_instance_pair`).
+/// (`Ledger::lock_instance`), or a canonical-ordered set (`Ledger::lock_instance_pair` /
+/// `Ledger::lock_instances`).
 #[derive(Debug)]
 pub struct WriteGuard<'a> {
     ledger: &'a Ledger,
@@ -480,7 +484,7 @@ impl WriteGuard<'_> {
         match &self.scope {
             LockScope::Global => true,
             LockScope::Instance { id: locked, .. } => locked == id,
-            LockScope::Pair { first, second, .. } => first == id || second == id,
+            LockScope::Multi { ids, .. } => ids.iter().any(|x| x == id),
         }
     }
 }
@@ -510,13 +514,34 @@ struct TailCheckpoint {
 
 const SNAPSHOT_VERSION: u32 = 2;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct CachedLog {
     ino: u64,
     log_bytes: u64,
     stat_key: String,
+    prefix_hasher: sha2::Sha256,
     prefix_sha256: String,
     log: std::sync::Arc<Log>,
+}
+
+fn finish_sha256(hasher: &sha2::Sha256) -> String {
+    use sha2::Digest as _;
+    let digest = hasher.clone().finalize();
+    let mut out = String::with_capacity(7 + 64);
+    out.push_str("sha256:");
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn sha256_of(bytes: &[u8]) -> (sha2::Sha256, String) {
+    use sha2::Digest as _;
+    let mut h = sha2::Sha256::new();
+    h.update(bytes);
+    let hex = finish_sha256(&h);
+    (h, hex)
 }
 
 static VERIFIED_TAIL_CACHE: std::sync::OnceLock<
@@ -594,11 +619,18 @@ fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
                 let mut merged = (*cached.log).clone();
                 merged.events.extend(delta_events);
                 merged.last_hash = new_last_hash;
+                let mut next_hasher = cached.prefix_hasher.clone();
+                {
+                    use sha2::Digest as _;
+                    next_hasher.update(&bytes[prefix_len..]);
+                }
+                let next_sha = finish_sha256(&next_hasher);
                 let updated = CachedLog {
                     ino: cur_ino,
                     log_bytes: bytes.len() as u64,
                     stat_key: cur_stat,
-                    prefix_sha256: log::line_hash(&bytes),
+                    prefix_hasher: next_hasher,
+                    prefix_sha256: next_sha,
                     log: std::sync::Arc::new(merged.clone()),
                 };
                 if let Ok(mut map) = tail_cache().lock() {
@@ -609,6 +641,7 @@ fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
             // Prefix digest mismatched or delta verification failed: verify strictly from byte 0
             // so any in-place corruption fails closed identically to a cold read!
             let verified = log::verify(id, &bytes)?;
+            let (prefix_hasher, prefix_sha256) = sha256_of(&bytes);
             if let Ok(mut map) = tail_cache().lock() {
                 map.insert(
                     cache_key,
@@ -616,7 +649,8 @@ fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
                         ino: cur_ino,
                         log_bytes: bytes.len() as u64,
                         stat_key: cur_stat,
-                        prefix_sha256: log::line_hash(&bytes),
+                        prefix_hasher,
+                        prefix_sha256,
                         log: std::sync::Arc::new(verified.clone()),
                     },
                 );
@@ -628,6 +662,7 @@ fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
     match dir.read(EVENTS, log::MAX_LOG)? {
         Some(bytes) => {
             let verified = log::verify(id, &bytes)?;
+            let (prefix_hasher, prefix_sha256) = sha256_of(&bytes);
             if let Ok(mut map) = tail_cache().lock() {
                 map.insert(
                     cache_key,
@@ -635,7 +670,8 @@ fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
                         ino: cur_ino,
                         log_bytes: bytes.len() as u64,
                         stat_key: cur_stat,
-                        prefix_sha256: log::line_hash(&bytes),
+                        prefix_hasher,
+                        prefix_sha256,
                         log: std::sync::Arc::new(verified.clone()),
                     },
                 );
@@ -646,25 +682,47 @@ fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
     }
 }
 
-fn write_snapshot_advisory(root: &Dir, dir: &Dir, id: &InstanceId, log: &Log) {
+/// Updates the in-process authenticated tail cache in O(|appended_line|) via the streaming
+/// `Sha256` hasher (ZERO full-file reread on warm appends — Additional P1 D10!) and writes the
+/// constant-size O(1) `snap.json` checkpoint atomically.
+fn write_snapshot_advisory(root: &Dir, dir: &Dir, id: &InstanceId, log: &Log, appended_line: &[u8]) {
     let Some((log_bytes, ino)) = dir.stat_size_ino(EVENTS) else {
         return;
     };
     let stat_key = dir.stat_key(EVENTS);
     if let Ok(root_id) = root.id()
-        && let Ok(Some(raw)) = dir.read(EVENTS, log::MAX_LOG)
         && let Ok(mut map) = tail_cache().lock()
     {
-        map.insert(
-            (root_id, id.clone()),
-            CachedLog {
-                ino,
-                log_bytes,
-                stat_key: stat_key.clone(),
-                prefix_sha256: log::line_hash(&raw),
-                log: std::sync::Arc::new(log.clone()),
-            },
-        );
+        let key = (root_id, id.clone());
+        let next_hash = if let Some(prev) = map.get(&key)
+            && prev.ino == ino
+            && prev.log_bytes + appended_line.len() as u64 == log_bytes
+        {
+            let mut h = prev.prefix_hasher.clone();
+            {
+                use sha2::Digest as _;
+                h.update(appended_line);
+            }
+            let hex = finish_sha256(&h);
+            Some((h, hex))
+        } else if log_bytes == appended_line.len() as u64 {
+            Some(sha256_of(appended_line))
+        } else {
+            dir.read(EVENTS, log::MAX_LOG).ok().flatten().map(|raw| sha256_of(&raw))
+        };
+        if let Some((prefix_hasher, prefix_sha256)) = next_hash {
+            map.insert(
+                key,
+                CachedLog {
+                    ino,
+                    log_bytes,
+                    stat_key: stat_key.clone(),
+                    prefix_hasher,
+                    prefix_sha256,
+                    log: std::sync::Arc::new(log.clone()),
+                },
+            );
+        }
     }
     let ckpt = TailCheckpoint {
         version: SNAPSHOT_VERSION,
@@ -819,11 +877,11 @@ impl WriteGuard<'_> {
         let line_no_nl = &line[..line.len().saturating_sub(1)];
         log.last_hash = Some(log::line_hash(line_no_nl));
         log.events.push(stored.clone());
-        // D10: Atomically refresh advisory O(1) tail checkpoint + in-process verified cache.
-        write_snapshot_advisory(&self.root, &dir, id, &log);
+        // D10: Refresh authenticated tail cache in O(|line|) + constant-size snap.json checkpoint.
+        write_snapshot_advisory(&self.root, &dir, id, &log, &line);
         let cache = match self.scope {
             LockScope::Global => self.sync_projection(),
-            LockScope::Instance { .. } | LockScope::Pair { .. } => {
+            LockScope::Instance { .. } | LockScope::Multi { .. } => {
                 projection::sync_one(&self.root, &self.ledger.layout, &self.ledger.epoch, self.ledger.root_id, id, &log)
                     .into()
             }
