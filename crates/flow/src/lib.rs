@@ -122,6 +122,7 @@ pub mod clock;
 pub mod dogfood;
 pub mod driver;
 mod error;
+pub mod store;
 #[cfg(test)]
 extern crate self as maestro_flow;
 #[cfg(test)]

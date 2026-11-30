@@ -2,9 +2,9 @@
 //! repeated or malformed ids and fields outside a node's class, expand forks, then
 //! [`ir::validate`] and check every guard ([`jq::check`]).
 
-use super::definition::{ClassDef, Definition, NodeDef};
+use super::definition::{ClassDef, Definition, NeedDef, NodeDef};
 use super::error::CompileError;
-use super::ir::{self, Case, Class, Exit, Input, Ir, Launch, Need, Node, Repeat, RouteRef, Wait};
+use super::ir::{self, Case, Class, EmitMode, Exit, Input, Ir, Launch, Need, Node, Repeat, RouteRef, Tier, Wait};
 use super::jq;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,10 +57,13 @@ const CLASS_FIELDS: &[(ClassDef, &[&str])] = &[
             "provider_pool",
             "on_item_failure",
             "item_retry",
+            "emit",
+            "stagger_secs",
             "uses",
             "with",
         ],
     ),
+    (ClassDef::Compile, &["from", "policy"]),
 ];
 
 fn unique<'a>(kind: &'static str, ids: impl IntoIterator<Item = &'a str>) -> Result<(), CompileError> {
@@ -316,33 +319,43 @@ fn compile_def(
         }
         let mut subflow_ir_hash = String::new();
         if matches!(n.class, ClassDef::Subflow | ClassDef::Map) {
-            let uses_str =
-                n.uses.as_ref().and_then(|v| v.as_str()).ok_or_else(|| {
-                    CompileError::invalid(format!("node {id} requires a string uses: <flow>@<version>"))
-                })?;
-            if uses_str.contains("..") || uses_str.contains('/') || uses_str.contains('\\') {
-                return Err(CompileError::SubflowPathEscape { uses: uses_str.to_string(), path: uses_str.to_string() });
-            }
-            let (name, ver) = ir::parse_pinned_uses(uses_str).ok_or_else(|| {
+            let uses_str = n.uses.as_ref().and_then(|v| v.as_str()).ok_or_else(|| {
                 CompileError::invalid(format!(
-                    "node {id} uses {uses_str:?}, which must be version-pinned as <flow>@<version>"
+                    "node {id} requires a string uses: <flow>@<version> or dynamic(<compile_node>)"
                 ))
             })?;
-            if let Some(existing) = subflows.get(uses_str) {
-                subflow_ir_hash = ir::content_hash(existing)?;
+            if ir::parse_dynamic_uses(uses_str).is_some() {
+                // Dynamic subflow IR comes from a verified `SubflowCompiled` + `GraphAuthorized`
+                // pair at runtime; no static subflow YAML is loaded at compile time.
+                subflow_ir_hash = String::new();
             } else {
-                let (src, child_path, child_fd) = resolve_subflow_source(uses_str, &inline_subflows, path, dir_fd)?;
-                let next_fd = child_fd.as_ref().or(dir_fd);
-                let compiled_child = compile_inner(&src, child_path.as_deref(), next_fd, depth + 1, visiting)?;
-                if compiled_child.ir().flow != name || compiled_child.ir().version != ver {
-                    return Err(CompileError::invalid(format!(
-                        "node {id} pins {uses_str} but resolved subflow is {}@{}",
-                        compiled_child.ir().flow,
-                        compiled_child.ir().version
-                    )));
+                if uses_str.contains("..") || uses_str.contains('/') || uses_str.contains('\\') {
+                    return Err(CompileError::SubflowPathEscape {
+                        uses: uses_str.to_string(),
+                        path: uses_str.to_string(),
+                    });
                 }
-                subflow_ir_hash = compiled_child.hash().to_string();
-                subflows.insert(uses_str.to_string(), compiled_child.ir().clone());
+                let (name, ver) = ir::parse_pinned_uses(uses_str).ok_or_else(|| {
+                    CompileError::invalid(format!(
+                        "node {id} uses {uses_str:?}, which must be version-pinned as <flow>@<version> or dynamic(<compile_node>)"
+                    ))
+                })?;
+                if let Some(existing) = subflows.get(uses_str) {
+                    subflow_ir_hash = ir::content_hash(existing)?;
+                } else {
+                    let (src, child_path, child_fd) = resolve_subflow_source(uses_str, &inline_subflows, path, dir_fd)?;
+                    let next_fd = child_fd.as_ref().or(dir_fd);
+                    let compiled_child = compile_inner(&src, child_path.as_deref(), next_fd, depth + 1, visiting)?;
+                    if compiled_child.ir().flow != name || compiled_child.ir().version != ver {
+                        return Err(CompileError::invalid(format!(
+                            "node {id} pins {uses_str} but resolved subflow is {}@{}",
+                            compiled_child.ir().flow,
+                            compiled_child.ir().version
+                        )));
+                    }
+                    subflow_ir_hash = compiled_child.hash().to_string();
+                    subflows.insert(uses_str.to_string(), compiled_child.ir().clone());
+                }
             }
         }
         let mut node = build_node(&id, n, &need, subflow_ir_hash)?;
@@ -409,18 +422,49 @@ fn different_from(id: &str, provider: &str) -> Result<Vec<RouteRef>, CompileErro
     };
     let mut refs = Vec::new();
     for arg in args.split(',').map(str::trim) {
-        let r = match arg.strip_prefix("params.") {
-            Some(name) if is_word(name) => RouteRef::Param { name: name.to_string() },
-            None if is_word(arg) => RouteRef::Node { node: arg.to_string() },
-            _ => {
+        let r = if let Some(name) = arg.strip_prefix("params.") {
+            if is_word(name) {
+                RouteRef::Param { name: name.to_string() }
+            } else {
                 return Err(CompileError::invalid(format!(
-                    "node {id} routing.provider names {arg:?}, which is neither a node id nor params.<name>"
+                    "node {id} routing.provider names {arg:?}, which is not a valid param name"
                 )));
             }
+        } else if let Some(node_name) = arg.strip_prefix("item.") {
+            if is_word(node_name) {
+                RouteRef::Item { node: node_name.to_string() }
+            } else {
+                return Err(CompileError::invalid(format!(
+                    "node {id} routing.provider names {arg:?}, which is not a valid item.<node> reference"
+                )));
+            }
+        } else if is_word(arg) {
+            RouteRef::Node { node: arg.to_string() }
+        } else {
+            return Err(CompileError::invalid(format!(
+                "node {id} routing.provider names {arg:?}, which is neither a node id, params.<name>, nor item.<node>"
+            )));
         };
         refs.push(r);
     }
     Ok(refs)
+}
+
+/// Parses `routing.tier: at_least(T0|T1|T2|T3)` (IR v11 P2).
+fn min_tier(id: &str, tier_expr: &str) -> Result<Option<Tier>, CompileError> {
+    let trimmed = tier_expr.trim();
+    let Some(rest) = trimmed.strip_prefix("at_least(") else {
+        return Ok(None);
+    };
+    let Some(arg) = rest.strip_suffix(')') else {
+        return Err(CompileError::invalid(format!("node {id} routing.tier {tier_expr:?} does not close")));
+    };
+    let Some(t) = Tier::parse(arg) else {
+        return Err(CompileError::invalid(format!(
+            "node {id} routing.tier {tier_expr:?} names unknown tier {arg:?}; expected T0, T1, T2, or T3"
+        )));
+    };
+    Ok(Some(t))
 }
 
 fn is_word(s: &str) -> bool {
@@ -438,7 +482,12 @@ fn build_node(
         Some(provider) => different_from(id, provider)?,
         None => Vec::new(),
     };
-    let launch = Launch { pinned_agent: None, performer: n.performer, skill: n.skill, routing, different_from };
+    let min_tier = match routing.get("tier") {
+        Some(tier_expr) => min_tier(id, tier_expr)?,
+        None => None,
+    };
+    let launch =
+        Launch { pinned_agent: None, performer: n.performer, skill: n.skill, routing, different_from, min_tier };
     let wait = match n.wait {
         Some(w) => {
             Some(Wait { heartbeat: seconds(&format!("node {id} wait.heartbeat"), &w.heartbeat)?, external: w.external })
@@ -507,20 +556,51 @@ fn build_node(
             provider_pool: n.provider_pool.unwrap_or_default(),
             on_item_failure: n.on_item_failure.unwrap_or_default(),
             item_retry_max: n.item_retry.map(|r| r.max).unwrap_or(0),
+            emit: n.emit.unwrap_or(EmitMode::All),
+            stagger_secs: n.stagger_secs,
             uses: n.uses.and_then(|v| v.as_str().map(ToOwned::to_owned)).unwrap_or_default(),
             subflow_ir_hash,
             with: n.with.unwrap_or_default(),
         },
+        ClassDef::Compile => Class::Compile { from: n.from.unwrap_or_default(), policy: n.policy },
     };
+    let mut parsed_needs = Vec::new();
+    for entry in &n.needs {
+        match entry {
+            NeedDef::Simple(name) => {
+                for x in need(name) {
+                    if !parsed_needs.contains(&x) {
+                        parsed_needs.push(x);
+                    }
+                }
+            }
+            NeedDef::Settled(s) => {
+                let quorum_bps = match s.quorum {
+                    Some(q) => {
+                        if !q.is_finite() || q <= 0.0 || q > 1.0 {
+                            return Err(CompileError::invalid(format!(
+                                "node {id} settled need quorum must be in (0.0, 1.0], got {q}"
+                            )));
+                        }
+                        Some((q * 10_000.0).round() as u32)
+                    }
+                    None => None,
+                };
+                let x = Need::Settled {
+                    node: s.settled.clone(),
+                    min: s.min,
+                    quorum_bps,
+                    require_succeeded: s.require_succeeded,
+                };
+                if !parsed_needs.contains(&x) {
+                    parsed_needs.push(x);
+                }
+            }
+        }
+    }
     Ok(Node {
         class,
-        // A node needed twice (named again, or through a fork) is needed once.
-        needs: n.needs.iter().flat_map(need).fold(Vec::new(), |mut needs, x| {
-            if !needs.contains(&x) {
-                needs.push(x);
-            }
-            needs
-        }),
+        needs: parsed_needs,
         switch: n.switch.map(|s| Case { on: s.on, value: s.case }),
         retry: n.retry.map(|r| r.attempts),
         cancel_after: n.cancel.map(|c| seconds(&format!("node {id} cancel.after"), &c.after)).transpose()?,
@@ -627,7 +707,11 @@ fn check_no_outputs_placeholders(ir: &Ir) -> Result<(), CompileError> {
             Class::Pure { run } | Class::Observe { run, .. } => vec![run],
             Class::Work { verify, .. } => vec![verify],
             Class::Effect { run, reconcile, .. } => vec![run, reconcile],
-            Class::Choice { .. } | Class::Human { .. } | Class::Subflow { .. } | Class::Map { .. } => vec![],
+            Class::Choice { .. }
+            | Class::Human { .. }
+            | Class::Subflow { .. }
+            | Class::Map { .. }
+            | Class::Compile { .. } => vec![],
         };
         words.extend(commands.into_iter().flatten().chain(&n.snapshot).map(|w| (format!("node {id}"), w)));
     }

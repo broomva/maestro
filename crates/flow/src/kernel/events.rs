@@ -82,14 +82,22 @@ pub fn marker_digest(marker: &str) -> String {
     crate::log::line_hash(marker.as_bytes())
 }
 
-/// Who performed an attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Who performed an attempt (extended in IR v11 P2 with host-attested provider, tier, node, lineage).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Performer {
     pub harness: String,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lineage: Vec<String>,
 }
 
 /// A verify or observe command the kernel ran, and its exit status.
@@ -634,6 +642,80 @@ impl KernelEvent for EffectReconciled {
 }
 impl KernelEvent for SubflowQuiesced {
     const KIND: &'static str = "SubflowQuiesced";
+}
+
+/// Emitted per settled item on a streaming map (`emit: per_item`, IR v11 P1) so downstream
+/// `Need::Settled` consumers unblock immediately without waiting for the entire map.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MapItemSettled {
+    pub node: String,
+    pub iteration: Iteration,
+    pub map_epoch: u64,
+    pub item_key: String,
+    pub child_instance: String,
+    /// `"succeeded"` | `"dead_lettered"` | `"failed"`.
+    pub status: String,
+    #[serde(default)]
+    pub outputs: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performer: Option<Performer>,
+}
+
+impl KernelEvent for MapItemSettled {
+    const KIND: &'static str = "MapItemSettled";
+}
+
+/// Emitted when an item exhausts `item_retry_max` under `OnItemFailure::DeadLetter` (IR v11 P1).
+/// Excluded from `Need::Settled { require_succeeded: true }` and holds stop-gate open until acknowledged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemDeadLettered {
+    pub node: String,
+    pub iteration: Iteration,
+    pub map_epoch: u64,
+    pub item_key: String,
+    pub child_instance: String,
+    pub reason: String,
+    pub attempts: u32,
+}
+
+impl KernelEvent for ItemDeadLettered {
+    const KIND: &'static str = "ItemDeadLettered";
+}
+
+/// Emitted by `Class::Compile` upon validating & lowering an `ExecutionGraph@1` (IR v11 P3).
+/// Non-executable on its own: dynamic consumers (`uses: dynamic(<node>)`) require a matching
+/// [`GraphAuthorized`] event before claiming.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubflowCompiled {
+    pub node: String,
+    pub iteration: Iteration,
+    pub source_digest: String,
+    pub ir_hash: String,
+    pub policy_hash: String,
+    pub base_sha: String,
+    pub requires_owner_approval: bool,
+    pub ir: Ir,
+}
+
+impl KernelEvent for SubflowCompiled {
+    const KIND: &'static str = "SubflowCompiled";
+}
+
+/// Authorization receipt unlocking a compiled dynamic subflow (`uses: dynamic(<node>)`, IR v11 P3).
+/// Invalidated automatically if `base_sha` changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphAuthorized {
+    pub node: String,
+    pub iteration: Iteration,
+    pub source_digest: String,
+    pub ir_hash: String,
+    pub base_sha: String,
+    pub authorized_by: String,
+    pub owner_approved: bool,
+}
+
+impl KernelEvent for GraphAuthorized {
+    const KIND: &'static str = "GraphAuthorized";
 }
 
 /// The digest of a `map` or `subflow` receipt at IR version 10 binding its attested performer union.

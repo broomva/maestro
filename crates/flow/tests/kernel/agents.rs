@@ -163,6 +163,7 @@ fn a_launch_spec_is_given_only_for_an_agent_performer() {
         skill: Some("dogfood".into()),
         routing: Default::default(),
         different_from: Vec::new(),
+        min_tier: None,
     };
     let Some(LaunchSpec::Agent(spec)) = agents::launch_spec(&launch(Some("agent:verifier"))) else { panic!() };
     assert_eq!(spec.agent, "verifier");

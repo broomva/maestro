@@ -123,6 +123,8 @@ pub enum Work {
     },
     /// A human node whose answer this clone sees on `origin/main`: `flow ask` takes it.
     Answer { node: String, iteration: Iteration, ask_id: String, ledger: String },
+    /// A map item that exhausted retries under `on_item_failure: dead_letter` (IR v11 P1).
+    DeadLetter { node: String, item_key: String, child_instance: String },
 }
 
 /// Someone else the instance waits on (see the module docs).
@@ -188,6 +190,9 @@ impl Assessment {
                 ),
                 Work::Answer { node, ask_id, .. } => format!(
                     "the owner's answer to ask {ask_id} is on main: take it with `maestro flow ask --instance {i} --node-id {node}`"
+                ),
+                Work::DeadLetter { node, item_key, child_instance } => format!(
+                    "dead-lettered map item {item_key} on node {node} (child {child_instance}) requires explicit handling"
                 ),
             })
             .collect()
@@ -281,6 +286,15 @@ pub(crate) fn assess(
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    if !retired {
+        for ev in &log.events {
+            if ev.kind == super::events::ItemDeadLettered::KIND
+                && let Ok(dl) = serde_json::from_value::<super::events::ItemDeadLettered>(ev.body.clone())
+            {
+                work.push(Work::DeadLetter { node: dl.node, item_key: dl.item_key, child_instance: dl.child_instance });
             }
         }
     }

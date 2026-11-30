@@ -328,12 +328,80 @@ pub fn provider_of(harness: &str) -> Option<&'static str> {
     }
 }
 
-/// `routing.provider: different_from(...)` on `node` (BRO-3828), checked for `who`: every argument
-/// must name an attested provider (a param from [`PROVIDERS`], or the provider of the performer the
-/// consumed receipt of a node records), and `who`'s provider must be attested and differ from
-/// each. With no `who` (a claim that names no performer), only the arguments are checked.
+/// Normalizes any attested harness, provider account ID, or provider name into its canonical
+/// model-family vendor (`anthropic`, `openai`, `google`, `xai`) so different accounts on the same
+/// vendor family can never satisfy `different_from(...)` (IR v11 P2).
+pub fn vendor_of(raw: &str) -> Option<&'static str> {
+    let s = raw.trim().to_ascii_lowercase();
+    if matches!(s.as_str(), "claude" | "claude-code" | "claudeagent" | "holon" | "anthropic" | "anthropic-api")
+        || s.starts_with("claude_")
+        || s.starts_with("claude-")
+    {
+        return Some("anthropic");
+    }
+    if matches!(s.as_str(), "codex" | "openai" | "openai-api") || s.starts_with("codex_") || s.starts_with("codex-") {
+        return Some("openai");
+    }
+    if matches!(s.as_str(), "gemini" | "gemini-vertex" | "antigravity" | "antigravity-personal" | "google")
+        || s.starts_with("gemini_")
+        || s.starts_with("gemini-")
+    {
+        return Some("google");
+    }
+    if matches!(s.as_str(), "grok" | "xai") || s.starts_with("grok_") || s.starts_with("grok-") {
+        return Some("xai");
+    }
+    None
+}
+
+fn performer_vendor(perf: &Performer) -> Option<&'static str> {
+    perf.provider.as_deref().and_then(vendor_of).or_else(|| vendor_of(&perf.harness))
+}
+
+/// `routing.provider: different_from(...)` and `routing.tier: at_least(T)` on `node` (BRO-3828 +
+/// IR v11 P2), checked for `who`:
+/// - Enforces `min_tier` (`TierFloorViolated` / error when missing or below floor) and
+///   `lineage.len() <= MAX_PERFORMER_LINEAGE`.
+/// - Normalizes every provider/account to its canonical vendor (`vendor_of`) so same-vendor
+///   aliases (e.g. `claudeAgent` vs `holon`, or `codex_team` vs `openai-api`) cannot bypass
+///   cross-vendor review.
+/// - Supports `RouteRef::Item { node }` resolving ONLY the specific item's producer vendor rather
+///   than the union of an entire map.
 fn route(log: &Log, started: &Started, node: &str, who: Option<&Performer>) -> Result<(), String> {
-    let refs = started.ir.nodes.get(node).and_then(|n| n.class.launch()).map_or(&[][..], |l| &l.different_from[..]);
+    let launch = started.ir.nodes.get(node).and_then(|n| n.class.launch());
+    let refs = launch.map_or(&[][..], |l| &l.different_from[..]);
+    let min_tier = launch.and_then(|l| l.min_tier);
+
+    // Enforce attested lineage ceiling & tier floor whenever `who` is supplied.
+    if let Some(w) = who {
+        if w.lineage.len() > maestro_core::session::MAX_PERFORMER_LINEAGE {
+            return Err(format!(
+                "performer lineage length {} exceeds max attested depth {}",
+                w.lineage.len(),
+                maestro_core::session::MAX_PERFORMER_LINEAGE
+            ));
+        }
+        if let Some(req_tier) = min_tier {
+            let actual = w.tier.as_deref().and_then(super::ir::Tier::parse);
+            match actual {
+                Some(t) if t >= req_tier => {}
+                Some(t) => {
+                    return Err(format!(
+                        "tier_floor_violated: node {node} requires at least {}, got {}",
+                        req_tier.as_str(),
+                        t.as_str()
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "tier_floor_violated: node {node} requires at least {}, but performer attests no tier",
+                        req_tier.as_str()
+                    ));
+                }
+            }
+        }
+    }
+
     if refs.is_empty() {
         return Ok(());
     }
@@ -346,7 +414,8 @@ fn route(log: &Log, started: &Started, node: &str, who: Option<&Performer>) -> R
                 let Some(p) = started.params.get(name).and_then(Value::as_str) else {
                     return Err(format!("params.{name} names no provider"));
                 };
-                excluded.push((format!("params.{name}"), p.to_string()));
+                let v = vendor_of(p).unwrap_or(p);
+                excluded.push((format!("params.{name}"), v.to_string()));
             }
             RouteRef::Node { node: m } => {
                 if doc.is_none() {
@@ -363,30 +432,72 @@ fn route(log: &Log, started: &Started, node: &str, who: Option<&Performer>) -> R
                     };
                     // Empty map (0 items) excludes no providers; any completed child must be attested.
                     for (idx, perf) in arr.iter().enumerate() {
+                        let prov = perf.get("provider").and_then(Value::as_str);
                         let harness = perf.get("harness").and_then(Value::as_str);
-                        let Some(p) = harness.and_then(provider_of) else {
+                        let Some(v) = prov.and_then(vendor_of).or_else(|| harness.and_then(vendor_of)) else {
                             return Err(format!(
                                 "child performer #{idx} of {m} records no attested provider (harness {harness:?})"
                             ));
                         };
-                        excluded.push((format!("{m}[{idx}]"), p.to_string()));
+                        excluded.push((format!("{m}[{idx}]"), v.to_string()));
                     }
                 } else {
-                    let harness = doc.as_ref().and_then(|d| d["nodes"][m.as_str()]["performer"]["harness"].as_str());
-                    let Some(p) = harness.and_then(provider_of) else {
+                    let perf = doc.as_ref().map(|d| &d["nodes"][m.as_str()]["performer"]);
+                    let prov = perf.and_then(|p| p.get("provider")).and_then(Value::as_str);
+                    let harness = perf.and_then(|p| p.get("harness")).and_then(Value::as_str);
+                    let Some(v) = prov.and_then(vendor_of).or_else(|| harness.and_then(vendor_of)) else {
                         return Err(format!("the receipt of {m} records no attested provider (harness {harness:?})"));
                     };
-                    excluded.push((m.clone(), p.to_string()));
+                    excluded.push((m.clone(), v.to_string()));
                 }
+            }
+            RouteRef::Item { node: producer } => {
+                // Per-item producer attribution (IR v11 P2): resolve ONLY this item's producer
+                // vendor from `params.producer_provider` / `params.<producer>_provider` or from
+                // the `Completed` / `MapItemSettled` receipt of `producer` matching `params.item_key`.
+                let item_key = started.params.get("item_key").and_then(Value::as_str);
+                let from_param = started
+                    .params
+                    .get(format!("{producer}_provider"))
+                    .or_else(|| started.params.get("producer_provider"))
+                    .and_then(Value::as_str)
+                    .and_then(vendor_of);
+                let from_settled = item_key.and_then(|ik| {
+                    log.events.iter().rev().find_map(|ev| {
+                        if ev.kind == super::events::MapItemSettled::KIND
+                            && let Ok(ms) = serde_json::from_value::<super::events::MapItemSettled>(ev.body.clone())
+                            && ms.node == *producer
+                            && ms.item_key == ik
+                        {
+                            ms.performer.as_ref().and_then(performer_vendor)
+                        } else {
+                            None
+                        }
+                    })
+                });
+                let from_node = log.events.iter().rev().find_map(|ev| {
+                    if ev.kind == Completed::KIND
+                        && let Ok(c) = serde_json::from_value::<Completed>(ev.body.clone())
+                        && c.node == *producer
+                    {
+                        c.performer.as_ref().and_then(performer_vendor)
+                    } else {
+                        None
+                    }
+                });
+                let Some(v) = from_param.or(from_settled).or(from_node) else {
+                    return Err(format!("item.{producer} records no attested producer provider"));
+                };
+                excluded.push((format!("item.{producer}"), v.to_string()));
             }
         }
     }
     let Some(who) = who else { return Ok(()) };
-    let Some(mine) = provider_of(&who.harness) else {
+    let Some(mine) = performer_vendor(who) else {
         return Err(format!("the performer's harness {} has no attested provider", who.harness));
     };
     if let Some((from, _)) = excluded.iter().find(|(_, p)| p == mine) {
-        return Err(format!("the performer's provider {mine} is the provider of {from}"));
+        return Err(format!("the performer's vendor {mine} matches the vendor of {from}"));
     }
     Ok(())
 }
@@ -394,8 +505,12 @@ fn route(log: &Log, started: &Started, node: &str, who: Option<&Performer>) -> R
 fn performer(session: &VerifiedSession) -> Performer {
     Performer {
         harness: session.harness().map_or("unknown", |h| h.as_str()).to_string(),
-        model: None,
+        model: session.model().map(str::to_string),
         session: Some(session.session().to_string()),
+        provider: session.provider().map(str::to_string),
+        tier: session.tier().map(str::to_string),
+        node: session.node().map(|n| n.as_str().to_string()),
+        lineage: session.lineage().to_vec(),
     }
 }
 
@@ -960,9 +1075,24 @@ pub fn claim_as(
     // eligible item in preserved `item_order`, acquire transitive lock with TOCTOU + fence
     // re-verification, and bind!
     let mut map_claim_meta: Option<(String, String)> = None;
-    if let Class::Map { over, item_key: item_key_expr, item_retry_max, on_item_failure, ready_when, .. } = &n.class {
+    if let Class::Map {
+        over, item_key: item_key_expr, item_retry_max, on_item_failure, ready_when, stagger_secs, ..
+    } = &n.class
+    {
         let caller_owner = owner(session)?;
         let cur_state = fold_map_state(&log, node, &enabled.iteration);
+        // Wave 1 P1: Enforce `stagger_secs` between sibling map spawns!
+        if let Some(stagger) = stagger_secs
+            && *stagger > 0
+            && let Some(last_at) = &cur_state.last_started_at
+            && let Ok(last_ts) = last_at.parse::<Timestamp>()
+        {
+            let elapsed = now.duration_since(last_ts).as_secs();
+            if elapsed < *stagger as i64 {
+                let remaining = (*stagger as i64 - elapsed).max(1) as u64;
+                return Err(Refusal::StaggerWaiting { node: node.to_string(), retry_after_secs: remaining }.into());
+            }
+        }
         if cur_state.latest_epoch.is_none() {
             let doc = guard_input(&log, &started, node)?;
             let specs = extract_map_items(&doc, over, item_key_expr).map_err(|detail| Refusal::ChildFenced {
@@ -1479,6 +1609,94 @@ fn hold(
     Ok(Held { log, started, rec, next, effect_started, audit: session.audit().cloned(), who })
 }
 
+/// Authorizes a compiled dynamic `ExecutionGraph@1` (`SubflowCompiled` -> `GraphAuthorized`,
+/// IR v11 P3) so downstream `uses: dynamic(<compile_node>)` nodes become claimable.
+///
+/// Enforces the non-circular authority contract:
+/// - Must match the exact `(expected_ir_hash, expected_base_sha)` recorded on `SubflowCompiled`.
+/// - If `started.params.base_sha` is present and differs from `expected_base_sha`, refuses with
+///   `GraphNotAuthorized` (`base_sha` drift invalidates authorization).
+/// - If `SubflowCompiled.requires_owner_approval == true`, refuses with `OwnerApprovalRequired`
+///   unless `owner_approved == true` (attested owner approval).
+pub fn authorize_graph(
+    ledger: &mut Ledger,
+    session: &VerifiedSession,
+    instance: &InstanceId,
+    compile_node: &str,
+    expected_ir_hash: &str,
+    expected_base_sha: &str,
+    owner_approved: bool,
+) -> Result<Appended, KernelError> {
+    let mut guard = lock_instance_or_parent(ledger, instance)?;
+    let log = guard.log(instance)?;
+    let started = pinned(&log)?;
+    if started.parent_ref.is_some() {
+        check_child_fence_in_guard(&guard, &log, &started, session, None, false)?;
+    } else {
+        check_owner(&log, &started, instance, session)?;
+    }
+    let compiled = log
+        .events
+        .iter()
+        .rev()
+        .find_map(|ev| {
+            if ev.kind == super::events::SubflowCompiled::KIND
+                && let Ok(c) = serde_json::from_value::<super::events::SubflowCompiled>(ev.body.clone())
+                && c.node == compile_node
+            {
+                Some(c)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| Refusal::GraphNotAuthorized {
+            node: compile_node.to_string(),
+            detail: format!("no SubflowCompiled receipt found for compile node {compile_node:?}"),
+        })?;
+    if compiled.ir_hash != expected_ir_hash {
+        return Err(Refusal::GraphNotAuthorized {
+            node: compile_node.to_string(),
+            detail: format!("ir_hash mismatch: expected {expected_ir_hash}, compiled {}", compiled.ir_hash),
+        }
+        .into());
+    }
+    if compiled.base_sha != expected_base_sha {
+        return Err(Refusal::GraphNotAuthorized {
+            node: compile_node.to_string(),
+            detail: format!("base_sha mismatch: expected {expected_base_sha}, compiled {}", compiled.base_sha),
+        }
+        .into());
+    }
+    if let Some(current_base) = started.params.get("base_sha").and_then(Value::as_str)
+        && current_base != compiled.base_sha
+    {
+        return Err(Refusal::GraphNotAuthorized {
+            node: compile_node.to_string(),
+            detail: format!("base_sha drifted: compiled {} != current {}", compiled.base_sha, current_base),
+        }
+        .into());
+    }
+    if compiled.requires_owner_approval && !owner_approved {
+        return Err(Refusal::OwnerApprovalRequired {
+            node: compile_node.to_string(),
+            detail: format!("ir_hash={} requires explicit owner approval before authorization", compiled.ir_hash),
+        }
+        .into());
+    }
+    let auth = super::events::GraphAuthorized {
+        node: compile_node.to_string(),
+        iteration: compiled.iteration,
+        source_digest: compiled.source_digest,
+        ir_hash: compiled.ir_hash,
+        base_sha: compiled.base_sha,
+        authorized_by: session.session().to_string(),
+        owner_approved,
+    };
+    let ev = auth.to_event()?;
+    let seq = log.seq();
+    Ok(guard.append(instance, seq, ev)?)
+}
+
 /// Extends the lease of the claim `token` names. See the module docs.
 pub fn heartbeat(ledger: &mut Ledger, session: &VerifiedSession, token: &str) -> Result<Beat, KernelError> {
     let (instance, sha) = parse_token(token)?;
@@ -1858,6 +2076,88 @@ pub fn complete_as(
         let appended = Appended { event: last_ev, cache: crate::ledger::CacheWrite::Updated };
         let verify = VerifyRecord {
             argv: vec!["maestro-subflow-finalize".to_string(), token_child],
+            exit: 0,
+            stdout_sha256: line_hash(b""),
+            ran_at: clock::now().to_string(),
+        };
+        drop(guard);
+        let verdicts = settled(ledger, session, &instance);
+        maybe_mark_terminal_in_open_index(ledger, &instance);
+        return Ok(Completion::Completed { appended, verify, stderr: String::new(), verdicts });
+    }
+
+    // Wire `Class::Compile` directly into `complete_as` (IR v11 P3): validate and lower the
+    // `ExecutionGraph@1` payload via the single authoritative Rust compiler, emitting non-executable
+    // `SubflowCompiled` + `Completed`. Dynamic consumers (`uses: dynamic(<node>)`) stay unclaimable
+    // until a separate `authorize_graph(...)` records a matching `GraphAuthorized` receipt!
+    if let Class::Compile { from: _from_expr, policy: policy_raw } = &held.node()?.class {
+        let graph_val = if outputs.get("schema").is_some() {
+            outputs.clone()
+        } else if let Some(g) = outputs.get("graph") {
+            g.clone()
+        } else {
+            return Err(Refusal::CompileFailed {
+                node: held.rec.node.clone(),
+                code: "invalid_graph",
+                detail: "compile outputs must carry an ExecutionGraph@1 object (or outputs.graph)".into(),
+            }
+            .into());
+        };
+        let graph: super::execution_graph::ExecutionGraph =
+            serde_json::from_value(graph_val).map_err(|e| Refusal::CompileFailed {
+                node: held.rec.node.clone(),
+                code: "invalid_graph",
+                detail: format!("failed to parse ExecutionGraph@1: {e}"),
+            })?;
+        let compile_policy = match policy_raw {
+            Some(raw) if !raw.trim().is_empty() => super::execution_graph::parse_compile_policy(raw).map_err(|e| {
+                Refusal::CompileFailed { node: held.rec.node.clone(), code: e.code(), detail: e.to_string() }
+            })?,
+            _ => super::execution_graph::CompilePolicy::default(),
+        };
+        let compiled = super::execution_graph::compile_execution_graph(&graph, &compile_policy).map_err(|e| {
+            Refusal::CompileFailed { node: held.rec.node.clone(), code: e.code(), detail: e.to_string() }
+        })?;
+        let sc = super::events::SubflowCompiled {
+            node: held.rec.node.clone(),
+            iteration: held.rec.iteration.clone(),
+            source_digest: compiled.source_digest.clone(),
+            ir_hash: compiled.ir_hash.clone(),
+            policy_hash: compiled.policy_hash.clone(),
+            base_sha: compiled.base_sha.clone(),
+            requires_owner_approval: compiled.requires_owner_approval,
+            ir: compiled.ir.clone(),
+        };
+        let sc_ev = sc.to_event()?;
+        let seq = guard.log(&instance)?.seq();
+        guard.append(&instance, seq, sc_ev)?;
+
+        let out_val = serde_json::json!({
+            "source_digest": compiled.source_digest,
+            "policy_hash": compiled.policy_hash,
+            "ir_hash": compiled.ir_hash,
+            "base_sha": compiled.base_sha,
+            "requires_owner_approval": compiled.requires_owner_approval,
+            "approval_reasons": compiled.approval_reasons,
+            "estimated_spawn_count": compiled.estimated_spawn_count,
+        });
+        let comp = Completed {
+            node: held.rec.node.clone(),
+            iteration: held.rec.iteration.clone(),
+            attempt: held.rec.attempt,
+            inputs: held.rec.inputs.clone(),
+            outputs: out_val,
+            verify: None,
+            tool_use_id: None,
+            performer: Some(held.who.clone()),
+            performers: Vec::new(),
+            audit: held.audit.clone(),
+        };
+        let comp_ev = comp.to_event()?;
+        let seq2 = guard.log(&instance)?.seq();
+        let appended = guard.append(&instance, seq2, comp_ev)?;
+        let verify = VerifyRecord {
+            argv: vec!["maestro-compile-graph".to_string(), compiled.ir_hash],
             exit: 0,
             stdout_sha256: line_hash(b""),
             ran_at: clock::now().to_string(),

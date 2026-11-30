@@ -642,16 +642,48 @@ impl DirectRegistry {
         if session.liveness == SessionLiveness::Closed {
             return Err(unverified(format!("direct session {} is closed", short_id(id))));
         }
-        if session.parent_id.as_deref() != Some(owner.session().id.as_str()) {
+        // Wave 1 P2: Walk parent links up to MAX_PERFORMER_LINEAGE (3) hops; refuse depth > 3 or cycles.
+        let mut lineage = Vec::new();
+        let mut cur_parent = session.parent_id.clone();
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(session.id.clone());
+        let mut linked_to_owner = false;
+        while let Some(pid) = cur_parent.take() {
+            if lineage.len() >= maestro_core::session::MAX_PERFORMER_LINEAGE {
+                return Err(unverified(format!(
+                    "direct session {} exceeds max attested lineage depth ({})",
+                    short_id(id),
+                    maestro_core::session::MAX_PERFORMER_LINEAGE
+                )));
+            }
+            if !seen.insert(pid.clone()) {
+                return Err(unverified(format!("direct session {} has cyclic parent lineage", short_id(id))));
+            }
+            lineage.push(pid.clone());
+            if pid == owner.session().id {
+                linked_to_owner = true;
+                break;
+            }
+            let Some(parent_session) = self.lookup(&pid)? else {
+                break;
+            };
+            cur_parent = parent_session.parent_id;
+        }
+        if !linked_to_owner {
             return Err(unverified(format!("direct session {} is not a child of the owner", short_id(id))));
         }
+        let provider = session.harness.as_ref().map(|h| h.as_str().to_string());
         let mut verified = VerifiedSession::new(
             SessionRef { surface: Surface::Direct, environment: None, id: session.id },
             session.cwd,
             session.harness,
             session.parent_id,
             Vec::new(),
-        );
+        )
+        .with_lineage(lineage);
+        if let Some(p) = provider {
+            verified = verified.with_provider(p);
+        }
         if let Some(pgid) = session.pid.and_then(|pid| attribution::attest_worker_pgid(reader, pid)) {
             verified = verified.with_worker_pgid(pgid);
         }

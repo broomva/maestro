@@ -1,0 +1,38 @@
+{
+  "schema": "execution-graph@1",
+  "intent": {
+    "initiative_id": "BRO-WAW",
+    "objective": "Planted WAW conflict fixture",
+    "base_sha": "23099f51bd413505f880c6252606bbfc4f657c1b",
+    "budget_usd_cap": 5.0
+  },
+  "contracts": [],
+  "tasks": [
+    {
+      "id": "t_a",
+      "kind": "implement",
+      "tier": "T1",
+      "write_set": ["src/shared/**"],
+      "oracle": "true"
+    },
+    {
+      "id": "t_b",
+      "kind": "implement",
+      "tier": "T1",
+      "write_set": ["src/shared/mod.rs"],
+      "oracle": "true"
+    }
+  ],
+  "verification_gates": [
+    {
+      "id": "vg_impl",
+      "applies_to": "implement",
+      "stage1_cross_review": {
+        "required": true,
+        "routing": "different_from(item.producer)",
+        "min_tier": "T3"
+      }
+    }
+  ],
+  "merge_units": []
+}

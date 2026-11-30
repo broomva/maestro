@@ -54,6 +54,7 @@ mod definition;
 mod error;
 pub mod events;
 pub mod exec;
+pub mod execution_graph;
 pub mod fencing;
 pub mod guard;
 pub mod ir;
@@ -89,5 +90,5 @@ pub use replay::{
 pub use spine::{DefinitionMismatch, Difference, Side, Spine, SpineRecord, compare, definition_mismatch, spine};
 pub use write::{
     Beat, Choosing, Claim, Completion, DEFAULT_LEASE_SECS, MAX_ARGV, MAX_LEASE_SECS, MAX_OUTPUTS, MAX_TOKEN, PROVIDERS,
-    Verdict, choose, claim, claim_as, complete, complete_as, heartbeat, provider_of,
+    Verdict, authorize_graph, choose, claim, claim_as, complete, complete_as, heartbeat, provider_of, vendor_of,
 };

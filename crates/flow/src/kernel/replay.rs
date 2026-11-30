@@ -90,10 +90,10 @@ use super::adoption::{self, Owners, ProposalStatus};
 use super::compile::CompiledFlow;
 use super::error::KernelError;
 use super::events::{
-    Answered, AskLinked, AskPinned, AskWithdrawn, Chosen, Claimed, Completed, EffectReconciled, EffectStarted, Guarded,
-    Heartbeat, KernelEvent, MapExpanded, Refused, Started, StopUnblockable, StopUnverified, SubflowCompleted,
-    SubflowFailed, SubflowQuiesced, SubflowStarted, Superseded, Unblockable, digest, performer_receipt_digest,
-    performers_receipt_digest, receipt_digest,
+    Answered, AskLinked, AskPinned, AskWithdrawn, Chosen, Claimed, Completed, EffectReconciled, EffectStarted,
+    GraphAuthorized, Guarded, Heartbeat, ItemDeadLettered, KernelEvent, MapExpanded, MapItemSettled, Refused, Started,
+    StopUnblockable, StopUnverified, SubflowCompiled, SubflowCompleted, SubflowFailed, SubflowQuiesced, SubflowStarted,
+    Superseded, Unblockable, digest, performer_receipt_digest, performers_receipt_digest, receipt_digest,
 };
 use super::ir::{self, Class, Ir, Iteration, Launch, Need, RouteRef, Wait};
 use super::write;
@@ -708,6 +708,12 @@ struct Fold<'a> {
     owners: Owners,
     /// The stops the gate could not refuse (`StopUnblockable`), in log order.
     unblockable: Vec<StopRecord>,
+    /// Per-(map_node, iter) item total from latest `MapExpanded` (IR v11 P1 streaming `Need::Settled`).
+    map_totals: BTreeMap<Key<'a>, usize>,
+    /// Per-(map_node, iter) item keys settled with any terminal status (`succeeded` | `dead_lettered` | `failed`).
+    map_settled_all: BTreeMap<Key<'a>, BTreeSet<String>>,
+    /// Per-(map_node, iter) item keys settled strictly with `status == "succeeded"`.
+    map_settled_succeeded: BTreeMap<Key<'a>, BTreeSet<String>>,
     /// First log position at which the event-time projection became terminal.
     latched_at: Option<u64>,
 }
@@ -797,6 +803,9 @@ impl<'a> Fold<'a> {
             prior_asks: BTreeMap::new(),
             owners: adoption::owners(log, started)?,
             unblockable: Vec::new(),
+            map_totals: BTreeMap::new(),
+            map_settled_all: BTreeMap::new(),
+            map_settled_succeeded: BTreeMap::new(),
             latched_at: None,
         };
         let first = &log.events[0];
@@ -903,6 +912,10 @@ impl<'a> Fold<'a> {
             SubflowFailed::KIND,
             Superseded::KIND,
             SubflowQuiesced::KIND,
+            MapItemSettled::KIND,
+            ItemDeadLettered::KIND,
+            SubflowCompiled::KIND,
+            GraphAuthorized::KIND,
             AskPinned::KIND,
             AskLinked::KIND,
             AskWithdrawn::KIND,
@@ -966,12 +979,57 @@ impl<'a> Fold<'a> {
                 }
                 (Receipt::new(e.seq, at, &r.outputs, None, None, r.inputs), r.attempt)
             }
-            MapExpanded::KIND
-            | SubflowStarted::KIND
-            | SubflowCompleted::KIND
+            MapExpanded::KIND => {
+                if let Ok(m) = serde_json::from_value::<MapExpanded>(e.body.clone()) {
+                    let key = (id, i);
+                    self.map_totals.insert(key, m.items.len());
+                    let keep: BTreeSet<String> = m.items.iter().map(|it| it.key.clone()).collect();
+                    if let Some(set) = self.map_settled_all.get_mut(&key) {
+                        set.retain(|k| keep.contains(k));
+                    }
+                    if let Some(set) = self.map_settled_succeeded.get_mut(&key) {
+                        set.retain(|k| keep.contains(k));
+                    }
+                    self.invalidate(id);
+                }
+                return Ok(Ok(Change::Inert));
+            }
+            MapItemSettled::KIND => {
+                if let Ok(ms) = serde_json::from_value::<MapItemSettled>(e.body.clone()) {
+                    let key = (id, i);
+                    self.map_settled_all.entry(key).or_default().insert(ms.item_key.clone());
+                    if ms.status == "succeeded" {
+                        self.map_settled_succeeded.entry(key).or_default().insert(ms.item_key);
+                    }
+                    self.invalidate(id);
+                }
+                return Ok(Ok(Change::Inert));
+            }
+            SubflowCompleted::KIND => {
+                if let Ok(sc) = serde_json::from_value::<SubflowCompleted>(e.body.clone()) {
+                    let key = (id, i);
+                    self.map_settled_all.entry(key).or_default().insert(sc.item_key.clone());
+                    if sc.terminal_status == "done" {
+                        self.map_settled_succeeded.entry(key).or_default().insert(sc.item_key);
+                    }
+                    self.invalidate(id);
+                }
+                return Ok(Ok(Change::Inert));
+            }
+            ItemDeadLettered::KIND => {
+                if let Ok(dl) = serde_json::from_value::<ItemDeadLettered>(e.body.clone()) {
+                    let key = (id, i);
+                    self.map_settled_all.entry(key).or_default().insert(dl.item_key);
+                    self.invalidate(id);
+                }
+                return Ok(Ok(Change::Inert));
+            }
+            SubflowStarted::KIND
             | SubflowFailed::KIND
             | Superseded::KIND
-            | SubflowQuiesced::KIND => {
+            | SubflowQuiesced::KIND
+            | SubflowCompiled::KIND
+            | GraphAuthorized::KIND => {
                 return Ok(Ok(Change::Inert));
             }
             Chosen::KIND => {
@@ -1313,7 +1371,7 @@ fn downstream(ir: &Ir) -> BTreeMap<&str, BTreeSet<&str>> {
         let mut reads: Vec<&str> = n.switch.iter().map(|c| c.on.as_str()).collect();
         for need in &n.needs {
             match need {
-                Need::Node { node } => reads.push(node),
+                Need::Node { node } | Need::Settled { node, .. } => reads.push(node),
                 Need::Repeat { repeat } | Need::Exhausted { repeat } => {
                     reads.extend(body(repeat).iter().map(String::as_str))
                 }
@@ -1655,6 +1713,37 @@ impl<'f, 'a> Eval<'f, 'a> {
                     Loop::Done(_) => kill(&mut out, Reason::RepeatFinished { repeat: r.clone() }),
                     Loop::Unreachable => kill(&mut out, Reason::RepeatUnreachable { repeat: r.clone() }),
                 },
+                Need::Settled { node: m, min, quorum_bps, require_succeeded } => {
+                    let target_iter = match (mine, fold.member.get(m.as_str()).copied()) {
+                        (Some(r1), Some(r2)) if r1 == r2 => i,
+                        _ => 0,
+                    };
+                    let map_key = (m.as_str(), target_iter);
+                    let total = fold.map_totals.get(&map_key).copied().unwrap_or(0);
+                    let settled_set = if *require_succeeded {
+                        fold.map_settled_succeeded.get(&map_key)
+                    } else {
+                        fold.map_settled_all.get(&map_key)
+                    };
+                    let count = settled_set.map_or(0, BTreeSet::len);
+                    let min_req = min.map(|v| v as usize);
+                    let quorum_req = quorum_bps
+                        .map(|bps| if total == 0 { 1 } else { (total * bps as usize).div_ceil(10_000).max(1) });
+                    let req = match (min_req, quorum_req) {
+                        (Some(a), Some(b)) => a.max(b),
+                        (Some(a), None) => a,
+                        (None, Some(b)) => b,
+                        (None, None) => 1,
+                    };
+                    if total > 0 && count >= req {
+                        let keys: Vec<Value> =
+                            settled_set.into_iter().flatten().map(|k| Value::String(k.clone())).collect();
+                        let dig = digest(&Value::Array(keys));
+                        out.consumed.insert(m.as_str(), Rc::from(dig));
+                    } else {
+                        push(&mut out, Reason::Needs { node: m.clone() });
+                    }
+                }
             }
         }
         // A switch on a node it also needs reads it once: the need recorded why not, if not.

@@ -1484,7 +1484,35 @@ impl T3Registry {
         if thread.liveness() == SessionLiveness::Closed {
             return Err(unverified(format!("thread {} is closed", short_id(id))));
         }
-        if thread.parent_id.as_deref() != Some(owner.session().id.as_str()) {
+        // Wave 1 P2: Walk parent links up to MAX_PERFORMER_LINEAGE (3) hops so multi-level
+        // delegated children (depth <= 3) attest back to the owner while depth > 3 or cycles fail closed.
+        let mut lineage = Vec::new();
+        let mut cur_parent = thread.parent_id.clone();
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(thread.id.clone());
+        let mut linked_to_owner = false;
+        while let Some(pid) = cur_parent.take() {
+            if lineage.len() >= maestro_core::session::MAX_PERFORMER_LINEAGE {
+                return Err(unverified(format!(
+                    "thread {} exceeds max attested lineage depth ({})",
+                    short_id(id),
+                    maestro_core::session::MAX_PERFORMER_LINEAGE
+                )));
+            }
+            if !seen.insert(pid.clone()) {
+                return Err(unverified(format!("thread {} has cyclic parent lineage", short_id(id))));
+            }
+            lineage.push(pid.clone());
+            if pid == owner.session().id {
+                linked_to_owner = true;
+                break;
+            }
+            let Some(parent_thread) = self.lookup_attributed(&pid)? else {
+                break;
+            };
+            cur_parent = parent_thread.parent_id;
+        }
+        if !linked_to_owner {
             return Err(unverified(format!("thread {} is not a child of the owner's thread", short_id(id))));
         }
         let Some(harness) = thread.performed_harness() else {
@@ -1493,13 +1521,20 @@ impl T3Registry {
                 short_id(id)
             )));
         };
-        Ok(VerifiedSession::new(
+        let provider = harness.as_str().to_string();
+        let mut verified = VerifiedSession::new(
             SessionRef { surface: Surface::T3, environment: thread.environment_id, id: thread.id },
             thread.cwd,
             Some(harness),
             thread.parent_id,
             Vec::new(),
-        ))
+        )
+        .with_provider(provider)
+        .with_lineage(lineage);
+        if let Some(node) = thread.node.or_else(|| owner.node().cloned()) {
+            verified = verified.with_node_and_generation(Some(node), 0);
+        }
+        Ok(verified)
     }
 
     /// Verify a caller claim against T3's thread registry.

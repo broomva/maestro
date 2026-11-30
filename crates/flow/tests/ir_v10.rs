@@ -22,7 +22,7 @@ use maestro_flow::kernel::events::{
     Superseded, digest, marker_digest, receipt_digest,
 };
 use maestro_flow::kernel::fencing::{FencedWriteOutcome, FencingError, FencingStore};
-use maestro_flow::kernel::ir::{IR_VERSION, Iteration};
+use maestro_flow::kernel::ir::Iteration;
 use maestro_flow::kernel::spine::{compare, spine};
 use maestro_flow::kernel::subflow::{
     SubflowError, check_child_write_fence, child_instance_id, claim_map_item, expand_map, finalize_map_item,
@@ -361,7 +361,7 @@ fn t03_compile_rejects_over_outside_needs_and_different_from_map_without_provide
 #[test]
 fn t04_compile_accepts_lead_v3_and_pins_subflow_ir_hash() {
     let compiled = compile(&lead_v3_yaml()).expect("lead@3 compiles cleanly");
-    assert_eq!(compiled.ir().ir_version, IR_VERSION);
+    assert_eq!(compiled.ir().ir_version, 10);
     assert_eq!(compiled.ir().ir_version, 10);
     assert!(compiled.ir().subflows.contains_key("lane@1"));
     // Older IR v1-v9 definitions keep their exact lower ir_version!
@@ -426,7 +426,12 @@ fn t05_crash_points_a_b_c_idempotency_zero_duplicates_zero_orphans() {
     g.append(&det_id, 0, child_started.to_event().unwrap()).unwrap();
 
     // Recovery claim MUST adopt existing deterministic child (zero duplicates!) and write parent SubflowStarted.
-    let perf = Performer { harness: "claude-code".into(), model: None, session: Some("t3:local/c1".into()) };
+    let perf = Performer {
+        harness: "claude-code".into(),
+        model: None,
+        session: Some("t3:local/c1".into()),
+        ..Performer::default()
+    };
     let (cid1, o_ep) =
         claim_map_item(&mut g, &parent, "execute_lanes", Iteration::new(), "lane-a", Some(perf.clone()), &me).unwrap();
     assert_eq!(cid1, det_id);
@@ -775,16 +780,27 @@ fn t09_reserve_providers_and_provider_pool_exhausted_enforced_at_claim() {
 
     // PROVIDERS has 4 providers; reserve_providers=1 allows at most 3 distinct providers in map!
     for (k, harness) in [("i1", "claude-code"), ("i2", "codex"), ("i3", "gemini")] {
-        let p = Performer { harness: harness.into(), model: None, session: Some(format!("t3:local/{k}")) };
+        let p = Performer {
+            harness: harness.into(),
+            model: None,
+            session: Some(format!("t3:local/{k}")),
+            ..Performer::default()
+        };
         claim_map_item(&mut g, &parent, "execute_lanes", Iteration::new(), k, Some(p), &me).unwrap();
     }
     // 4th distinct provider ("grok") would leave 0 providers for downstream different_from -> MUST fail!
-    let fourth = Performer { harness: "grok".into(), model: None, session: Some("t3:local/i4".into()) };
+    let fourth =
+        Performer { harness: "grok".into(), model: None, session: Some("t3:local/i4".into()), ..Performer::default() };
     let err = claim_map_item(&mut g, &parent, "execute_lanes", Iteration::new(), "i4", Some(fourth), &me).unwrap_err();
     assert_eq!(err.code(), "provider_pool_exhausted");
 
     // Reusing one of the already-used 3 providers succeeds (still preserves 1 unused provider)!
-    let reuse = Performer { harness: "claude-code".into(), model: None, session: Some("t3:local/i4b".into()) };
+    let reuse = Performer {
+        harness: "claude-code".into(),
+        model: None,
+        session: Some("t3:local/i4b".into()),
+        ..Performer::default()
+    };
     assert!(claim_map_item(&mut g, &parent, "execute_lanes", Iteration::new(), "i4", Some(reuse), &me).is_ok());
 }
 
@@ -847,8 +863,12 @@ fn t10_spine_determinism_across_different_child_completion_orders_and_empty_map(
             expand_map(&mut g, &fi, "execute_lanes", Iteration::new(), items, map_inputs.clone(), &me).unwrap();
             let mut children = BTreeMap::new();
             for k in ["lane-a", "lane-b"] {
-                let p =
-                    Performer { harness: "claude-code".into(), model: None, session: Some(format!("t3:local/{k}")) };
+                let p = Performer {
+                    harness: "claude-code".into(),
+                    model: None,
+                    session: Some(format!("t3:local/{k}")),
+                    ..Performer::default()
+                };
                 let (cid, _) = claim_map_item(&mut g, &fi, "execute_lanes", Iteration::new(), k, Some(p), &me).unwrap();
                 children.insert(k, cid);
             }
@@ -857,7 +877,12 @@ fn t10_spine_determinism_across_different_child_completion_orders_and_empty_map(
                 complete_lane_child(
                     &mut g,
                     cid,
-                    Some(Performer { harness: "claude-code".into(), model: None, session: None }),
+                    Some(Performer {
+                        harness: "claude-code".into(),
+                        model: None,
+                        session: None,
+                        ..Performer::default()
+                    }),
                     json!({"k": k}),
                 );
                 finalize_map_item(
@@ -932,7 +957,12 @@ fn t11_different_from_map_union_attestation_in_live_document() {
         g.append(&parent, pseq, pw.to_event().unwrap()).unwrap();
         expand_map(&mut g, &parent, "execute_lanes", Iteration::new(), items, BTreeMap::new(), &me).unwrap();
         for (k, h) in [("lane-a", "claude-code"), ("lane-b", "gemini")] {
-            let perf = Performer { harness: h.into(), model: None, session: Some(format!("t3:local/{k}")) };
+            let perf = Performer {
+                harness: h.into(),
+                model: None,
+                session: Some(format!("t3:local/{k}")),
+                ..Performer::default()
+            };
             let (cid, _) =
                 claim_map_item(&mut g, &parent, "execute_lanes", Iteration::new(), k, Some(perf.clone()), &me).unwrap();
             complete_lane_child(&mut g, &cid, Some(perf), json!({"ok": true}));
@@ -1259,7 +1289,12 @@ fn t15_performer_union_includes_failed_attempt_when_retry_succeeds() {
         expand_map(&mut g, &parent, "execute_lanes", Iteration::new(), items, BTreeMap::new(), &me).unwrap();
 
         // Attempt 1: Claude attempts and fails!
-        let p_claude = Performer { harness: "claude-code".into(), model: None, session: Some("t3:local/c1".into()) };
+        let p_claude = Performer {
+            harness: "claude-code".into(),
+            model: None,
+            session: Some("t3:local/c1".into()),
+            ..Performer::default()
+        };
         let (cid1, _) =
             claim_map_item(&mut g, &parent, "execute_lanes", Iteration::new(), "lane-a", Some(p_claude.clone()), &me)
                 .unwrap();
@@ -1295,7 +1330,12 @@ fn t15_performer_union_includes_failed_attempt_when_retry_succeeds() {
         .unwrap();
 
         // Retry BEFORE quiescing failed child MUST fail closed (`quiescence_refused`)!
-        let p_codex = Performer { harness: "codex".into(), model: None, session: Some("t3:local/x1".into()) };
+        let p_codex = Performer {
+            harness: "codex".into(),
+            model: None,
+            session: Some("t3:local/x1".into()),
+            ..Performer::default()
+        };
         assert_eq!(
             claim_map_item(&mut g, &parent, "execute_lanes", Iteration::new(), "lane-a", Some(p_codex.clone()), &me)
                 .unwrap_err()

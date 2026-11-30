@@ -532,6 +532,9 @@ pub enum SessionUpdate {
     Ended { session: SessionRef },
 }
 
+/// Maximum attested parent-child delegation depth for a performer session (IR v11 P2).
+pub const MAX_PERFORMER_LINEAGE: usize = 3;
+
 /// A session that a surface registry has verified as live and matching its folder and credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedSession {
@@ -563,6 +566,18 @@ pub struct VerifiedSession {
     /// containing the worker and all descendants (`setsid`/`setpgid` cannot escape a cgroup).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker_cgroup: Option<String>,
+    /// Host-attested normalized provider / account identifier (IR v11 P2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    /// Host-attested model identifier (IR v11 P2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    /// Host-attested intelligence tier (`T0`..`T3`, IR v11 P2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tier: Option<String>,
+    /// Host-attested delegation chain from root owner down to this session's parent (`len <= 3`, IR v11 P2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lineage: Vec<String>,
 }
 
 /// What a flow event records of the writer (BRO-3846): how its identity was established, and facts
@@ -628,7 +643,47 @@ impl VerifiedSession {
             audit: None,
             worker_pgid: None,
             worker_cgroup: None,
+            provider: None,
+            model: None,
+            tier: None,
+            lineage: Vec::new(),
         }
+    }
+
+    pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
+        self.provider = Some(provider.into());
+        self
+    }
+
+    pub fn provider(&self) -> Option<&str> {
+        self.provider.as_deref()
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    pub fn with_tier(mut self, tier: impl Into<String>) -> Self {
+        self.tier = Some(tier.into());
+        self
+    }
+
+    pub fn tier(&self) -> Option<&str> {
+        self.tier.as_deref()
+    }
+
+    pub fn with_lineage(mut self, lineage: Vec<String>) -> Self {
+        self.lineage = lineage;
+        self
+    }
+
+    pub fn lineage(&self) -> &[String] {
+        &self.lineage
     }
 
     pub fn with_audit(mut self, audit: Audit) -> Self {

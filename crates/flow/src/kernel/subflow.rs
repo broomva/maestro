@@ -15,16 +15,17 @@
 //! - Recursive child performer union attestation for downstream `different_from(map_node)`
 
 use super::exec::{self, Feed, Limits, Ran, Search};
-use super::ir::{Class, Iteration, OnItemFailure, ReadyWhen};
+use super::ir::{Class, EmitMode, Ir, Iteration, OnItemFailure, ReadyWhen, parse_dynamic_uses};
 use super::replay::{Reason, State, next_of, pinned};
 use super::write::{PROVIDERS, provider_of};
 use super::writeset::{validate_write_set, verify_worktree_writes_auto, write_sets_intersect};
 use crate::clock;
 use crate::ids::InstanceId;
 use crate::kernel::events::{
-    Adopted, Answered, Claimed, Completed, EffectReconciled, EffectStarted, KernelEvent, MapExpanded, MapItemSpec,
-    Owner, ParentRef, Performer, Refused, Retired, Started, SubflowCompleted, SubflowFailed, SubflowQuiesced,
-    SubflowStarted, Superseded, digest, performers_receipt_digest,
+    Adopted, Answered, Claimed, Completed, EffectReconciled, EffectStarted, GraphAuthorized, ItemDeadLettered,
+    KernelEvent, MapExpanded, MapItemSettled, MapItemSpec, Owner, ParentRef, Performer, Refused, Retired, Started,
+    SubflowCompiled, SubflowCompleted, SubflowFailed, SubflowQuiesced, SubflowStarted, Superseded, digest,
+    performers_receipt_digest,
 };
 use crate::ledger::WriteGuard;
 use crate::log::Log;
@@ -33,7 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Stable refusal codes for IR v10 map & subflow operations.
+/// Stable refusal codes for IR v10/v11 map & subflow operations.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SubflowError {
     #[error("not a map or subflow node: {0}")]
@@ -60,6 +61,8 @@ pub enum SubflowError {
     QuiescenceRefused { detail: String },
     #[error("invalid_map_expansion: {detail}")]
     InvalidExpansion { detail: String },
+    #[error("graph_not_authorized: {detail}")]
+    GraphNotAuthorized { detail: String },
     #[error("kernel storage error: {0}")]
     Storage(String),
 }
@@ -79,9 +82,87 @@ impl SubflowError {
             SubflowError::ProviderPoolExhausted { .. } => "provider_pool_exhausted",
             SubflowError::QuiescenceRefused { .. } => "quiescence_refused",
             SubflowError::InvalidExpansion { .. } => "invalid_map_expansion",
+            SubflowError::GraphNotAuthorized { .. } => "graph_not_authorized",
             SubflowError::Storage(_) => "storage_error",
         }
     }
+}
+
+/// Resolves a subflow's `(Ir, ir_hash)` either from static `started.ir.subflows` or — for
+/// `uses: dynamic(<compile_node>)` (IR v11 P3) — strictly from a matching `SubflowCompiled` +
+/// `GraphAuthorized` pair whose `base_sha` still matches `started.params.base_sha`!
+pub(crate) fn resolve_subflow_ir(
+    parent_log: &Log,
+    started: &Started,
+    uses: &str,
+    static_ir_hash: &str,
+) -> Result<(Ir, String), SubflowError> {
+    if let Some(compile_node) = parse_dynamic_uses(uses) {
+        let latest_compiled = parent_log
+            .events
+            .iter()
+            .rev()
+            .find_map(|ev| {
+                if ev.kind == SubflowCompiled::KIND
+                    && let Ok(c) = serde_json::from_value::<SubflowCompiled>(ev.body.clone())
+                    && c.node == compile_node
+                {
+                    Some(c)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| SubflowError::GraphNotAuthorized {
+                detail: format!("compile node {compile_node:?} has no SubflowCompiled receipt"),
+            })?;
+
+        if let Some(current_base) = started.params.get("base_sha").and_then(Value::as_str)
+            && current_base != latest_compiled.base_sha
+        {
+            return Err(SubflowError::GraphNotAuthorized {
+                detail: format!(
+                    "base_sha drifted: compiled for {:?} but current params.base_sha is {:?}",
+                    latest_compiled.base_sha, current_base
+                ),
+            });
+        }
+
+        let auth = parent_log.events.iter().rev().find_map(|ev| {
+            if ev.kind == GraphAuthorized::KIND
+                && let Ok(a) = serde_json::from_value::<GraphAuthorized>(ev.body.clone())
+                && a.node == compile_node
+                && a.source_digest == latest_compiled.source_digest
+                && a.ir_hash == latest_compiled.ir_hash
+                && a.base_sha == latest_compiled.base_sha
+            {
+                Some(a)
+            } else {
+                None
+            }
+        });
+        let Some(auth) = auth else {
+            return Err(SubflowError::GraphNotAuthorized {
+                detail: format!(
+                    "no GraphAuthorized receipt matching compile node {compile_node:?} ir_hash={} base_sha={}",
+                    latest_compiled.ir_hash, latest_compiled.base_sha
+                ),
+            });
+        };
+        if latest_compiled.requires_owner_approval && !auth.owner_approved {
+            return Err(SubflowError::GraphNotAuthorized {
+                detail: format!("compiled graph {compile_node:?} requires explicit owner approval before execution"),
+            });
+        }
+        return Ok((latest_compiled.ir, latest_compiled.ir_hash));
+    }
+
+    let child_ir = started
+        .ir
+        .subflows
+        .get(uses)
+        .ok_or_else(|| SubflowError::Storage(format!("missing pinned subflow IR {uses}")))?
+        .clone();
+    Ok((child_ir, static_ir_hash.to_string()))
 }
 
 /// Returns `(required, write_set)` for a child instance spawned by a `map` node.
@@ -190,6 +271,10 @@ pub struct MapRuntimeState {
     pub started_by_child: BTreeMap<String, SubflowStarted>,
     /// Providers already used by started or completed items in the current epoch.
     pub used_providers: BTreeSet<String>,
+    /// Timestamp (`ev.at`) of the latest `SubflowStarted` in this iteration for `stagger_secs` (IR v11 P1).
+    pub last_started_at: Option<String>,
+    /// Items that exhausted retries under `OnItemFailure::DeadLetter` (IR v11 P1).
+    pub dead_lettered: BTreeMap<String, ItemDeadLettered>,
 }
 
 /// Replays the parent log (read-only) for one `(node, iteration)` map node.
@@ -220,6 +305,9 @@ pub fn fold_map_state(log: &Log, node: &str, iteration: &Iteration) -> MapRuntim
                     st.failed_attempts.retain(|k, _| {
                         st.items.get(k).is_some_and(|spec| prev_digests.get(k) == Some(&spec.input_digest))
                     });
+                    st.dead_lettered.retain(|k, _| {
+                        st.items.get(k).is_some_and(|spec| prev_digests.get(k) == Some(&spec.input_digest))
+                    });
                 }
             }
             SubflowStarted::KIND => {
@@ -230,8 +318,17 @@ pub fn fold_map_state(log: &Log, node: &str, iteration: &Iteration) -> MapRuntim
                     if let Some(p) = s.performer.as_ref().and_then(|p| provider_of(&p.harness)) {
                         st.used_providers.insert(p.to_string());
                     }
+                    st.last_started_at = Some(ev.at.clone());
                     st.started_by_child.insert(s.child_instance.clone(), s.clone());
                     st.in_flight.insert(s.item_key.clone(), s);
+                }
+            }
+            ItemDeadLettered::KIND => {
+                if let Ok(dl) = serde_json::from_value::<ItemDeadLettered>(ev.body.clone())
+                    && dl.node == node
+                    && &dl.iteration == iteration
+                {
+                    st.dead_lettered.insert(dl.item_key.clone(), dl);
                 }
             }
             SubflowCompleted::KIND => {
@@ -670,12 +767,8 @@ pub fn claim_map_item(
     // 4. Deterministic child ID (Crash Points A & B idempotency).
     let child_id = child_instance_id(parent, node, &iteration, map_epoch, item_key, retry_attempt)?;
     let owner_epoch = parent_owner_epoch(&parent_log);
-    let child_ir = started
-        .ir
-        .subflows
-        .get(uses)
-        .ok_or_else(|| SubflowError::Storage(format!("missing pinned subflow IR {uses}")))?
-        .clone();
+    let (child_ir, resolved_ir_hash) = resolve_subflow_ir(&parent_log, &started, uses, subflow_ir_hash)?;
+    let subflow_ir_hash = &resolved_ir_hash;
 
     // Crash Point B check: if deterministic child log ALREADY exists with matching parent_ref and
     // child_ir_hash, do NOT spawn a duplicate — verify (or finish allocating after crash between
@@ -1676,12 +1769,8 @@ pub fn claim_subflow(
         return Err(SubflowError::WrongClass(node.to_string()));
     };
     let child_id = child_instance_id(parent, node, &iteration, 0, "__subflow__", retry_attempt)?;
-    let child_ir = started
-        .ir
-        .subflows
-        .get(uses)
-        .ok_or_else(|| SubflowError::Storage(format!("missing pinned subflow IR {uses}")))?
-        .clone();
+    let (child_ir, resolved_ir_hash) = resolve_subflow_ir(&parent_log, &started, uses, subflow_ir_hash)?;
+    let subflow_ir_hash = &resolved_ir_hash;
 
     if guard.log(&child_id).is_err() {
         let mut child_params = Map::new();
@@ -2117,7 +2206,7 @@ pub fn finalize_map_item(
     let Some(n) = started.ir.nodes.get(node) else {
         return Err(SubflowError::WrongClass(node.to_string()));
     };
-    let Class::Map { ready_when, subflow_ir_hash, .. } = &n.class else {
+    let Class::Map { ready_when, subflow_ir_hash, emit, on_item_failure, item_retry_max, .. } = &n.class else {
         return Err(SubflowError::WrongClass(node.to_string()));
     };
     let child_log = guard.log(child).map_err(|e| SubflowError::Storage(e.to_string()))?;
@@ -2261,8 +2350,8 @@ pub fn finalize_map_item(
             child_ir_hash: subflow_ir_hash.clone(),
             terminal_status: "done".to_string(),
             outputs_digest,
-            outputs: child_outputs,
-            performers,
+            outputs: child_outputs.clone(),
+            performers: performers.clone(),
         };
         let ev = done_ev.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
         {
@@ -2270,6 +2359,61 @@ pub fn finalize_map_item(
             guard.append(parent, _seq, ev)
         }
         .map_err(|e| SubflowError::Storage(e.to_string()))?;
+
+        // Wave 1 P1: When `emit: per_item`, emit `MapItemSettled` immediately so downstream
+        // `Need::Settled` consumers unblock without waiting for the full map!
+        if matches!(emit, EmitMode::PerItem) {
+            let settled_ev = MapItemSettled {
+                node: node.to_string(),
+                iteration: iteration.clone(),
+                map_epoch,
+                item_key: item_key.to_string(),
+                child_instance: child.to_string(),
+                status: "succeeded".to_string(),
+                outputs: child_outputs,
+                performer: performers.first().cloned(),
+            };
+            let sev = settled_ev.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
+            let seq = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
+            guard.append(parent, seq, sev).map_err(|e| SubflowError::Storage(e.to_string()))?;
+        }
+    }
+
+    // Wave 1 P1: If this item exhausted retries under `OnItemFailure::DeadLetter`, record
+    // `ItemDeadLettered` (and `MapItemSettled { status: "dead_lettered" }` when `emit: per_item`)!
+    if failed_error.is_some() && matches!(on_item_failure, OnItemFailure::DeadLetter) {
+        let after_log = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?;
+        let after_st = fold_map_state(&after_log, node, &iteration);
+        let fails = after_st.failed_attempts.get(item_key).map_or(0, Vec::len) as u32;
+        if fails > *item_retry_max && !after_st.dead_lettered.contains_key(item_key) {
+            let dl_ev = ItemDeadLettered {
+                node: node.to_string(),
+                iteration: iteration.clone(),
+                map_epoch,
+                item_key: item_key.to_string(),
+                child_instance: child.to_string(),
+                reason: failed_error.map(str::to_string).unwrap_or_else(|| "item_failed".into()),
+                attempts: fails,
+            };
+            let ev = dl_ev.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
+            let seq = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
+            guard.append(parent, seq, ev).map_err(|e| SubflowError::Storage(e.to_string()))?;
+            if matches!(emit, EmitMode::PerItem) {
+                let settled_ev = MapItemSettled {
+                    node: node.to_string(),
+                    iteration: iteration.clone(),
+                    map_epoch,
+                    item_key: item_key.to_string(),
+                    child_instance: child.to_string(),
+                    status: "dead_lettered".to_string(),
+                    outputs: Value::Null,
+                    performer: None,
+                };
+                let sev = settled_ev.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
+                let seq = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
+                guard.append(parent, seq, sev).map_err(|e| SubflowError::Storage(e.to_string()))?;
+            }
+        }
     }
 
     maybe_settle_map_aggregate(guard, parent, node, iteration, inputs)
@@ -2305,11 +2449,11 @@ pub(crate) fn maybe_settle_map_aggregate(
     }
 
     let all_settled = updated.items.keys().all(|k| {
-        if updated.completed.contains_key(k) {
+        if updated.completed.contains_key(k) || updated.dead_lettered.contains_key(k) {
             return true;
         }
         let fails = updated.failed_attempts.get(k).map_or(0, Vec::len) as u32;
-        matches!(on_item_failure, OnItemFailure::CollectAll) && fails > *item_retry_max
+        matches!(on_item_failure, OnItemFailure::CollectAll | OnItemFailure::DeadLetter) && fails > *item_retry_max
     });
     if !all_settled {
         return Ok(false);

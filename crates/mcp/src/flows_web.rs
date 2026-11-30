@@ -182,6 +182,12 @@ pub fn shape(ir: &Ir) -> view::Shape {
                     facts.push(("item key".into(), item_key.clone()));
                     facts.push(("max items".into(), max_items.to_string()));
                 }
+                Class::Compile { from, policy } => {
+                    facts.push(("from".into(), from.clone()));
+                    if let Some(p) = policy {
+                        facts.push(("policy".into(), p.clone()));
+                    }
+                }
             }
             if let Some(s) = &n.snapshot {
                 facts.push(("snapshot of".into(), s.clone()));
@@ -194,7 +200,9 @@ pub fn shape(ir: &Ir) -> view::Shape {
                     .needs
                     .iter()
                     .map(|need| match need {
-                        Need::Node { node } => view::Need { on: node.clone(), kind: view::NeedKind::Node },
+                        Need::Node { node } | Need::Settled { node, .. } => {
+                            view::Need { on: node.clone(), kind: view::NeedKind::Node }
+                        }
                         Need::Repeat { repeat } => view::Need { on: repeat.clone(), kind: view::NeedKind::Repeat },
                         Need::Exhausted { repeat } => {
                             view::Need { on: repeat.clone(), kind: view::NeedKind::Exhausted }
@@ -384,6 +392,9 @@ fn live(
             Work::Ask { node, .. } => format!("{node}: file its ask"),
             Work::Answer { node, ask_id, .. } => {
                 format!("{node}: take the answer to ask {ask_id} with maestro_flow_ask, which reads it from main")
+            }
+            Work::DeadLetter { node, item_key, child_instance } => {
+                format!("{node}: dead-lettered item {item_key} (child {child_instance}) requires attention")
             }
         })
         .collect();
