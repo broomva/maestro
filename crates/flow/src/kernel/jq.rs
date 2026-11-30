@@ -78,20 +78,81 @@ fn with_filter<T>(code: &str, then: impl FnOnce(&jaq_core::Filter<Data>) -> T) -
     Ok(then(&filter))
 }
 
+/// Maximum serialized input size accepted by `jq` evaluation (2 MiB, Wave 0 D3).
+pub const MAX_JQ_INPUT_BYTES: usize = 2 << 20;
+/// Maximum serialized output size accepted by `jq` evaluation (64 KiB, Wave 0 D3).
+pub const MAX_JQ_OUTPUT_BYTES: usize = 64 << 10;
+/// Maximum number of yielded values accepted by bounded `jq` evaluation (Wave 0 D3).
+pub const MAX_JQ_OUTPUTS: usize = 1024;
+
 /// Runs `code` over the JSON `input` and reads its first output: `true` holds, `false` does not,
-/// and anything else (an error, another value, no output) is an error. Only the first output is
-/// computed. The denylist is not applied here (the caller checks it before the evaluator starts),
-/// and nothing here bounds the run: only the guard evaluator's child process calls this, and the
-/// kernel kills that process at a timeout.
+/// and anything else (an error, another value, no output, or exceeding the input/output budget) is
+/// an error. Only the first output is computed, wrapped in `catch_unwind` so a filter bug never
+/// panics the kernel.
 pub(crate) fn first(code: &str, input: &[u8]) -> Result<bool, String> {
+    if input.len() > MAX_JQ_INPUT_BYTES {
+        return Err(format!("jq input is {} bytes, more than {MAX_JQ_INPUT_BYTES}", input.len()));
+    }
     let input = jaq_json::read::parse_single(input).map_err(|e| format!("the input does not parse ({e})"))?;
-    with_filter(code, |filter| {
-        let ctx = Ctx::<Data>::new(&filter.lut, Vars::new([]));
-        match filter.id.run((ctx, input)).map(unwrap_valr).next() {
-            Some(Ok(Val::Bool(holds))) => Ok(holds),
-            Some(Ok(_)) => Err("its first output is not true or false".to_string()),
-            Some(Err(e)) => Err(format!("it failed: {e}")),
-            None => Err("it gave no output".to_string()),
-        }
-    })?
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_filter(code, |filter| {
+            let ctx = Ctx::<Data>::new(&filter.lut, Vars::new([]));
+            match filter.id.run((ctx, input)).map(unwrap_valr).next() {
+                Some(Ok(Val::Bool(holds))) => Ok(holds),
+                Some(Ok(other)) => {
+                    let rendered = other.to_string();
+                    if rendered.len() > MAX_JQ_OUTPUT_BYTES {
+                        Err(format!(
+                            "jq output exceeded byte budget ({} > {MAX_JQ_OUTPUT_BYTES})",
+                            rendered.len()
+                        ))
+                    } else {
+                        Err("its first output is not true or false".to_string())
+                    }
+                }
+                Some(Err(e)) => Err(format!("it failed: {e}")),
+                None => Err("it gave no output".to_string()),
+            }
+        })?
+    }))
+    .map_err(|_| "jq filter panicked during evaluation".to_string())?
+}
+
+/// Evaluates `code` against a JSON value with strict step/output count and byte budgets (D3).
+pub fn eval_bounded(
+    code: &str,
+    input: &serde_json::Value,
+    max_outputs: usize,
+    max_bytes: usize,
+) -> Result<Vec<serde_json::Value>, String> {
+    let raw = serde_json::to_vec(input).map_err(|e| format!("jq input serialize failed: {e}"))?;
+    if raw.len() > MAX_JQ_INPUT_BYTES {
+        return Err(format!("jq input is {} bytes, more than {MAX_JQ_INPUT_BYTES}", raw.len()));
+    }
+    let parsed = jaq_json::read::parse_single(&raw).map_err(|e| format!("the input does not parse ({e})"))?;
+    let cap_outputs = max_outputs.min(MAX_JQ_OUTPUTS);
+    let cap_bytes = max_bytes.min(MAX_JQ_OUTPUT_BYTES);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_filter(code, |filter| {
+            let ctx = Ctx::<Data>::new(&filter.lut, Vars::new([]));
+            let mut out = Vec::new();
+            let mut total_bytes = 0usize;
+            for item in filter.id.run((ctx, parsed)).map(unwrap_valr) {
+                if out.len() >= cap_outputs {
+                    return Err(format!("jq output count exceeded budget ({cap_outputs})"));
+                }
+                let val = item.map_err(|e| format!("it failed: {e}"))?;
+                let rendered = val.to_string();
+                total_bytes = total_bytes.saturating_add(rendered.len());
+                if total_bytes > cap_bytes {
+                    return Err(format!("jq output exceeded byte budget ({total_bytes} > {cap_bytes})"));
+                }
+                let json_val: serde_json::Value =
+                    serde_json::from_str(&rendered).map_err(|e| format!("jq output is not valid JSON: {e}"))?;
+                out.push(super::events::canonicalize_json(&json_val));
+            }
+            Ok(out)
+        })?
+    }))
+    .map_err(|_| "jq filter panicked during evaluation".to_string())?
 }

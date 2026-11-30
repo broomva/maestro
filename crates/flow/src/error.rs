@@ -78,6 +78,12 @@ pub enum FlowError {
     /// The SQLite projection could not be read or written.
     #[error("The flows projection could not be used: {0}.")]
     Projection(String),
+    /// An externalized output blob referenced by a log event is missing from `blobs/`.
+    #[error("The blob {digest} referenced by the flow log is missing.")]
+    BlobMissing { digest: String },
+    /// An externalized output blob failed SHA-256 or byte-length integrity verification.
+    #[error("The blob {digest} failed integrity verification: {detail}.")]
+    BlobCorrupt { digest: String, detail: String },
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,
@@ -110,6 +116,8 @@ impl FlowError {
             FlowError::TooDeep { .. } => "too_deep",
             FlowError::OperatorRefused(_) => "operator_refused",
             FlowError::Projection(_) => "projection",
+            FlowError::BlobMissing { .. } => "blob_missing",
+            FlowError::BlobCorrupt { .. } => "blob_corrupt",
             FlowError::Io { .. } => "io",
         }
     }

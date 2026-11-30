@@ -163,6 +163,9 @@ fn resolve_subflow_source(
     inline: &BTreeMap<String, String>,
     parent_path: Option<&std::path::Path>,
 ) -> Result<(String, Option<std::path::PathBuf>), CompileError> {
+    if uses.contains("..") || uses.contains('/') || uses.contains('\\') {
+        return Err(CompileError::SubflowPathEscape { uses: uses.to_string(), path: uses.to_string() });
+    }
     if let Some(src) = inline.get(uses) {
         return Ok((src.clone(), parent_path.map(std::path::Path::to_path_buf)));
     }
@@ -174,13 +177,30 @@ fn resolve_subflow_source(
     let Some(parent_dir) = parent_path.and_then(|p| p.parent()) else {
         return Err(CompileError::UnknownReference { from: "subflow uses".into(), name: uses.to_string() });
     };
+    let canonical_root = std::fs::canonicalize(parent_dir).map_err(|e| {
+        CompileError::invalid(format!("failed to canonicalize flow root {}: {e}", parent_dir.display()))
+    })?;
     let candidates =
         [parent_dir.join(format!("{name}.yaml")), parent_dir.join("subflows").join(format!("{name}.yaml"))];
     for cand in candidates {
-        if cand.is_file() {
-            let text = std::fs::read_to_string(&cand)
-                .map_err(|e| CompileError::invalid(format!("failed to read subflow {}: {e}", cand.display())))?;
-            return Ok((text, Some(cand)));
+        if std::fs::symlink_metadata(&cand).is_err() {
+            continue;
+        }
+        let canonical_cand = std::fs::canonicalize(&cand).map_err(|_| CompileError::SubflowPathEscape {
+            uses: uses.to_string(),
+            path: cand.display().to_string(),
+        })?;
+        if !canonical_cand.starts_with(&canonical_root) {
+            return Err(CompileError::SubflowPathEscape {
+                uses: uses.to_string(),
+                path: cand.display().to_string(),
+            });
+        }
+        if canonical_cand.is_file() {
+            let text = std::fs::read_to_string(&canonical_cand).map_err(|e| {
+                CompileError::invalid(format!("failed to read subflow {}: {e}", canonical_cand.display()))
+            })?;
+            return Ok((text, Some(canonical_cand)));
         }
     }
     Err(CompileError::UnknownReference { from: "subflow uses".into(), name: uses.to_string() })

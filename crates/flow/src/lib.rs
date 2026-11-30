@@ -117,6 +117,7 @@ macro_rules! pause {
 
 pub mod agents;
 mod at;
+pub mod blobs;
 pub mod clock;
 pub mod dogfood;
 pub mod driver;
@@ -133,6 +134,7 @@ mod layout;
 mod ledger;
 mod lock;
 pub mod log;
+pub(crate) mod open_index;
 pub mod operator;
 mod projection;
 

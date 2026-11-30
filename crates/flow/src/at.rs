@@ -108,6 +108,66 @@ impl Dir {
         Ok(Some(bytes))
     }
 
+    /// Reads bytes starting at `offset` up to `limit` bytes (descriptor-safe, `O_NOFOLLOW`).
+    pub(crate) fn read_from(
+        &self,
+        name: &str,
+        offset: u64,
+        limit: u64,
+        what: &'static str,
+    ) -> Result<Option<Vec<u8>>> {
+        use std::io::{Seek as _, SeekFrom};
+        let Some(mut file) = self.file(name, OFlags::RDONLY)? else { return Ok(None) };
+        file.seek(SeekFrom::Start(offset)).map_err(FlowError::io(self.path.join(name)))?;
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(FlowError::io(self.path.join(name)))?;
+        if bytes.len() as u64 > limit {
+            return Err(FlowError::TooLarge { what, size: bytes.len() as u64, limit });
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Returns `(size, ino)` for `name` without following symlinks, or `None` if missing.
+    pub(crate) fn stat_size_ino(&self, name: &str) -> Option<(u64, u64)> {
+        rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
+            .ok()
+            .map(|st| (st.st_size as u64, st.st_ino))
+    }
+
+    /// Removes a file inside this directory without following symlinks; ignores `ENOENT`.
+    pub(crate) fn unlink(&self, name: &str) -> Result<()> {
+        match rustix::fs::unlinkat(&self.fd, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(error(self.path.join(name), e)),
+        }
+    }
+
+    /// Atomically writes `bytes` to `name` via a private temp file + `sync_all` + `renameat`.
+    pub(crate) fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = format!(".tmp-{name}-{}-{n}", std::process::id());
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW;
+        let Some(mut f) = self.file(&tmp, flags)? else {
+            return Err(FlowError::Io {
+                path: self.path.join(&tmp),
+                source: std::io::Error::other("failed to create temp file"),
+            });
+        };
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            let _ = self.unlink(&tmp);
+            return Err(FlowError::io(self.path.join(&tmp))(e));
+        }
+        drop(f);
+        if let Err(e) = self.rename(&tmp, self, name) {
+            let _ = self.unlink(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Moves `name` here to `to_name` in `to`, both through their descriptors.
     pub(crate) fn rename(&self, name: &str, to: &Dir, to_name: &str) -> Result<()> {
         rustix::fs::renameat(&self.fd, name, &to.fd, to_name).map_err(|e| error(self.path.join(name), e))

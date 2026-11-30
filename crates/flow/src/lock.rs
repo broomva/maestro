@@ -66,6 +66,20 @@ pub(crate) fn root_id(root: &Path) -> Result<FileId> {
     }
 }
 
+/// Opens (or creates) `name` inside `dir` with `O_NOFOLLOW` and acquires an OS `flock`
+/// (exclusive or shared), waiting up to `wait` (Wave 0 D9/D12).
+pub(crate) fn acquire_named(dir: &Dir, name: &str, exclusive: bool, wait: Duration) -> Result<File> {
+    use rustix::fs::OFlags;
+    let flags = OFlags::RDWR | OFlags::CREATE;
+    let file = dir.file(name, flags)?.ok_or_else(|| FlowError::Io {
+        path: dir.path.join(name),
+        source: std::io::Error::other("failed to open lock file"),
+    })?;
+    let mode = if exclusive { Mode::Exclusive } else { Mode::Shared };
+    take(&file, mode, wait, &dir.path.join(name))?;
+    Ok(file)
+}
+
 /// Opens and locks the root directory itself, so writers exclude each other even when the lock
 /// file was replaced, and checks the directory it holds is the root `expected` (when given). The
 /// returned descriptor is how every write reaches the root: a path swapped later cannot redirect

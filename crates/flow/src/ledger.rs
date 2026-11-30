@@ -1,13 +1,19 @@
 //! Opening the ledger, writing to it under the exclusive lock, and reading it under the shared one.
 
 use crate::at::Dir;
+use crate::blobs;
 use crate::error::{FlowError, Result};
-use crate::ids::{HostId, InstanceId, check_kind};
-use crate::layout::{self, EPOCH_FILE, EVENTS, HOST_FILE, INSTANCES, Layout, RETIRED, State};
+use crate::ids::{HostId, InstanceId};
+use crate::layout::{
+    self, EPOCH_FILE, EVENTS, HOST_FILE, INDEX_LOCK, INSTANCES, LOCKS, Layout, RETIRED, SNAPSHOT, State,
+    instance_lock_name,
+};
 use crate::lock::{self, FileId, Mode};
 use crate::log::{self, Event, InstanceSummary, Log, NewEvent};
+use crate::open_index;
 use crate::projection;
 use rustix::fs::OFlags;
+use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -267,8 +273,10 @@ impl Ledger {
         &self.epoch
     }
 
-    /// Takes the exclusive lock: the lock file, then the root directory itself, which must be
-    /// the very directory this writer opened. The guard writes only through that directory.
+    /// Takes the exclusive global lock: the lock file, then the root directory itself, which must be
+    /// the very directory this writer opened. Used for full-ledger operator operations (repack,
+    /// retire, recovery). Normal flow writes use [`Ledger::lock_instance`] or
+    /// [`Ledger::lock_instance_pair`] so distinct instances never serialize on the global lock.
     pub fn lock(&mut self) -> Result<WriteGuard<'_>> {
         lock::take(&self.lock_file, Mode::Exclusive, self.options.lock_wait, &self.layout.lock)?;
         let checked = (|| {
@@ -282,22 +290,153 @@ impl Ledger {
             lock::lock_root(&self.layout.root, Some(self.root_id), Mode::Exclusive, self.options.lock_wait)
         })();
         match checked {
-            Ok(root) => Ok(WriteGuard { ledger: self, root }),
+            Ok(root) => Ok(WriteGuard { ledger: self, root, scope: LockScope::Global }),
             Err(e) => {
                 let _ = self.lock_file.unlock();
                 Err(e)
             }
         }
     }
+
+    fn open_verified_root(&self) -> Result<Dir> {
+        check_identity(layout::inspect(&self.layout)?, &self.layout, &self.host, Some(&self.epoch))?;
+        let root = Dir::open_root(&self.layout.root)?;
+        if root.id()? != self.root_id {
+            return Err(FlowError::RootMoved { root: self.layout.root.clone() });
+        }
+        Ok(root)
+    }
+
+    fn locks_dir(root: &Dir) -> Result<Dir> {
+        if let Some(d) = root.dir(LOCKS)? {
+            return Ok(d);
+        }
+        // Best-effort creation: concurrent callers may race mkdir(EEXIST).
+        match root.mkdir(LOCKS) {
+            Ok(()) => root.sync(),
+            Err(FlowError::Io { source, .. }) if source.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        root.dir(LOCKS)?.ok_or_else(|| FlowError::LedgerDamaged { detail: "locks/ is missing".into() })
+    }
+
+    /// Acquires an exclusive per-instance `flock` on `locks/<id>.lock` without acquiring the
+    /// global `flows.lock` (Wave 0 D9). Concurrent writers on distinct instances run in parallel.
+    pub fn lock_instance(&self, id: &InstanceId) -> Result<WriteGuard<'_>> {
+        let root = self.open_verified_root()?;
+        let locks = Self::locks_dir(&root)?;
+        let lock_file = lock::acquire_named(&locks, &instance_lock_name(id), true, self.options.lock_wait)?;
+        Ok(WriteGuard {
+            ledger: self,
+            root,
+            scope: LockScope::Instance { id: id.clone(), _lock: lock_file },
+        })
+    }
+
+    /// Acquires exclusive per-instance locks for two instances in strict canonical lexicographic
+    /// order (`min(a, b) -> max(a, b)`) without acquiring the global `flows.lock` (Wave 0 D12).
+    /// Guarantees deadlock-free concurrent parent-child map handshakes across sibling items.
+    pub fn lock_instance_pair(&self, a: &InstanceId, b: &InstanceId) -> Result<WriteGuard<'_>> {
+        if a == b {
+            return self.lock_instance(a);
+        }
+        let (first, second) = if a.as_str() < b.as_str() { (a, b) } else { (b, a) };
+        let root = self.open_verified_root()?;
+        let locks = Self::locks_dir(&root)?;
+        let first_lock = lock::acquire_named(&locks, &instance_lock_name(first), true, self.options.lock_wait)?;
+        let second_lock = lock::acquire_named(&locks, &instance_lock_name(second), true, self.options.lock_wait)?;
+        Ok(WriteGuard {
+            ledger: self,
+            root,
+            scope: LockScope::Pair {
+                first: first.clone(),
+                second: second.clone(),
+                _first_lock: first_lock,
+                _second_lock: second_lock,
+            },
+        })
+    }
+
+    /// Starts a new instance following the strict lock order `index.lock -> locks/<id>.lock`
+    /// (Wave 0 D9 + D11): acquires `index.lock` briefly, locks `locks/<id>.lock`, appends the
+    /// initial `Started` event, and updates `open_index.json` atomically.
+    pub fn start_instance(
+        &self,
+        id: &InstanceId,
+        event: NewEvent,
+        owner_session: Option<String>,
+        owner_marker_sha256: Option<String>,
+    ) -> Result<Appended> {
+        let root = self.open_verified_root()?;
+        // Strict lock order: index.lock FIRST, then locks/<id>.lock SECOND (never reverse).
+        let _index_lock = lock::acquire_named(&root, INDEX_LOCK, true, self.options.lock_wait)?;
+        let locks = Self::locks_dir(&root)?;
+        let inst_lock = lock::acquire_named(&locks, &instance_lock_name(id), true, self.options.lock_wait)?;
+        let mut guard = WriteGuard {
+            ledger: self,
+            root,
+            scope: LockScope::Instance { id: id.clone(), _lock: inst_lock },
+        };
+        let appended = guard.append(id, 0, event)?;
+        // Update open_index.json while index.lock is held (<1 ms).
+        let mut idx = open_index::read_raw(&guard.root)
+            .unwrap_or_else(|| open_index::OpenIndex::empty(guard.root.stat_key(INSTANCES)));
+        idx.entries.insert(
+            id.as_str().to_string(),
+            open_index::OpenEntry {
+                owner_session,
+                owner_marker_sha256,
+                terminal: false,
+                retired: false,
+                updated_at: crate::clock::now().to_string(),
+            },
+        );
+        idx.dir_stat = guard.root.stat_key(INSTANCES);
+        if let Ok(bytes) = serde_json::to_vec(&idx) {
+            let _ = guard.root.write_atomic(crate::layout::OPEN_INDEX, &bytes);
+        }
+        Ok(appended)
+    }
+
+    /// Updates `open_index.json` for `id` under `index.lock` (<1 ms). MUST NOT be called while
+    /// holding any `instances/<id>.lock` (preserves strict `index.lock -> instances/<id>.lock`
+    /// ordering).
+    pub fn open_index_upsert(
+        &self,
+        id: &InstanceId,
+        owner_session: Option<String>,
+        owner_marker_sha256: Option<String>,
+        terminal: bool,
+        retired: bool,
+    ) {
+        if let Ok(root) = self.open_verified_root() {
+            let _ = open_index::upsert_entry(
+                &root,
+                id,
+                owner_session,
+                owner_marker_sha256,
+                terminal,
+                retired,
+                self.options.lock_wait,
+            );
+        }
+    }
 }
 
-/// The exclusive lock on the ledger. It holds the root directory it verified, and every write
-/// goes through that descriptor: a root moved or replaced by path afterwards cannot redirect a
-/// write. Dropping it releases the lock, which the kernel does before any slow external work.
+#[derive(Debug)]
+enum LockScope {
+    Global,
+    Instance { id: InstanceId, _lock: File },
+    Pair { first: InstanceId, second: InstanceId, _first_lock: File, _second_lock: File },
+}
+
+/// An exclusive write guard on either the whole ledger (`Ledger::lock`), a single instance
+/// (`Ledger::lock_instance`), or a canonical-ordered pair (`Ledger::lock_instance_pair`).
 #[derive(Debug)]
 pub struct WriteGuard<'a> {
-    ledger: &'a mut Ledger,
+    ledger: &'a Ledger,
     root: Dir,
+    scope: LockScope,
 }
 
 impl WriteGuard<'_> {
@@ -305,13 +444,48 @@ impl WriteGuard<'_> {
     pub fn root_path(&self) -> &std::path::Path {
         &self.ledger.layout.root
     }
+
+    pub(crate) fn root_dir(&self) -> &Dir {
+        &self.root
+    }
+
+    pub(crate) fn sync_projection_all(&self) -> CacheWrite {
+        projection::sync(&self.root, &self.ledger.layout, &self.ledger.epoch, self.ledger.root_id).into()
+    }
+
+    fn covers(&self, id: &InstanceId) -> bool {
+        match &self.scope {
+            LockScope::Global => true,
+            LockScope::Instance { id: locked, .. } => locked == id,
+            LockScope::Pair { first, second, .. } => first == id || second == id,
+        }
+    }
 }
 
 impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
-        let _ = self.ledger.lock_file.unlock();
+        if matches!(self.scope, LockScope::Global) {
+            let _ = self.ledger.lock_file.unlock();
+        }
     }
 }
+
+/// Advisory per-instance replay snapshot stored atomically at `instances/<id>.snap.json` (Wave 0 D10).
+/// Strictly advisory: invalidated on stat/inode/size/hash mismatch; `events.jsonl` remains sole truth.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InstanceSnapshot {
+    version: u32,
+    instance: String,
+    ino: u64,
+    log_bytes: u64,
+    stat_key: String,
+    seq: u64,
+    last_hash: Option<String>,
+    events: Vec<Event>,
+}
+
+const SNAPSHOT_VERSION: u32 = 1;
+const MAX_SNAPSHOT_BYTES: u64 = log::MAX_LOG;
 
 /// `instances/` under `root`: only a genesis makes it.
 pub(crate) fn instances(root: &Dir) -> Result<Dir> {
@@ -326,7 +500,7 @@ pub(crate) fn refuse_retired(root: &Dir, id: &InstanceId) -> Result<()> {
     }
 }
 
-/// The log's bytes; `None` when the instance has none.
+/// The log's raw bytes (without snapshot cache); `None` when the instance has none.
 pub(crate) fn read_log(root: &Dir, id: &InstanceId) -> Result<Option<Vec<u8>>> {
     match instances(root)?.dir(id.as_str())? {
         Some(dir) => dir.read(EVENTS, log::MAX_LOG),
@@ -334,13 +508,71 @@ pub(crate) fn read_log(root: &Dir, id: &InstanceId) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// An instance's verified log, refusing a retired one.
-pub(crate) fn load_log(root: &Dir, id: &InstanceId) -> Result<Log> {
+/// Reads an instance's raw (un-hydrated) log using the advisory `instances/<id>.snap.json` cache
+/// and incremental tail verification when valid, falling back transparently to full log replay from
+/// byte 0 on any mismatch, corruption, or missing snapshot (Wave 0 D10).
+fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
     refuse_retired(root, id)?;
-    match read_log(root, id)? {
+    let inst_root = instances(root)?;
+    let Some(dir) = inst_root.dir(id.as_str())? else {
+        return Err(FlowError::UnknownInstance { instance: id.to_string() });
+    };
+    let Some((file_len, cur_ino)) = dir.stat_size_ino(EVENTS) else {
+        return Err(FlowError::UnknownInstance { instance: id.to_string() });
+    };
+    let cur_stat = dir.stat_key(EVENTS);
+
+    if let Ok(Some(snap_bytes)) = dir.read_as(SNAPSHOT, MAX_SNAPSHOT_BYTES, "snapshot")
+        && let Ok(mut snap) = serde_json::from_slice::<InstanceSnapshot>(&snap_bytes)
+        && snap.version == SNAPSHOT_VERSION
+        && snap.instance == id.as_str()
+        && snap.ino == cur_ino
+        && snap.events.len() as u64 == snap.seq
+    {
+        if snap.log_bytes == file_len && snap.stat_key == cur_stat {
+            return Ok(Log { instance: id.clone(), events: snap.events, last_hash: snap.last_hash });
+        }
+        if snap.log_bytes > 0
+            && snap.log_bytes < file_len
+            && let Ok(Some(delta)) = dir.read_from(EVENTS, snap.log_bytes, log::MAX_LOG, "log")
+            && let Ok((delta_events, new_last_hash)) =
+                log::verify_delta(id, &delta, snap.seq, snap.last_hash.as_deref())
+        {
+            snap.events.extend(delta_events);
+            return Ok(Log { instance: id.clone(), events: snap.events, last_hash: new_last_hash });
+        }
+    }
+
+    match dir.read(EVENTS, log::MAX_LOG)? {
         Some(bytes) => log::verify(id, &bytes),
         None => Err(FlowError::UnknownInstance { instance: id.to_string() }),
     }
+}
+
+fn write_snapshot_advisory(dir: &Dir, id: &InstanceId, log: &Log) {
+    let Some((log_bytes, ino)) = dir.stat_size_ino(EVENTS) else {
+        return;
+    };
+    let snap = InstanceSnapshot {
+        version: SNAPSHOT_VERSION,
+        instance: id.as_str().to_string(),
+        ino,
+        log_bytes,
+        stat_key: dir.stat_key(EVENTS),
+        seq: log.seq(),
+        last_hash: log.last_hash.clone(),
+        events: log.events.clone(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&snap) {
+        let _ = dir.write_atomic(SNAPSHOT, &bytes);
+    }
+}
+
+/// An instance's verified, blob-hydrated log, refusing a retired one.
+pub(crate) fn load_log(root: &Dir, id: &InstanceId) -> Result<Log> {
+    let mut log = read_log_raw_cached(root, id)?;
+    blobs::hydrate_log(root, &mut log)?;
+    Ok(log)
 }
 
 /// The file `name` in the root's folder `dir`, at most `limit` bytes (`what` names it when over),
@@ -422,26 +654,38 @@ impl WriteGuard<'_> {
     /// instance). This, under the lock, is the one concurrency rule: a caller that read the log,
     /// released the lock and came back is refused `stale_seq` if anything was appended meanwhile.
     pub fn append(&mut self, id: &InstanceId, expected_seq: u64, event: NewEvent) -> Result<Appended> {
-        check_kind(&event.kind)?;
+        if !self.covers(id) {
+            return Err(FlowError::Invalid {
+                what: "lock_scope",
+                value: id.to_string(),
+                reason: "attempted to write an instance not covered by this lock guard",
+            });
+        }
+        crate::ids::check_kind(&event.kind)?;
         log::shallow(&event.body)?;
         refuse_retired(&self.root, id)?;
         let instances = instances(&self.root)?;
         let dir = instances.dir(id.as_str())?;
-        let existing = match &dir {
-            Some(dir) => dir.read(EVENTS, log::MAX_LOG)?,
-            None => None,
-        };
-        let created = existing.is_none();
-        let existing_len = existing.as_ref().map_or(0, |b| b.len() as u64);
-        let log = match existing {
-            Some(bytes) => log::verify(id, &bytes)?,
-            None if expected_seq == 0 => Log { instance: id.clone(), events: Vec::new(), last_hash: None },
+        let (mut log, existing_len, created) = match &dir {
+            Some(dir) => {
+                if let Some((len, _)) = dir.stat_size_ino(EVENTS) {
+                    (read_log_raw_cached(&self.root, id)?, len, false)
+                } else if expected_seq == 0 {
+                    (Log { instance: id.clone(), events: Vec::new(), last_hash: None }, 0, true)
+                } else {
+                    return Err(FlowError::UnknownInstance { instance: id.to_string() });
+                }
+            }
+            None if expected_seq == 0 => (Log { instance: id.clone(), events: Vec::new(), last_hash: None }, 0, true),
             None => return Err(FlowError::UnknownInstance { instance: id.to_string() }),
         };
         if expected_seq != log.seq() {
             return Err(FlowError::StaleSeq { instance: id.to_string(), expected: expected_seq, current: log.seq() });
         }
-        let (stored, line) = log::next_line(&log, &event)?;
+        // D13: Externalize outputs > 32 KiB to content-addressed `blobs/<sha256>.json`.
+        let mut disk_event = event.clone();
+        blobs::externalize_event(&self.root, &mut disk_event)?;
+        let (stored, line) = log::next_line(&log, &disk_event)?;
         log::fits(line.len() as u64, existing_len, log.seq())?;
         pause!("append_checked");
         let dir = match dir {
@@ -460,7 +704,30 @@ impl WriteGuard<'_> {
             dir.sync();
             instances.sync();
         }
-        Ok(Appended { event: stored, cache: self.sync_projection() })
+        let line_no_nl = &line[..line.len().saturating_sub(1)];
+        log.last_hash = Some(log::line_hash(line_no_nl));
+        log.events.push(stored.clone());
+        // D10: Atomically refresh advisory per-instance snapshot cache inside `instances/<id>/snap.json`.
+        write_snapshot_advisory(&dir, id, &log);
+        let cache = match self.scope {
+            LockScope::Global => self.sync_projection(),
+            LockScope::Instance { .. } | LockScope::Pair { .. } => projection::sync_one(
+                &self.root,
+                &self.ledger.layout,
+                &self.ledger.epoch,
+                self.ledger.root_id,
+                id,
+                &log,
+            )
+            .into(),
+        };
+        // Return the caller-facing hydrated event (if outputs were externalized, callers still see
+        // the exact outputs they passed).
+        let mut returned = stored;
+        if disk_event.body != event.body {
+            returned.body = event.body;
+        }
+        Ok(Appended { event: returned, cache })
     }
 
     /// Rebuilds the whole projection from the logs.
@@ -479,6 +746,24 @@ pub struct Reader {
 impl Reader {
     pub fn new(root: &Path, options: Options) -> Result<Reader> {
         Ok(Reader { layout: Layout::new(root)?, options })
+    }
+
+    /// Acquires a shared per-instance `flock` on `locks/<id>.lock` without taking the global
+    /// `flows.lock` (Wave 0 D9). Falls back to shared global `flows.lock` if `locks/` has not
+    /// been created yet on a read-only tree.
+    pub fn read_instance(&self, id: &InstanceId) -> Result<ReadGuard> {
+        let layout = &self.layout;
+        let (host, epoch, root) = match layout::inspect(layout)? {
+            State::Live { host, epoch } => (host, epoch, Dir::open_root(&layout.root)?),
+            State::Empty => return Err(FlowError::NoLedger { root: layout.root.clone() }),
+        };
+        if let Some(locks) = root.dir(LOCKS)?
+            && let Some(file) = locks.file(&instance_lock_name(id), OFlags::RDONLY)?
+        {
+            lock::take(&file, Mode::Shared, self.options.lock_wait, &locks.path.join(instance_lock_name(id)))?;
+            return Ok(ReadGuard { layout: layout.clone(), root, file, host, epoch });
+        }
+        self.lock()
     }
 
     /// Takes the shared lock and checks there is a whole ledger to read. Reads need no more: a
@@ -562,6 +847,32 @@ impl ReadGuard {
 
     pub fn instances(&self) -> Result<Vec<InstanceId>> {
         list_instances(&self.root)
+    }
+
+    /// Returns candidate open (non-terminal, non-retired) instance IDs from `open_index.json` when
+    /// fresh, optionally filtered by `owner_marker_sha256` (matching `same_owner` across session
+    /// aliases); falls back to full `instances()` scan when `open_index.json` is missing, corrupt,
+    /// or stale relative to `instances/` (Wave 0 D11).
+    pub(crate) fn open_candidates(&self, owner_marker_sha256: Option<&str>) -> Result<Vec<InstanceId>> {
+        if let Some(index) = open_index::read_fresh(&self.root) {
+            let mut out = Vec::new();
+            for (id_str, entry) in index.entries {
+                if entry.terminal || entry.retired {
+                    continue;
+                }
+                if let Some(want) = owner_marker_sha256
+                    && let Some(ref got) = entry.owner_marker_sha256
+                    && got != want
+                {
+                    continue;
+                }
+                if let Ok(id) = InstanceId::new(id_str) {
+                    out.push(id);
+                }
+            }
+            return Ok(out);
+        }
+        self.instances()
     }
 
     /// An instance's verified log. A torn tail is `torn_tail`: unread, never a shorter log.

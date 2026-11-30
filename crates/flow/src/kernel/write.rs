@@ -446,6 +446,10 @@ struct Claims {
     recs: BTreeMap<String, ClaimRec>,
     /// The latest claim's token digest for each node and iteration.
     latest: BTreeMap<(String, Iteration), String>,
+    /// Exact `(node, iteration, attempt)` -> token digest for monotonic attempt/token checks (D2).
+    by_attempt: BTreeMap<(String, Iteration, u32), String>,
+    /// Latest claim's token digest for each map item `(node, iteration, item_key)` (D2).
+    latest_by_item: BTreeMap<(String, Iteration, String), String>,
     /// The effects started and not withdrawn, by node, iteration and inputs, with their attempt.
     effects: BTreeMap<(String, Iteration, BTreeMap<String, String>), u32>,
 }
@@ -486,7 +490,13 @@ impl Claims {
     /// attempt withdraws it (the command never started). A receipt need not clear it: a done node
     /// is claimed again only over new inputs, which no start stands for.
     fn fold(log: &Log) -> Result<Claims, KernelError> {
-        let mut claims = Claims { recs: BTreeMap::new(), latest: BTreeMap::new(), effects: BTreeMap::new() };
+        let mut claims = Claims {
+            recs: BTreeMap::new(),
+            latest: BTreeMap::new(),
+            by_attempt: BTreeMap::new(),
+            latest_by_item: BTreeMap::new(),
+            effects: BTreeMap::new(),
+        };
         for e in &log.events {
             match e.kind.as_str() {
                 Claimed::KIND => {
@@ -498,6 +508,13 @@ impl Claims {
                     }
                     let lease_until = stamp(log, e.seq, &c.lease_until)?;
                     let cancel_at = c.cancel_at.as_deref().map(|at| stamp(log, e.seq, at)).transpose()?;
+                    if let Some(ik) = c.inputs.get("__map_item_key") {
+                        claims.latest_by_item.insert(
+                            (c.node.clone(), c.iteration.clone(), ik.clone()),
+                            c.token_sha256.clone(),
+                        );
+                    }
+                    claims.by_attempt.insert((c.node.clone(), c.iteration.clone(), c.attempt), c.token_sha256.clone());
                     let rec = ClaimRec {
                         seq: e.seq,
                         node: c.node,
@@ -515,27 +532,52 @@ impl Claims {
                 Heartbeat::KIND => {
                     let h: Heartbeat = parse(log, e.seq, &e.kind, &e.body)?;
                     let lease_until = stamp(log, e.seq, &h.lease_until)?;
-                    if let Some(rec) = claims.latest_mut(&(h.node, h.iteration))
-                        && rec.attempt == h.attempt
+                    if let Some(sha) = claims.by_attempt.get(&(h.node, h.iteration, h.attempt)).cloned()
+                        && let Some(rec) = claims.recs.get_mut(&sha)
                     {
                         rec.lease_until = lease_until;
                     }
                 }
                 Completed::KIND => {
                     let c: Completed = parse(log, e.seq, &e.kind, &e.body)?;
-                    let key = (c.node, c.iteration);
-                    if let Some(rec) = claims.latest_mut(&key)
-                        && rec.attempt == c.attempt
+                    if let Some(sha) = claims.by_attempt.get(&(c.node, c.iteration, c.attempt)).cloned()
+                        && let Some(rec) = claims.recs.get_mut(&sha)
                     {
                         rec.spent = true;
                     }
                 }
                 Chosen::KIND => {
                     let c: Chosen = parse(log, e.seq, &e.kind, &e.body)?;
-                    if let Some(rec) = claims.latest_mut(&(c.node, c.iteration))
-                        && rec.attempt == c.attempt
+                    if let Some(sha) = claims.by_attempt.get(&(c.node, c.iteration, c.attempt)).cloned()
+                        && let Some(rec) = claims.recs.get_mut(&sha)
                     {
                         rec.spent = true;
+                    }
+                }
+                super::events::SubflowCompleted::KIND => {
+                    let sc: super::events::SubflowCompleted = parse(log, e.seq, &e.kind, &e.body)?;
+                    for rec in claims.recs.values_mut() {
+                        if rec.node == sc.node
+                            && rec.iteration == sc.iteration
+                            && rec.inputs.get("__map_item_key").map(String::as_str) == Some(sc.item_key.as_str())
+                            && rec.inputs.get("__map_child_instance").map(String::as_str)
+                                == Some(sc.child_instance.as_str())
+                        {
+                            rec.spent = true;
+                        }
+                    }
+                }
+                super::events::SubflowFailed::KIND => {
+                    let sf: super::events::SubflowFailed = parse(log, e.seq, &e.kind, &e.body)?;
+                    for rec in claims.recs.values_mut() {
+                        if rec.node == sf.node
+                            && rec.iteration == sf.iteration
+                            && rec.inputs.get("__map_item_key").map(String::as_str) == Some(sf.item_key.as_str())
+                            && rec.inputs.get("__map_child_instance").map(String::as_str)
+                                == Some(sf.child_instance.as_str())
+                        {
+                            rec.spent = true;
+                        }
                     }
                 }
                 EffectStarted::KIND => {
@@ -555,14 +597,9 @@ impl Claims {
         }
         Ok(claims)
     }
-
-    fn latest_of(&self, key: &(String, Iteration)) -> Option<&ClaimRec> {
-        self.latest.get(key).and_then(|sha| self.recs.get(sha))
-    }
-
-    fn latest_mut(&mut self, key: &(String, Iteration)) -> Option<&mut ClaimRec> {
-        self.latest.get(key).and_then(|sha| self.recs.get_mut(sha))
-    }
+fn latest_of(&self, key: &(String, Iteration)) -> Option<&ClaimRec> {
+    self.latest.get(key).and_then(|sha| self.recs.get(sha))
+}
 }
 
 /// A claim that holds its node at `now`, as [`claim`] judges `already_claimed`: the latest claim of
@@ -621,6 +658,49 @@ pub fn claim(
     claim_as(ledger, session, instance, node, None)
 }
 
+/// Locks `instance` via its per-instance lock (`instances/<id>.lock`), or — when `instance` is a
+/// child subflow with a `parent_ref` — locks `(parent, instance)` in canonical lexicographic
+/// `min -> max` order (Wave 0 D9 + D12). Never acquires the global `flows.lock`.
+fn lock_instance_or_parent<'a>(ledger: &'a Ledger, instance: &InstanceId) -> Result<WriteGuard<'a>, KernelError> {
+    let guard = ledger.lock_instance(instance)?;
+    let parent_opt = guard
+        .log(instance)
+        .ok()
+        .and_then(|log| pinned(&log).ok())
+        .and_then(|s| s.parent_ref)
+        .and_then(|pr| InstanceId::new(&pr.parent_instance).ok());
+    if let Some(parent_id) = parent_opt {
+        drop(guard);
+        return Ok(ledger.lock_instance_pair(&parent_id, instance)?);
+    }
+    Ok(guard)
+}
+
+/// Refreshes `open_index.json` when an instance reaches terminal state (MUST be called AFTER
+/// releasing any per-instance lock to preserve strict `index.lock -> instances/<id>.lock` order).
+fn maybe_mark_terminal_in_open_index(
+    ledger: &Ledger,
+    instance: &InstanceId,
+    log: &Log,
+    started: &Started,
+    now: Timestamp,
+) {
+    if let Ok(next) = next_of(log, started, now)
+        && next.enabled.is_empty()
+        && next.pending.values().all(|n| {
+            matches!(
+                n.state,
+                super::replay::State::Done | super::replay::State::Exhausted | super::replay::State::Failed
+            )
+        })
+    {
+        let owners = super::adoption::owners(log, started).ok();
+        let owner_session = owners.as_ref().and_then(|o| o.owner.as_ref().map(|ow| ow.session.to_string()));
+        let owner_marker = owners.as_ref().and_then(|o| o.owner.as_ref().map(|ow| ow.marker_sha256.clone()));
+        ledger.open_index_upsert(instance, owner_session, owner_marker, true, false);
+    }
+}
+
 /// [`claim`], naming the session that will do the work (BRO-3828): `performer`, which the caller
 /// has resolved as the owner's attested child (`SurfaceRegistry::performer`). The claim records it,
 /// and a node that routes by `different_from` refuses it here, `routing_violated`: an early check,
@@ -635,7 +715,7 @@ pub fn claim_as(
 ) -> Result<Claim, KernelError> {
     // A verdict a crash left unwritten is written first, so what waits on it can be claimed.
     let verdicts = settle(ledger, session, instance)?;
-    let mut guard = ledger.lock()?;
+    let mut guard = lock_instance_or_parent(ledger, instance)?;
     let log = guard.log(instance)?;
     let started = pinned(&log)?;
     if verdicts.iter().any(|v| matches!(v, Verdict::Recorded { .. })) {
@@ -705,6 +785,46 @@ pub fn claim_as(
                 detail: e.to_string(),
             })?;
         }
+        // D1: Reap any in-flight map items whose parent claim lease has expired at `now`.
+        {
+            let pre_log = guard.log(instance)?;
+            let pre_claims = Claims::fold(&pre_log)?;
+            let pre_st = fold_map_state(&pre_log, node, &enabled.iteration);
+            let expired_items: Vec<(String, String)> = pre_st
+                .in_flight
+                .iter()
+                .filter_map(|(k, started_ev)| {
+                    let latest_sha = pre_claims.latest_by_item.get(&(
+                        node.to_string(),
+                        enabled.iteration.clone(),
+                        k.clone(),
+                    ))?;
+                    let rec = pre_claims.recs.get(latest_sha)?;
+                    if !rec.spent && now >= rec.lease_until {
+                        Some((k.clone(), started_ev.child_instance.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (ik, cid_str) in expired_items {
+                if let Ok(cid) = InstanceId::new(&cid_str) {
+                    drop(guard);
+                    let mut pair_guard = ledger.lock_instance_pair(instance, &cid)?;
+                    let _ = super::subflow::reap_expired_map_item(
+                        &mut pair_guard,
+                        instance,
+                        node,
+                        enabled.iteration.clone(),
+                        &ik,
+                        &cid,
+                        &caller_owner,
+                    );
+                    drop(pair_guard);
+                    guard = lock_instance_or_parent(ledger, instance)?;
+                }
+            }
+        }
         let refreshed_log = guard.log(instance)?;
         let st = fold_map_state(&refreshed_log, node, &enabled.iteration);
         // If empty map expanded and settled immediately, report NotEnabled(done).
@@ -713,14 +833,33 @@ pub fn claim_as(
         }
         let perf = who.clone().unwrap_or_else(|| performer(session));
         let mut last_err: Option<super::subflow::SubflowError> = None;
+        let mut any_exhausted = false;
+        let map_epoch = st.latest_epoch.unwrap_or(0);
         for k in st.items.keys() {
             if st.completed.contains_key(k) || st.in_flight.contains_key(k) {
                 continue;
             }
             let fails = st.failed_attempts.get(k).map_or(0, Vec::len) as u32;
             if fails > *item_retry_max {
+                any_exhausted = true;
                 continue;
             }
+            // D12: Acquire parent + deterministic child lock in canonical lexicographic min -> max order.
+            let target_child = super::subflow::child_instance_id(
+                instance,
+                node,
+                &enabled.iteration,
+                map_epoch,
+                k,
+                fails,
+            )
+            .map_err(|e| Refusal::ChildFenced {
+                child: instance.to_string(),
+                code: e.code(),
+                detail: e.to_string(),
+            })?;
+            drop(guard);
+            guard = ledger.lock_instance_pair(instance, &target_child)?;
             match claim_map_item(
                 &mut guard,
                 instance,
@@ -747,6 +886,13 @@ pub fn claim_as(
                     detail: e.to_string(),
                 }
                 .into());
+            }
+            if any_exhausted
+                && st.in_flight.is_empty()
+                && st.failed_unquiesced.is_empty()
+                && st.superseded_unquiesced.is_empty()
+            {
+                return Err(Refusal::AttemptsExhausted { node: node.to_string(), attempts: *item_retry_max }.into());
             }
             return Err(Refusal::NotEnabled { node: node.to_string(), state: "waiting".to_string() }.into());
         }
@@ -900,10 +1046,21 @@ fn hold(
     let key = (rec.node.clone(), rec.iteration.clone());
     let latest = claims.latest.get(&key).map(String::as_str);
     let is_map_node = started.ir.nodes.get(&rec.node).is_some_and(|n| matches!(n.class, Class::Map { .. }));
-    if let Some(cancel_at) = rec.cancel_at.filter(|at| (is_map_node || latest == Some(sha)) && now >= *at) {
+    let is_latest_token = if is_map_node
+        && let Some(ik) = rec.inputs.get("__map_item_key")
+    {
+        let item_key = (rec.node.clone(), rec.iteration.clone(), ik.clone());
+        claims
+            .latest_by_item
+            .get(&item_key)
+            .is_some_and(|lsha| lsha == sha && claims.recs.get(lsha).is_some_and(|l| l.attempt == rec.attempt))
+    } else {
+        latest == Some(sha) && claims.latest_of(&key).is_some_and(|l| l.attempt == rec.attempt)
+    };
+    if let Some(cancel_at) = rec.cancel_at.filter(|at| is_latest_token && now >= *at) {
         return Err(Refusal::Cancelled { node: rec.node, cancel_at: cancel_at.to_string() }.into());
     }
-    if (!is_map_node && latest != Some(sha)) || now >= rec.lease_until {
+    if !is_latest_token || now >= rec.lease_until {
         return Err(Refusal::LeaseExpired { node: rec.node, lease_until: rec.lease_until.to_string() }.into());
     }
     let next = next_of(&log, &started, now)?;
@@ -929,7 +1086,7 @@ fn hold(
 /// Extends the lease of the claim `token` names. See the module docs.
 pub fn heartbeat(ledger: &mut Ledger, session: &VerifiedSession, token: &str) -> Result<Beat, KernelError> {
     let (instance, sha) = parse_token(token)?;
-    let mut guard = ledger.lock()?;
+    let mut guard = ledger.lock_instance(&instance)?;
     let log = guard.log(&instance)?;
     let now = wall(&log)?;
     let held = hold(log, session, &instance, &sha, now)?;
@@ -1209,7 +1366,7 @@ pub fn complete_as(
     limits.check().map_err(|detail| Refusal::InvalidLimits { detail })?;
     let (instance, sha) = parse_token(token)?;
     let fence_db_path = ledger.layout.root.join("fencing_epochs.sqlite");
-    let mut guard = ledger.lock()?;
+    let mut guard = lock_instance_or_parent(ledger, &instance)?;
     let log = guard.log(&instance)?;
     let now = wall(&log)?;
     let mut held = name(hold(log, session, &instance, &sha, now)?);
@@ -1219,7 +1376,7 @@ pub fn complete_as(
     }
 
     // Wire `Class::Map` directly into normal kernel `complete_as`: finalize the claimed map item
-    // by reading the child's latched log under lock (never caller say-so!).
+    // by reading the child's latched log under canonical (parent, child) pair lock (D12).
     if matches!(held.node()?.class, Class::Map { .. }) {
         let caller_owner = owner(session)?;
         let item_key = outputs
@@ -1247,6 +1404,12 @@ pub fn complete_as(
             code: "invalid_child",
             detail: e.to_string(),
         })?;
+        // Re-acquire in canonical min -> max order covering both parent and child (D12).
+        drop(guard);
+        let mut guard = ledger.lock_instance_pair(&instance, &child_id)?;
+        let log = guard.log(&instance)?;
+        let now = wall(&log)?;
+        let held = name(hold(log, session, &instance, &sha, now)?);
         let failed_err = outputs.get("failed_error").and_then(Value::as_str);
         let clean_inputs: BTreeMap<String, String> = held
             .rec
@@ -1281,7 +1444,9 @@ pub fn complete_as(
             stdout_sha256: line_hash(b""),
             ran_at: clock::now().to_string(),
         };
+        let started_after = held.started.clone();
         drop(guard);
+        maybe_mark_terminal_in_open_index(ledger, &instance, &log_after, &started_after, now);
         let verdicts = settled(ledger, session, &instance);
         return Ok(Completion::Completed { appended, verify, stderr: String::new(), verdicts });
     }
@@ -1348,7 +1513,7 @@ pub fn complete_as(
         drop(guard);
         let judged = all_hold(preconditions, &input);
         pause!("preconditions_judged");
-        guard = ledger.lock()?;
+        guard = lock_instance_or_parent(ledger, &instance)?;
         let log = guard.log(&instance)?;
         let judged_at = wall(&log)?;
         held = name(hold(log, session, &instance, &sha, judged_at)?);
@@ -1438,7 +1603,7 @@ pub fn complete_as(
     pause!("command_ran");
 
     // Everything again, under the lock, against the log as it is now and the clock read again.
-    let mut guard = ledger.lock()?;
+    let mut guard = lock_instance_or_parent(ledger, &instance)?;
     let log = guard.log(&instance)?;
     let after = wall(&log)?;
     let held = name(hold(log, session, &instance, &sha, after)?);
@@ -1556,7 +1721,10 @@ pub fn complete_as(
     }
     let completed = receipt(&held, session, outputs, verify.clone());
     let appended = append_writable(&mut guard, &instance, held.log.seq(), completed.to_event()?)?;
+    let log_after = guard.log(&instance)?;
+    let started_after = held.started.clone();
     drop(guard);
+    maybe_mark_terminal_in_open_index(ledger, &instance, &log_after, &started_after, after);
     let verdicts = settled(ledger, session, &instance);
     Ok(Completion::Completed { appended, verify, stderr: String::from_utf8_lossy(&stderr).into_owned(), verdicts })
 }
@@ -1649,20 +1817,29 @@ fn extract_map_items(doc: &Value, over_expr: &str, item_key_expr: &str) -> Resul
         .ok_or_else(|| format!("over expression {over_expr:?} did not evaluate to a JSON array"))?;
     let mut specs = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
-        let key_val = resolve_dot_path(item, item_key_expr)?;
+        let _ = super::events::canonical_json_bytes(item)?;
+        let canon_item = super::events::canonicalize_json(item);
+        let key_val = resolve_dot_path(&canon_item, item_key_expr)?;
         let key = key_val
             .as_str()
             .map(String::from)
             .or_else(|| key_val.as_i64().map(|n| n.to_string()))
             .or_else(|| key_val.as_u64().map(|n| n.to_string()))
-            .ok_or_else(|| format!("item[{idx}] key {item_key_expr:?} is not a string or integer"))?;
-        let write_set: Vec<String> = item
+            .or_else(|| {
+                key_val.as_f64().filter(|f| f.is_finite()).map(|f| {
+                    let norm = if f == 0.0 { 0.0 } else { f };
+                    norm.to_string()
+                })
+            })
+            .ok_or_else(|| format!("item[{idx}] key {item_key_expr:?} is not a string or finite number"))?;
+        let write_set: Vec<String> = canon_item
             .get("write_set")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
             .unwrap_or_default();
-        specs.push(MapItemSpec { key, input_digest: digest(item), input: item.clone(), write_set });
+        specs.push(MapItemSpec { key, input_digest: digest(&canon_item), input: canon_item, write_set });
     }
+    specs.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(specs)
 }
 
@@ -1910,7 +2087,7 @@ pub fn choose(
     edge: &str,
 ) -> Result<Choosing, KernelError> {
     let (instance, sha) = parse_token(token)?;
-    let mut guard = ledger.lock()?;
+    let mut guard = lock_instance_or_parent(ledger, &instance)?;
     let log = guard.log(&instance)?;
     let now = wall(&log)?;
     let held = hold(log, session, &instance, &sha, now)?;
@@ -1933,7 +2110,7 @@ pub fn choose(
     let input = guard_input(&held.log, &held.started, &held.rec.node)?;
     drop(guard);
     let judged = guard::judge(&code, &input, GUARD_TIMEOUT);
-    let mut guard = ledger.lock()?;
+    let mut guard = lock_instance_or_parent(ledger, &instance)?;
     let log = guard.log(&instance)?;
     let judged_at = wall(&log)?;
     let held = hold(log, session, &instance, &sha, judged_at)?;
@@ -1963,7 +2140,10 @@ pub fn choose(
         audit: held.audit.clone(),
     };
     let appended = append_writable(&mut guard, &instance, held.log.seq(), chosen.to_event()?)?;
+    let log_after = guard.log(&instance)?;
+    let started_after = held.started.clone();
     drop(guard);
+    maybe_mark_terminal_in_open_index(ledger, &instance, &log_after, &started_after, judged_at);
     let verdicts = settled(ledger, session, &instance);
     Ok(Choosing::Chosen { appended, edge: edge.to_string(), guard_digest: digest, verdicts })
 }
@@ -1982,7 +2162,7 @@ fn settled(ledger: &mut Ledger, session: &VerifiedSession, instance: &InstanceId
 /// next write, and so is a repeat that a verdict written here lets settle.
 fn settle(ledger: &mut Ledger, session: &VerifiedSession, instance: &InstanceId) -> Result<Vec<Verdict>, KernelError> {
     let (started, pending) = {
-        let guard = ledger.lock()?;
+        let guard = ledger.lock_instance(instance)?;
         let log = guard.log(instance)?;
         let started = pinned(&log)?;
         if started.ir.repeats.values().all(|r| r.until.is_none()) {
@@ -1999,7 +2179,7 @@ fn settle(ledger: &mut Ledger, session: &VerifiedSession, instance: &InstanceId)
     for next in pending {
         let judged = guard::judge(&next.until, &next.input, GUARD_TIMEOUT);
         // The clock is judged where the verdict is written: after the until ran, under the lock.
-        let mut guard = ledger.lock()?;
+        let mut guard = ledger.lock_instance(instance)?;
         let log = guard.log(instance)?;
         // The instance may have changed owner while the until ran.
         check_owner(&log, &started, instance, session)?;

@@ -27,9 +27,10 @@ import threading
 from pathlib import Path
 
 # The `maestro flow` subcommands that have no MCP tool, as `maestro flow --help` says of each:
-# `help` is clap's, `driver-skill` is "the one flow command that is no MCP tool's twin", and
-# `stop-gate` "needs no MCP twin: only a harness runs it".
-NO_MCP_TWIN = {"help", "driver-skill", "stop-gate"}
+# `help` is clap's, `driver-skill` is "the one flow command that is no MCP tool's twin",
+# `stop-gate` "needs no MCP twin: only a harness runs it", and `repack` is an operator maintenance
+# and rollback command (never exposed to agents).
+NO_MCP_TWIN = {"help", "driver-skill", "stop-gate", "repack"}
 HARNESSES = ("claude", "codex")
 TIMEOUT = 120
 

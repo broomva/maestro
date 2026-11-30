@@ -1458,6 +1458,115 @@ fn verify_termination_receipt(
     })
 }
 
+/// Checks whether a child log has any live worker process group or populated cgroup recorded on
+/// its `Claimed` events. Returns `Ok(None)` when the child never recorded a live worker (e.g.
+/// worker died before claiming inside the child), `Ok(Some(receipt))` when every recorded worker
+/// process group has provably exited (`ESRCH`) and no recorded cgroup is populated, or `Err(())`
+/// when a worker process/cgroup is still alive or cannot be verified exited.
+fn child_dead_worker_receipt(child_log: &Log) -> Result<String, ()> {
+    let mut saw_pgid: Option<u32> = None;
+    let mut saw_cgroup: Option<String> = None;
+    for ev in &child_log.events {
+        if ev.kind == Claimed::KIND
+            && let Ok(c) = serde_json::from_value::<Claimed>(ev.body.clone())
+        {
+            if let Some(p) = c.worker_pgid {
+                saw_pgid = Some(p);
+            }
+            if let Some(cg) = c.worker_cgroup {
+                saw_cgroup = Some(cg);
+            }
+        }
+    }
+    if let Some(cg) = &saw_cgroup
+        && verify_cgroup_live(cg).is_ok()
+    {
+        return Err(());
+    }
+    if let Some(pgid) = saw_pgid {
+        let Ok(pgid_i32) = i32::try_from(pgid) else {
+            return Err(());
+        };
+        let Some(pid_handle) = rustix::process::Pid::from_raw(pgid_i32) else {
+            return Err(());
+        };
+        match rustix::process::test_kill_process_group(pid_handle) {
+            Err(rustix::io::Errno::SRCH) => return Ok(format!("pid:{pgid}:exited")),
+            _ => return Err(()),
+        }
+    }
+    Ok("no_live_worker:claim_lease_expired".to_string())
+}
+
+/// Transitions an expired `in_flight` map item out of `in_flight` (Wave 0 D1):
+/// appends `SubflowFailed { error: "claim_lease_expired" }` and, ONLY when the child has zero
+/// open `EffectStarted` entries AND zero live worker processes/cgroups, appends `SubflowQuiesced`
+/// so the item immediately returns to `ready` (up to `item_retry_max`) or `exhausted` instead of
+/// wedging permanently.
+#[allow(clippy::too_many_arguments)]
+pub fn reap_expired_map_item(
+    guard: &mut WriteGuard,
+    parent: &InstanceId,
+    node: &str,
+    iteration: Iteration,
+    item_key: &str,
+    child: &InstanceId,
+    caller_owner: &Owner,
+) -> Result<bool, SubflowError> {
+    let parent_log = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    if parent_current_owner(&parent_log).as_ref() != Some(caller_owner) {
+        return Err(SubflowError::NotOwner);
+    }
+    let state = fold_map_state(&parent_log, node, &iteration);
+    let Some(active) = state.in_flight.get(item_key) else {
+        return Ok(false);
+    };
+    if active.child_instance != child.as_str() {
+        return Ok(false);
+    }
+    let child_log = guard.log(child).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    let map_epoch = state.latest_epoch.unwrap_or(0);
+    let retry_attempt = state.failed_attempts.get(item_key).map_or(0, Vec::len) as u32;
+    let mut performers = collect_child_performers(&child_log);
+    if let Some(sp) = active.performer.clone() {
+        let key = (sp.harness.clone(), sp.model.clone(), sp.session.clone());
+        if !performers.iter().any(|p| (p.harness.clone(), p.model.clone(), p.session.clone()) == key) {
+            performers.push(sp);
+        }
+    }
+    let fail_ev = SubflowFailed {
+        node: node.to_string(),
+        iteration: iteration.clone(),
+        map_epoch,
+        item_key: item_key.to_string(),
+        retry_attempt,
+        child_instance: child.to_string(),
+        error: "claim_lease_expired".to_string(),
+        performers,
+    };
+    let ev = fail_ev.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
+    let seq = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
+    guard.append(parent, seq, ev).map_err(|e| SubflowError::Storage(e.to_string()))?;
+
+    // Only auto-quiesce when provably effect-free AND worker-free (never override live workers!).
+    if !child_has_open_effect(&child_log)
+        && let Ok(receipt) = child_dead_worker_receipt(&child_log)
+    {
+        let q_ev = SubflowQuiesced {
+            node: node.to_string(),
+            iteration,
+            map_epoch,
+            item_key: item_key.to_string(),
+            child_instance: child.to_string(),
+            termination_receipt: receipt,
+        };
+        let q = q_ev.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
+        let seq2 = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
+        guard.append(parent, seq2, q).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    }
+    Ok(true)
+}
+
 /// Records `SubflowQuiesced` on a `Superseded` or `SubflowFailed` child, releasing its `write_set`
 /// and retry reservations.
 /// NEVER infers quiescence from wall-clock lease expiry, arbitrary strings, or unrelated paths/PIDs:

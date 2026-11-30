@@ -343,7 +343,9 @@ pub fn start(
     flow: &CompiledFlow,
     params: Value,
 ) -> Result<Begun, KernelError> {
-    let owner = Some(write::owner(session)?);
+    let owner = write::owner(session)?;
+    let owner_session = Some(owner.session.to_string());
+    let owner_marker = Some(owner.marker_sha256.clone());
     check_params(flow.ir(), &params)?;
     let instance = InstanceId::new(format!("fi_{}", random_epoch()?))?;
     let started = Started {
@@ -351,12 +353,12 @@ pub fn start(
         ir_hash: flow.hash().to_string(),
         ir: flow.ir().clone(),
         params,
-        owner,
+        owner: Some(owner),
         parent_ref: None,
         audit: session.audit().cloned(),
     };
     let event = started.to_event()?;
-    let appended = ledger.lock()?.append(&instance, 0, event)?;
+    let appended = ledger.start_instance(&instance, event, owner_session, owner_marker)?;
     Ok(Begun { instance, appended })
 }
 
