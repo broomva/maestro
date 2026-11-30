@@ -30,7 +30,7 @@ from pathlib import Path
 # `help` is clap's, `driver-skill` is "the one flow command that is no MCP tool's twin",
 # `stop-gate` "needs no MCP twin: only a harness runs it", and `repack` is an operator maintenance
 # and rollback command (never exposed to agents).
-NO_MCP_TWIN = {"help", "driver-skill", "stop-gate", "repack"}
+NO_MCP_TWIN = {"help", "driver-skill", "stop-gate", "repack", "inline-blobs"}
 HARNESSES = ("claude", "codex")
 TIMEOUT = 120
 

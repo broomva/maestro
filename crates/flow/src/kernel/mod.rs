@@ -78,10 +78,10 @@ pub use adoption::{
 pub use asks::{ASK_NOT_FILED, AnswerSeen, Asked, Filing, MAX_AMEND_REASON, amend, ask, landing, seen};
 pub use compile::{CompiledFlow, MAX_SOURCE, compile, compile_with_path};
 pub use error::{CompileError, KernelError, Refusal};
-pub use jq::{MAX_JQ_INPUT_BYTES, MAX_JQ_OUTPUT_BYTES, MAX_JQ_OUTPUTS, eval_bounded as jq_eval_bounded};
 pub use exec::Limits;
 pub use guard::guard_entry;
 pub use ir::{Ir, Iteration};
+pub use jq::{MAX_JQ_INPUT_BYTES, MAX_JQ_OUTPUT_BYTES, MAX_JQ_OUTPUTS, eval_bounded as jq_eval_bounded};
 pub use replay::{
     Begun, Enabled, Next, NodeStatus, Reason, Rejected, RepeatState, RepeatStatus, State, Status, StopRecord, next,
     start, status,

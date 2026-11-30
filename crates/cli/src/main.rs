@@ -488,6 +488,15 @@ enum FlowCommand {
         #[arg(long)]
         instance: Option<String>,
     },
+    /// Convert mixed `$blob_ref` flow logs back to legacy v10 inline JSON (Spec §D1 rollback tool).
+    InlineBlobs {
+        /// Limit to one flow instance id (omit for all live instances).
+        #[arg(long)]
+        instance: Option<String>,
+        /// Verify every blob and v10 line bound without modifying any files.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -726,6 +735,9 @@ fn main() -> std::process::ExitCode {
         Command::Flow { command: FlowCommand::Repack { inline_blobs, dry_run, instance } } => {
             return exit(repack_flows(&cli, *inline_blobs, *dry_run, instance.as_deref()));
         }
+        Command::Flow { command: FlowCommand::InlineBlobs { instance, dry_run } } => {
+            return exit(repack_flows(&cli, true, *dry_run, instance.as_deref()));
+        }
         Command::Flow {
             command: FlowCommand::StopGate { harness, session, cannot_block, alert_ledger, check_install, settings },
         } => {
@@ -897,6 +909,7 @@ fn flow(store: &Store, command: &FlowCommand) -> Result<()> {
         }
         FlowCommand::DriverSkill { .. } => bail!("flow driver-skill is not a tool"),
         FlowCommand::Repack { .. } => bail!("flow repack is not a tool"),
+        FlowCommand::InlineBlobs { .. } => bail!("flow inline-blobs is not a tool"),
         FlowCommand::StopGate { .. } => bail!("flow stop-gate is not a tool"),
         FlowCommand::Open { session } => (f::OPEN, json!({ "session": session.session })),
         FlowCommand::Next { instance } => (f::NEXT, json!({ "instance": instance })),
@@ -1561,10 +1574,7 @@ fn repack_flows(cli: &Cli, inline_blobs: bool, dry_run: bool, instance: Option<&
     let host = maestro_flow::HostId::new(host_name).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut ledger = maestro_flow::Ledger::open(&flows_root, &host, maestro_flow::Options::default())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let filter = instance
-        .map(maestro_flow::InstanceId::new)
-        .transpose()
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let filter = instance.map(maestro_flow::InstanceId::new).transpose().map_err(|e| anyhow::anyhow!("{e}"))?;
     let report = maestro_flow::blobs::repack_inline_blobs(&mut ledger, filter.as_ref(), dry_run)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     if cli.json {

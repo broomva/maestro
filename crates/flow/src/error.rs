@@ -84,6 +84,9 @@ pub enum FlowError {
     /// An externalized output blob failed SHA-256 or byte-length integrity verification.
     #[error("The blob {digest} failed integrity verification: {detail}.")]
     BlobCorrupt { digest: String, detail: String },
+    /// Inlining externalized blobs produced a serialized JSONL event line exceeding the v10 limit.
+    #[error("Inlined event line for instance {instance} seq {seq} is {size} bytes, exceeding v10 limit {limit}.")]
+    EventLineExceedsV10Limit { instance: String, seq: u64, size: u64, limit: u64 },
     #[error("{path}: {source}")]
     Io {
         path: PathBuf,
@@ -118,6 +121,7 @@ impl FlowError {
             FlowError::Projection(_) => "projection",
             FlowError::BlobMissing { .. } => "blob_missing",
             FlowError::BlobCorrupt { .. } => "blob_corrupt",
+            FlowError::EventLineExceedsV10Limit { .. } => "event_line_exceeds_v10_limit",
             FlowError::Io { .. } => "io",
         }
     }

@@ -102,10 +102,7 @@ pub(crate) fn first(code: &str, input: &[u8]) -> Result<bool, String> {
                 Some(Ok(other)) => {
                     let rendered = other.to_string();
                     if rendered.len() > MAX_JQ_OUTPUT_BYTES {
-                        Err(format!(
-                            "jq output exceeded byte budget ({} > {MAX_JQ_OUTPUT_BYTES})",
-                            rendered.len()
-                        ))
+                        Err(format!("jq output exceeded byte budget ({} > {MAX_JQ_OUTPUT_BYTES})", rendered.len()))
                     } else {
                         Err("its first output is not true or false".to_string())
                     }

@@ -705,10 +705,17 @@ pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, String> {
     serde_json::to_vec(&canon).map_err(|e| format!("canonical JSON serialization failed: {e}"))
 }
 
-/// The `sha256:<hex>` digest of a JSON value (canonicalized: sorted keys and `-0.0` -> `0.0`).
-pub fn digest(value: &Value) -> String {
+/// The canonical `sha256:<hex>` digest of a JSON value (sorted keys, finite floats, `-0.0` -> `0.0`).
+/// Used by v11 / `ExecutionGraph@1` canonical hashing without altering legacy v10 receipt identities.
+pub fn canonical_digest(value: &Value) -> String {
     let bytes = canonical_json_bytes(value).unwrap_or_else(|_| canonicalize_json(value).to_string().into_bytes());
     crate::log::line_hash(&bytes)
+}
+
+/// The legacy v10 `sha256:<hex>` digest of a JSON value (preserved verbatim so existing v10
+/// logs with `-0.0` keep identical receipt identities on replay).
+pub fn digest(value: &Value) -> String {
+    crate::log::line_hash(value.to_string().as_bytes())
 }
 
 /// A receipt's digest, as a downstream receipt records it: its outputs and its value (the

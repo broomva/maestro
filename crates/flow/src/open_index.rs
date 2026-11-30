@@ -65,10 +65,39 @@ pub(crate) fn read_raw(root: &Dir) -> Option<OpenIndex> {
     Some(index)
 }
 
+/// Ensures `index` contains every live directory currently under `instances/` when upgrading from
+/// a pre-index ledger or recovering from an out-of-band/crashed write (Finding #9).
+pub(crate) fn seed_if_stale(root: &Dir, index: &mut OpenIndex) {
+    let cur_stat = root.stat_key(INSTANCES);
+    if index.dir_stat == cur_stat && !index.entries.is_empty() {
+        return;
+    }
+    let Ok(Some(inst_dir)) = root.dir(INSTANCES) else {
+        return;
+    };
+    let Ok(names) = inst_dir.subdirs() else {
+        return;
+    };
+    let live: std::collections::BTreeSet<String> = names.into_iter().collect();
+    // Prune entries that are no longer live under instances/.
+    index.entries.retain(|k, _| live.contains(k));
+    // Seed any pre-existing live instance not yet tracked as open (terminal=false) so readers
+    // never silently hide it!
+    let now = clock::now().to_string();
+    for id in live {
+        index.entries.entry(id).or_insert_with(|| OpenEntry {
+            owner_session: None,
+            owner_marker_sha256: None,
+            terminal: false,
+            retired: false,
+            updated_at: now.clone(),
+        });
+    }
+}
+
 /// Updates one instance's entry in `open_index.json` atomically under `index.lock` (<1 ms).
-/// Lock-order invariant (Spec §2 D9): `index.lock` MUST NEVER be acquired while holding any
-/// `instances/<id>.lock`! Callers acquire `index.lock` BEFORE per-instance locks or AFTER
-/// releasing them.
+/// Lock-order invariant (Spec §2 D9): `flows.lock (Shared|Exclusive)` -> `index.lock` ->
+/// `locks/<id>.lock`. Callers MUST NEVER acquire `index.lock` while holding any per-instance lock.
 pub(crate) fn upsert_entry(
     root: &Dir,
     id: &InstanceId,
@@ -79,7 +108,8 @@ pub(crate) fn upsert_entry(
     wait: Duration,
 ) -> Result<()> {
     let _index_lock = lock::acquire_named(root, INDEX_LOCK, true, wait)?;
-    let mut index = read_raw(root).unwrap_or_else(|| OpenIndex::empty(root.stat_key(INSTANCES)));
+    let mut index = read_raw(root).unwrap_or_else(|| OpenIndex::empty(String::new()));
+    seed_if_stale(root, &mut index);
     if retired {
         index.entries.remove(id.as_str());
     } else {

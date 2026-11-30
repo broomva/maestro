@@ -327,20 +327,10 @@ pub(crate) fn retire_held(guard: &WriteGuard, id: &InstanceId) -> Result<CacheWr
         let _ = dir.unlink(layout::SNAPSHOT);
     }
     instances.rename(id.as_str(), &retired, id.as_str())?;
-    if let Some(locks) = root.dir(layout::LOCKS)? {
-        let _ = locks.unlink(&layout::instance_lock_name(id));
-    }
+    crate::ledger::invalidate_cached_log(id);
     retired.sync();
     instances.sync();
-    let _ = crate::open_index::upsert_entry(
-        root,
-        id,
-        None,
-        None,
-        true,
-        true,
-        std::time::Duration::from_secs(5),
-    );
+    let _ = crate::open_index::upsert_entry(root, id, None, None, true, true, std::time::Duration::from_secs(5));
     Ok(guard.sync_projection())
 }
 
@@ -360,6 +350,7 @@ pub fn truncate_torn_tail(ledger: &mut Ledger, id: &InstanceId) -> Result<u64> {
             let file = dir.file(EVENTS, OFlags::WRONLY)?.ok_or_else(unknown)?;
             file.set_len(prefix.len).and_then(|()| file.sync_all()).map_err(FlowError::io(dir.path.join(EVENTS)))?;
             let _ = dir.unlink(layout::SNAPSHOT);
+            crate::ledger::invalidate_cached_log(id);
             let _ = guard.sync_projection();
             Ok(bytes.len() as u64 - prefix.len)
         }

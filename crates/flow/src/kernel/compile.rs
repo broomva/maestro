@@ -180,29 +180,51 @@ fn resolve_subflow_source(
     let canonical_root = std::fs::canonicalize(parent_dir).map_err(|e| {
         CompileError::invalid(format!("failed to canonicalize flow root {}: {e}", parent_dir.display()))
     })?;
-    let candidates =
-        [parent_dir.join(format!("{name}.yaml")), parent_dir.join("subflows").join(format!("{name}.yaml"))];
-    for cand in candidates {
-        if std::fs::symlink_metadata(&cand).is_err() {
-            continue;
+    // Anchor all reads to an open directory descriptor (`O_NOFOLLOW` on every path component) so
+    // a concurrent symlink swap between check and open cannot redirect the read (Finding #12).
+    let root_fd = crate::at::Dir::open_root(&canonical_root)
+        .map_err(|e| CompileError::invalid(format!("failed to open flow root {}: {e}", canonical_root.display())))?;
+    let filename = format!("{name}.yaml");
+
+    // Candidate 1: `<root>/<name>.yaml` via openat(..., O_NOFOLLOW).
+    match root_fd.read_as(&filename, MAX_SOURCE as u64, "subflow") {
+        Ok(Some(bytes)) => {
+            let text = String::from_utf8(bytes)
+                .map_err(|e| CompileError::invalid(format!("subflow {filename} is not valid UTF-8: {e}")))?;
+            return Ok((text, Some(canonical_root.join(&filename))));
         }
-        let canonical_cand = std::fs::canonicalize(&cand).map_err(|_| CompileError::SubflowPathEscape {
-            uses: uses.to_string(),
-            path: cand.display().to_string(),
-        })?;
-        if !canonical_cand.starts_with(&canonical_root) {
-            return Err(CompileError::SubflowPathEscape {
-                uses: uses.to_string(),
-                path: cand.display().to_string(),
-            });
+        Ok(None) => {}
+        Err(crate::error::FlowError::Symlink { path }) => {
+            return Err(CompileError::SubflowPathEscape { uses: uses.to_string(), path: path.display().to_string() });
         }
-        if canonical_cand.is_file() {
-            let text = std::fs::read_to_string(&canonical_cand).map_err(|e| {
-                CompileError::invalid(format!("failed to read subflow {}: {e}", canonical_cand.display()))
-            })?;
-            return Ok((text, Some(canonical_cand)));
-        }
+        Err(e) => return Err(CompileError::invalid(format!("failed to read subflow {filename}: {e}"))),
     }
+
+    // Candidate 2: `<root>/subflows/<name>.yaml` via openat("subflows", O_NOFOLLOW) -> openat(<name>.yaml, O_NOFOLLOW).
+    match root_fd.dir("subflows") {
+        Ok(Some(sub_fd)) => match sub_fd.read_as(&filename, MAX_SOURCE as u64, "subflow") {
+            Ok(Some(bytes)) => {
+                let text = String::from_utf8(bytes).map_err(|e| {
+                    CompileError::invalid(format!("subflow subflows/{filename} is not valid UTF-8: {e}"))
+                })?;
+                return Ok((text, Some(canonical_root.join("subflows").join(&filename))));
+            }
+            Ok(None) => {}
+            Err(crate::error::FlowError::Symlink { path }) => {
+                return Err(CompileError::SubflowPathEscape {
+                    uses: uses.to_string(),
+                    path: path.display().to_string(),
+                });
+            }
+            Err(e) => return Err(CompileError::invalid(format!("failed to read subflow subflows/{filename}: {e}"))),
+        },
+        Ok(None) => {}
+        Err(crate::error::FlowError::Symlink { path }) => {
+            return Err(CompileError::SubflowPathEscape { uses: uses.to_string(), path: path.display().to_string() });
+        }
+        Err(e) => return Err(CompileError::invalid(format!("failed to open subflows/: {e}"))),
+    }
+
     Err(CompileError::UnknownReference { from: "subflow uses".into(), name: uses.to_string() })
 }
 
@@ -276,6 +298,9 @@ fn compile_def(
                 n.uses.as_ref().and_then(|v| v.as_str()).ok_or_else(|| {
                     CompileError::invalid(format!("node {id} requires a string uses: <flow>@<version>"))
                 })?;
+            if uses_str.contains("..") || uses_str.contains('/') || uses_str.contains('\\') {
+                return Err(CompileError::SubflowPathEscape { uses: uses_str.to_string(), path: uses_str.to_string() });
+            }
             let (name, ver) = ir::parse_pinned_uses(uses_str).ok_or_else(|| {
                 CompileError::invalid(format!(
                     "node {id} uses {uses_str:?}, which must be version-pinned as <flow>@<version>"

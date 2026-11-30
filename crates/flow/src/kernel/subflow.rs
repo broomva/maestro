@@ -521,6 +521,7 @@ pub fn claim_map_item(
         item_retry_max,
         uses,
         subflow_ir_hash,
+        with,
         ..
     } = &n.class
     else {
@@ -534,6 +535,13 @@ pub fn claim_map_item(
     let Some(item) = state.items.get(item_key) else {
         return Err(SubflowError::InvalidExpansion { detail: format!("unknown item_key {item_key:?}") });
     };
+
+    // Finding #4: Refuse re-claiming an item that has already completed in this epoch!
+    if state.completed.contains_key(item_key) {
+        return Err(SubflowError::InvalidExpansion {
+            detail: format!("item {item_key:?} is already completed in map epoch {map_epoch}"),
+        });
+    }
 
     // If already in-flight in this epoch, return existing child idempotently!
     if let Some(active) = state.in_flight.get(item_key) {
@@ -676,6 +684,9 @@ pub fn claim_map_item(
         let mut child_params = Map::new();
         child_params.insert("item".to_string(), item.input.clone());
         child_params.insert("item_key".to_string(), Value::String(item_key.to_string()));
+        // Spec §D1 D2: Bind declared `with:` expressions before inheriting parent params and
+        // before stripping kernel-pinned `base_sha`/`child_worktree` so `with:` cannot spoof them.
+        apply_with_bindings(&mut child_params, with, &started.params, Some(&item.input), Some(item_key));
         if let Some(obj) = started.params.as_object() {
             for (k, v) in obj {
                 child_params.entry(k.clone()).or_insert_with(|| v.clone());
@@ -1458,51 +1469,287 @@ fn verify_termination_receipt(
     })
 }
 
-/// Checks whether a child log has any live worker process group or populated cgroup recorded on
-/// its `Claimed` events. Returns `Ok(None)` when the child never recorded a live worker (e.g.
-/// worker died before claiming inside the child), `Ok(Some(receipt))` when every recorded worker
-/// process group has provably exited (`ESRCH`) and no recorded cgroup is populated, or `Err(())`
-/// when a worker process/cgroup is still alive or cannot be verified exited.
-fn child_dead_worker_receipt(child_log: &Log) -> Result<String, ()> {
-    let mut saw_pgid: Option<u32> = None;
-    let mut saw_cgroup: Option<String> = None;
-    for ev in &child_log.events {
-        if ev.kind == Claimed::KIND
-            && let Ok(c) = serde_json::from_value::<Claimed>(ev.body.clone())
+/// Applies `with:` key-value bindings onto `child_params` (Spec §D1 Wave 0 D2).
+/// Supports exact template references (`{{item}}`, `{{item_key}}`, `{{item.<field>}}`,
+/// `{{params.<name>}}`), simple string interpolation of those placeholders, or literal strings.
+pub(crate) fn apply_with_bindings(
+    child_params: &mut Map<String, Value>,
+    with: &BTreeMap<String, String>,
+    parent_params: &Value,
+    item: Option<&Value>,
+    item_key: Option<&str>,
+) {
+    fn resolve_token(expr: &str, parent_params: &Value, item: Option<&Value>, item_key: Option<&str>) -> Option<Value> {
+        let expr = expr.trim();
+        if expr == "item" {
+            return item.cloned();
+        }
+        if expr == "item_key" {
+            return item_key.map(|k| Value::String(k.to_string()));
+        }
+        if let Some(rest) = expr.strip_prefix("item.") {
+            let mut cur = item?;
+            for seg in rest.split('.').filter(|s| !s.is_empty()) {
+                cur = cur.get(seg)?;
+            }
+            return Some(cur.clone());
+        }
+        if let Some(rest) = expr.strip_prefix("params.") {
+            let mut cur = parent_params;
+            for seg in rest.split('.').filter(|s| !s.is_empty()) {
+                cur = cur.get(seg)?;
+            }
+            return Some(cur.clone());
+        }
+        None
+    }
+
+    for (k, raw) in with {
+        let trimmed = raw.trim();
+        if let Some(inner) = trimmed.strip_prefix("{{").and_then(|s| s.strip_suffix("}}"))
+            && !inner.contains("{{")
+            && let Some(val) = resolve_token(inner, parent_params, item, item_key)
         {
-            if let Some(p) = c.worker_pgid {
-                saw_pgid = Some(p);
-            }
-            if let Some(cg) = c.worker_cgroup {
-                saw_cgroup = Some(cg);
+            child_params.insert(k.clone(), val);
+            continue;
+        }
+        // Fallback: interpolate any `{{...}}` tokens inside a larger string literal.
+        let mut rendered = String::new();
+        let mut rest = raw.as_str();
+        while let Some(start) = rest.find("{{") {
+            rendered.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            if let Some(end) = after.find("}}") {
+                let tok = &after[..end];
+                if let Some(val) = resolve_token(tok, parent_params, item, item_key) {
+                    match val {
+                        Value::String(s) => rendered.push_str(&s),
+                        other => rendered.push_str(&other.to_string()),
+                    }
+                } else {
+                    rendered.push_str(&rest[start..start + 2 + end + 2]);
+                }
+                rest = &after[end + 2..];
+            } else {
+                rendered.push_str(&rest[start..]);
+                rest = "";
+                break;
             }
         }
+        rendered.push_str(rest);
+        child_params.insert(k.clone(), Value::String(rendered));
     }
-    if let Some(cg) = &saw_cgroup
-        && verify_cgroup_live(cg).is_ok()
-    {
-        return Err(());
-    }
-    if let Some(pgid) = saw_pgid {
-        let Ok(pgid_i32) = i32::try_from(pgid) else {
-            return Err(());
-        };
-        let Some(pid_handle) = rustix::process::Pid::from_raw(pgid_i32) else {
-            return Err(());
-        };
-        match rustix::process::test_kill_process_group(pid_handle) {
-            Err(rustix::io::Errno::SRCH) => return Ok(format!("pid:{pgid}:exited")),
-            _ => return Err(()),
-        }
-    }
-    Ok("no_live_worker:claim_lease_expired".to_string())
 }
 
-/// Transitions an expired `in_flight` map item out of `in_flight` (Wave 0 D1):
-/// appends `SubflowFailed { error: "claim_lease_expired" }` and, ONLY when the child has zero
-/// open `EffectStarted` entries AND zero live worker processes/cgroups, appends `SubflowQuiesced`
-/// so the item immediately returns to `ready` (up to `item_retry_max`) or `exhausted` instead of
-/// wedging permanently.
+/// Inspects a child log to determine whether it reached terminal failure (`State::Failed` or
+/// `State::Exhausted`), returning a kernel-derived error summary (Spec §D1 D14: `SubflowFailed`
+/// must be derived exclusively from child terminal logs, never caller `outputs.failed_error`).
+pub fn child_terminal_failure_reason(child_log: &Log) -> Option<String> {
+    let child_started = pinned(child_log).ok()?;
+    let now = crate::clock::now();
+    let next = next_of(child_log, &child_started, now).ok()?;
+    for (nid, ns) in &next.pending {
+        if matches!(ns.state, State::Failed | State::Exhausted) {
+            return Some(format!("child node {nid} reached terminal {:?}", ns.state));
+        }
+    }
+    None
+}
+
+/// Returns `true` iff every node in the child log is terminal `State::Done` (zero enabled, zero
+/// non-done pending nodes, and zero pending repeat `until` verdicts).
+pub(crate) fn child_is_terminal_done(child_log: &Log) -> bool {
+    let Ok(child_started) = pinned(child_log) else {
+        return false;
+    };
+    let Ok(next) = next_of(child_log, &child_started, crate::clock::now()) else {
+        return false;
+    };
+    let no_verdicts = super::replay::awaiting(child_log, &child_started).is_ok_and(|v| v.is_empty());
+    no_verdicts && next.enabled.is_empty() && next.pending.is_empty()
+}
+
+/// Spawns (or idempotently resumes) the deterministic child instance for a standalone
+/// `Class::Subflow` node, applying `with:` bindings (Spec §D1 Wave 0 D1/D2).
+#[allow(clippy::too_many_arguments)]
+pub fn claim_subflow(
+    guard: &mut WriteGuard,
+    parent: &InstanceId,
+    node: &str,
+    iteration: Iteration,
+    performer: Option<Performer>,
+    caller_owner: &Owner,
+) -> Result<(InstanceId, u64), SubflowError> {
+    let parent_log = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    let started = pinned(&parent_log).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    if parent_current_owner(&parent_log).as_ref() != Some(caller_owner) {
+        return Err(SubflowError::NotOwner);
+    }
+    let owner_epoch = parent_owner_epoch(&parent_log);
+    let Some(n) = started.ir.nodes.get(node) else {
+        return Err(SubflowError::WrongClass(node.to_string()));
+    };
+    let Class::Subflow { uses, subflow_ir_hash, with } = &n.class else {
+        return Err(SubflowError::WrongClass(node.to_string()));
+    };
+    let child_id = child_instance_id(parent, node, &iteration, 0, "__subflow__", 0)?;
+    let child_ir = started
+        .ir
+        .subflows
+        .get(uses)
+        .ok_or_else(|| SubflowError::Storage(format!("missing pinned subflow IR {uses}")))?
+        .clone();
+
+    if guard.log(&child_id).is_err() {
+        let mut child_params = Map::new();
+        apply_with_bindings(&mut child_params, with, &started.params, None, None);
+        if let Some(obj) = started.params.as_object() {
+            for (k, v) in obj {
+                child_params.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        child_params.remove("base_sha");
+        child_params.remove("child_worktree");
+        let child_started = Started {
+            flow: uses.clone(),
+            ir_hash: subflow_ir_hash.clone(),
+            ir: child_ir,
+            params: Value::Object(child_params),
+            owner: Some(caller_owner.clone()),
+            parent_ref: Some(ParentRef {
+                parent_instance: parent.to_string(),
+                node: node.to_string(),
+                iteration: iteration.clone(),
+                map_epoch: 0,
+                item_key: "__subflow__".to_string(),
+                retry_attempt: 0,
+            }),
+            audit: None,
+        };
+        let ev = child_started.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
+        guard.append(&child_id, 0, ev).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    }
+
+    // Record SubflowStarted on parent idempotently if not already present.
+    let already_started = parent_log.events.iter().any(|e| {
+        e.kind == SubflowStarted::KIND
+            && serde_json::from_value::<SubflowStarted>(e.body.clone())
+                .is_ok_and(|s| s.node == node && s.iteration == iteration && s.child_instance == child_id.as_str())
+    });
+    if !already_started {
+        let ss = SubflowStarted {
+            node: node.to_string(),
+            iteration,
+            map_epoch: 0,
+            item_key: "__subflow__".to_string(),
+            retry_attempt: 0,
+            child_instance: child_id.to_string(),
+            child_ir_hash: subflow_ir_hash.clone(),
+            owner_epoch,
+            write_set: Vec::new(),
+            performer,
+        };
+        let ev = ss.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
+        let seq = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
+        guard.append(parent, seq, ev).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    }
+    Ok((child_id, owner_epoch))
+}
+
+/// Finalizes a standalone `Class::Subflow` node by reading its child's terminal log under lock
+/// (never trusting caller say-so!). Records `SubflowCompleted` + parent `Completed` when the child
+/// succeeded, or `SubflowFailed` when the child reached a terminal failure.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_subflow(
+    guard: &mut WriteGuard,
+    parent: &InstanceId,
+    node: &str,
+    iteration: Iteration,
+    attempt: u32,
+    child: &InstanceId,
+    parent_inputs: BTreeMap<String, String>,
+    caller_owner: &Owner,
+) -> Result<bool, SubflowError> {
+    let parent_log = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    if parent_current_owner(&parent_log).as_ref() != Some(caller_owner) {
+        return Err(SubflowError::NotOwner);
+    }
+    let child_log = guard.log(child).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    let performers = collect_child_performers(&child_log);
+
+    if let Some(reason) = child_terminal_failure_reason(&child_log) {
+        let sf = SubflowFailed {
+            node: node.to_string(),
+            iteration,
+            map_epoch: 0,
+            item_key: "__subflow__".to_string(),
+            retry_attempt: 0,
+            child_instance: child.to_string(),
+            error: reason,
+            performers,
+        };
+        let ev = sf.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
+        let seq = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
+        guard.append(parent, seq, ev).map_err(|e| SubflowError::Storage(e.to_string()))?;
+        return Ok(false);
+    }
+
+    if !child_is_terminal_done(&child_log) {
+        return Err(SubflowError::InvalidChild {
+            detail: format!("subflow child {child} has not reached terminal Done state"),
+        });
+    }
+    let child_started = pinned(&child_log).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    let mut child_outputs = Map::new();
+    for ev in &child_log.events {
+        if ev.kind == Completed::KIND
+            && let Ok(c) = serde_json::from_value::<Completed>(ev.body.clone())
+        {
+            child_outputs.insert(c.node, c.outputs);
+        }
+    }
+    let out_val = Value::Object(child_outputs);
+    let sc = SubflowCompleted {
+        node: node.to_string(),
+        iteration: iteration.clone(),
+        map_epoch: 0,
+        item_key: "__subflow__".to_string(),
+        child_instance: child.to_string(),
+        child_ir_hash: child_started.ir_hash,
+        terminal_status: "done".to_string(),
+        outputs: out_val.clone(),
+        outputs_digest: digest(&out_val),
+        performers: performers.clone(),
+    };
+    let sc_ev = sc.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
+    let seq = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
+    guard.append(parent, seq, sc_ev).map_err(|e| SubflowError::Storage(e.to_string()))?;
+
+    let completed = Completed {
+        node: node.to_string(),
+        iteration,
+        attempt,
+        inputs: parent_inputs,
+        outputs: out_val,
+        verify: None,
+        performer: performers.first().cloned(),
+        performers,
+        tool_use_id: None,
+        audit: None,
+    };
+    let comp_ev = completed.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
+    let seq2 = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
+    guard.append(parent, seq2, comp_ev).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    Ok(true)
+}
+
+/// Transitions an expired `in_flight` map item out of `in_flight` (Wave 0 D1 + Findings #2/#3):
+/// - If the child ALREADY reached terminal `Done` before lease expiry, finalizes it cleanly as
+///   `SubflowCompleted` rather than discarding finished work.
+/// - Otherwise appends `SubflowFailed { error }` and, ONLY when the child has zero open
+///   `EffectStarted` entries AND `verify_all_child_workers_dead(&child_log)` proves EVERY recorded
+///   worker process group and cgroup has terminated, appends `SubflowQuiesced` so the item
+///   immediately returns to `ready` (up to `item_retry_max`) or `exhausted`.
 #[allow(clippy::too_many_arguments)]
 pub fn reap_expired_map_item(
     guard: &mut WriteGuard,
@@ -1511,6 +1758,8 @@ pub fn reap_expired_map_item(
     iteration: Iteration,
     item_key: &str,
     child: &InstanceId,
+    reason: &str,
+    parent_inputs: BTreeMap<String, String>,
     caller_owner: &Owner,
 ) -> Result<bool, SubflowError> {
     let parent_log = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?;
@@ -1525,6 +1774,14 @@ pub fn reap_expired_map_item(
         return Ok(false);
     }
     let child_log = guard.log(child).map_err(|e| SubflowError::Storage(e.to_string()))?;
+
+    // Finding #3: If the child already completed cleanly before lease expiry, finalize it as
+    // succeeded instead of falsely marking it failed!
+    if child_is_terminal_done(&child_log) && !child_has_open_effect(&child_log) {
+        let _ = finalize_map_item(guard, parent, node, iteration, item_key, child, None, parent_inputs, caller_owner)?;
+        return Ok(true);
+    }
+
     let map_epoch = state.latest_epoch.unwrap_or(0);
     let retry_attempt = state.failed_attempts.get(item_key).map_or(0, Vec::len) as u32;
     let mut performers = collect_child_performers(&child_log);
@@ -1541,17 +1798,24 @@ pub fn reap_expired_map_item(
         item_key: item_key.to_string(),
         retry_attempt,
         child_instance: child.to_string(),
-        error: "claim_lease_expired".to_string(),
+        error: reason.to_string(),
         performers,
     };
     let ev = fail_ev.to_event().map_err(|e| SubflowError::Storage(e.to_string()))?;
     let seq = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
     guard.append(parent, seq, ev).map_err(|e| SubflowError::Storage(e.to_string()))?;
 
-    // Only auto-quiesce when provably effect-free AND worker-free (never override live workers!).
+    // Finding #2: Auto-quiesce ONLY when zero open effects AND fail-closed verification across
+    // EVERY recorded worker_pgid and EVERY recorded worker_cgroup succeeds!
     if !child_has_open_effect(&child_log)
-        && let Ok(receipt) = child_dead_worker_receipt(&child_log)
+        && let Ok(dead_pgids) = verify_all_child_workers_dead(&child_log)
     {
+        let receipt = if dead_pgids.is_empty() {
+            format!("no_live_worker:{reason}")
+        } else {
+            let list: Vec<String> = dead_pgids.iter().map(|p| p.to_string()).collect();
+            format!("pgids:{}:exited", list.join(","))
+        };
         let q_ev = SubflowQuiesced {
             node: node.to_string(),
             iteration,

@@ -357,8 +357,13 @@ nodes:
         assert!(changed.contains(&instance.join("events.jsonl")), "{tool} wrote no event: {changed:?}");
         for p in &changed {
             let cache = p.parent() == Some(ledger)
-                && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("projection.sqlite"));
-            assert!(p.starts_with(&instance) || cache, "{tool} changed {p:?}");
+                && p.file_name().is_some_and(|n| {
+                    let s = n.to_string_lossy();
+                    s.starts_with("projection.sqlite") || s == "open_index.json" || s == "index.lock"
+                });
+            let inst_lock = *p == ledger.join("locks").join(format!("{fi}.lock"));
+            let blob = p.starts_with(ledger.join("blobs"));
+            assert!(p.starts_with(&instance) || cache || inst_lock || blob, "{tool} changed {p:?}");
         }
     }
     assert!(!root.join("broomva-home/ledger/requests/requests.jsonl").exists(), "a flow write journals nothing");

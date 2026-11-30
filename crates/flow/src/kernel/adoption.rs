@@ -745,6 +745,10 @@ fn apply(
         Proposal::Adoption => {
             let adopted = Adopted { from: rec.owner.clone(), to: rec.by.clone(), approval, audit: audit.cloned() };
             let appended = super::write::append_writable(&mut guard, instance, log.seq(), adopted.to_event()?)?;
+            let new_sess = Some(adopted.to.session.to_string());
+            let new_marker = Some(adopted.to.marker_sha256.clone());
+            drop(guard);
+            ledger.open_index_upsert(instance, new_sess, new_marker, false, false);
             Ok(Proposed::Adopted { ask_id, ledger: ledger_name, from: adopted.from, to: adopted.to, source, appended })
         }
         Proposal::Retirement => {

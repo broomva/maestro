@@ -109,13 +109,7 @@ impl Dir {
     }
 
     /// Reads bytes starting at `offset` up to `limit` bytes (descriptor-safe, `O_NOFOLLOW`).
-    pub(crate) fn read_from(
-        &self,
-        name: &str,
-        offset: u64,
-        limit: u64,
-        what: &'static str,
-    ) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn read_from(&self, name: &str, offset: u64, limit: u64, what: &'static str) -> Result<Option<Vec<u8>>> {
         use std::io::{Seek as _, SeekFrom};
         let Some(mut file) = self.file(name, OFlags::RDONLY)? else { return Ok(None) };
         file.seek(SeekFrom::Start(offset)).map_err(FlowError::io(self.path.join(name)))?;
@@ -129,9 +123,7 @@ impl Dir {
 
     /// Returns `(size, ino)` for `name` without following symlinks, or `None` if missing.
     pub(crate) fn stat_size_ino(&self, name: &str) -> Option<(u64, u64)> {
-        rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
-            .ok()
-            .map(|st| (st.st_size as u64, st.st_ino))
+        rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW).ok().map(|st| (st.st_size as u64, st.st_ino))
     }
 
     /// Removes a file inside this directory without following symlinks; ignores `ENOENT`.

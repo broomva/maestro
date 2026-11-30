@@ -89,6 +89,10 @@ pub const MAX_DETAIL: usize = 512;
 /// in milliseconds.
 pub const GUARD_ENV: &str = "MAESTRO_FLOW_GUARD";
 
+/// Optional evaluator mode variable (unset = boolean verdict; `"json"` = bounded JSON outputs for
+/// `over:` / `item_key:` jq evaluation in the same sandboxed child process).
+const GUARD_MODE_ENV: &str = "MAESTRO_FLOW_GUARD_MODE";
+
 /// How long past the kernel's timeout the child waits before it ends itself.
 pub const CHILD_GRACE: Duration = Duration::from_millis(500);
 
@@ -143,6 +147,63 @@ pub(crate) fn judge(code: &str, input: &Value, timeout: Duration) -> Result<Judg
         serde_json::to_vec(input).map_err(|e| ("guard_error", format!("the input does not serialize ({e})")))?;
     let holds = evaluate(code, &bytes, timeout).outcome?;
     Ok(Judged { holds, digest: digest(input) })
+}
+
+/// Evaluates a jq filter `code` over `input` and returns its bounded JSON output values (Spec §D1
+/// D3). Runs inside the sandboxed guard evaluator subprocess whenever `guard_entry()` is active,
+/// and falls back to bounded in-process `jq::eval_bounded` only when `guard_entry()` has not been
+/// registered (e.g. direct unit tests).
+pub(crate) fn eval_json(code: &str, input: &Value, timeout: Duration) -> Result<Vec<Value>, Unfit> {
+    jq::check(code).map_err(|detail| ("guard_invalid", cut(detail)))?;
+    let bytes =
+        serde_json::to_vec(input).map_err(|e| ("guard_error", format!("the input does not serialize ({e})")))?;
+    if bytes.len() > MAX_GUARD_INPUT {
+        return Err((
+            "guard_input_too_large",
+            format!("the guard's input is {} bytes, more than {MAX_GUARD_INPUT}", bytes.len()),
+        ));
+    }
+    if !HOST.load(Ordering::SeqCst) {
+        return jq::eval_bounded(code, input, jq::MAX_JQ_OUTPUTS, jq::MAX_JQ_OUTPUT_BYTES)
+            .map_err(|detail| ("guard_error", cut(detail)));
+    }
+    let own = own_deadline(timeout);
+    let program =
+        std::env::current_exe().map_err(|e| ("guard_error", cut(format!("the evaluator cannot be found ({e})"))))?;
+    #[cfg(test)]
+    let program = tests::PROGRAM.with(|p| p.borrow().clone()).unwrap_or(program);
+    let stdin = envelope(code, &bytes)
+        .map_err(|e| ("guard_error", cut(format!("the guard's input cannot be staged ({e})"))))?
+        .0;
+    let mut cmd = Command::new(program);
+    cmd.args(ENTRY_ARGS)
+        .env_clear()
+        .env(GUARD_ENV, own.as_millis().to_string())
+        .env(GUARD_MODE_ENV, "json")
+        .stdin(Stdio::from(stdin));
+    let (ran, _) = exec::supervise(cmd, &Limits { timeout, max_output: GUARD_OUTPUT });
+    let stdout = match ran {
+        Ran::Exited { code: Some(0), stdout, .. } => stdout,
+        Ran::Exited { code: Some(DEADLINE_EXIT), .. } => {
+            return Err(("guard_timeout", format!("the jq filter ran past {} ms", own.as_millis())));
+        }
+        Ran::Exited { code: Some(code), .. } => return Err(("guard_error", format!("the evaluator exited {code}"))),
+        Ran::Exited { code: None, .. } => return Err(("guard_error", "the evaluator crashed".to_string())),
+        Ran::Failed { code: "verify_timeout", .. } => {
+            return Err(("guard_timeout", format!("the jq filter ran past {} ms", timeout.as_millis())));
+        }
+        Ran::Failed { detail, .. } => return Err(("guard_error", cut(detail))),
+    };
+    let text = String::from_utf8_lossy(&stdout);
+    let Some(line) = text.lines().find_map(|l| l.strip_prefix(ANSWER)) else {
+        return Err(("guard_error", "the evaluator gave no jq result".to_string()));
+    };
+    if let Some(payload) = line.strip_prefix("json ") {
+        serde_json::from_str::<Vec<Value>>(payload)
+            .map_err(|e| ("guard_error", cut(format!("invalid jq json answer: {e}"))))
+    } else {
+        Err(("guard_error", cut(line.strip_prefix("error ").unwrap_or(line).to_string())))
+    }
 }
 
 /// Runs `code` over the JSON `input` in the evaluator's child process. No denylist: [`judge`]
@@ -264,10 +325,20 @@ pub fn guard_entry() {
         std::thread::sleep(own);
         std::process::exit(DEADLINE_EXIT);
     });
-    let answer = match child() {
-        Ok(true) => "true".to_string(),
-        Ok(false) => "false".to_string(),
-        Err(detail) => format!("error {}", cut(detail).replace('\n', " ")),
+    let answer = if std::env::var_os(GUARD_MODE_ENV).is_some_and(|v| v == "json") {
+        match child_json() {
+            Ok(vals) => match serde_json::to_string(&vals) {
+                Ok(s) => format!("json {s}"),
+                Err(e) => format!("error {}", cut(e.to_string()).replace('\n', " ")),
+            },
+            Err(detail) => format!("error {}", cut(detail).replace('\n', " ")),
+        }
+    } else {
+        match child() {
+            Ok(true) => "true".to_string(),
+            Ok(false) => "false".to_string(),
+            Err(detail) => format!("error {}", cut(detail).replace('\n', " ")),
+        }
     };
     // On a line of its own: a test harness has printed the test's name, with no newline, before.
     let mut out = std::io::stdout().lock();
@@ -305,6 +376,15 @@ fn child() -> Result<bool, String> {
         return Err(format!("{:?}", limit.current));
     }
     jq::first(&code, &bytes[split + 1..])
+}
+
+fn child_json() -> Result<Vec<Value>, String> {
+    let mut bytes = Vec::new();
+    std::io::stdin().lock().read_to_end(&mut bytes).map_err(|e| format!("cannot read ({e})"))?;
+    let split = bytes.iter().position(|b| *b == b'\n').ok_or("the envelope has no guard line")?;
+    let code: String = serde_json::from_slice(&bytes[..split]).map_err(|e| format!("the guard line ({e})"))?;
+    let input: Value = serde_json::from_slice(&bytes[split + 1..]).map_err(|e| format!("invalid JSON input ({e})"))?;
+    jq::eval_bounded(&code, &input, jq::MAX_JQ_OUTPUTS, jq::MAX_JQ_OUTPUT_BYTES)
 }
 
 #[cfg(test)]

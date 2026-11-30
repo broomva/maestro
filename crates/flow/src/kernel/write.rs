@@ -509,10 +509,9 @@ impl Claims {
                     let lease_until = stamp(log, e.seq, &c.lease_until)?;
                     let cancel_at = c.cancel_at.as_deref().map(|at| stamp(log, e.seq, at)).transpose()?;
                     if let Some(ik) = c.inputs.get("__map_item_key") {
-                        claims.latest_by_item.insert(
-                            (c.node.clone(), c.iteration.clone(), ik.clone()),
-                            c.token_sha256.clone(),
-                        );
+                        claims
+                            .latest_by_item
+                            .insert((c.node.clone(), c.iteration.clone(), ik.clone()), c.token_sha256.clone());
                     }
                     claims.by_attempt.insert((c.node.clone(), c.iteration.clone(), c.attempt), c.token_sha256.clone());
                     let rec = ClaimRec {
@@ -557,12 +556,13 @@ impl Claims {
                 super::events::SubflowCompleted::KIND => {
                     let sc: super::events::SubflowCompleted = parse(log, e.seq, &e.kind, &e.body)?;
                     for rec in claims.recs.values_mut() {
-                        if rec.node == sc.node
-                            && rec.iteration == sc.iteration
-                            && rec.inputs.get("__map_item_key").map(String::as_str) == Some(sc.item_key.as_str())
+                        let map_match = rec.inputs.get("__map_item_key").map(String::as_str)
+                            == Some(sc.item_key.as_str())
                             && rec.inputs.get("__map_child_instance").map(String::as_str)
-                                == Some(sc.child_instance.as_str())
-                        {
+                                == Some(sc.child_instance.as_str());
+                        let subflow_match = rec.inputs.get("__subflow_child_instance").map(String::as_str)
+                            == Some(sc.child_instance.as_str());
+                        if rec.node == sc.node && rec.iteration == sc.iteration && (map_match || subflow_match) {
                             rec.spent = true;
                         }
                     }
@@ -570,11 +570,25 @@ impl Claims {
                 super::events::SubflowFailed::KIND => {
                     let sf: super::events::SubflowFailed = parse(log, e.seq, &e.kind, &e.body)?;
                     for rec in claims.recs.values_mut() {
-                        if rec.node == sf.node
-                            && rec.iteration == sf.iteration
-                            && rec.inputs.get("__map_item_key").map(String::as_str) == Some(sf.item_key.as_str())
+                        let map_match = rec.inputs.get("__map_item_key").map(String::as_str)
+                            == Some(sf.item_key.as_str())
                             && rec.inputs.get("__map_child_instance").map(String::as_str)
-                                == Some(sf.child_instance.as_str())
+                                == Some(sf.child_instance.as_str());
+                        let subflow_match = rec.inputs.get("__subflow_child_instance").map(String::as_str)
+                            == Some(sf.child_instance.as_str());
+                        if rec.node == sf.node && rec.iteration == sf.iteration && (map_match || subflow_match) {
+                            rec.spent = true;
+                        }
+                    }
+                }
+                super::events::Superseded::KIND => {
+                    let sup: super::events::Superseded = parse(log, e.seq, &e.kind, &e.body)?;
+                    for rec in claims.recs.values_mut() {
+                        if rec.node == sup.node
+                            && rec.iteration == sup.iteration
+                            && rec.inputs.get("__map_item_key").map(String::as_str) == Some(sup.item_key.as_str())
+                            && rec.inputs.get("__map_child_instance").map(String::as_str)
+                                == Some(sup.child_instance.as_str())
                         {
                             rec.spent = true;
                         }
@@ -597,9 +611,9 @@ impl Claims {
         }
         Ok(claims)
     }
-fn latest_of(&self, key: &(String, Iteration)) -> Option<&ClaimRec> {
-    self.latest.get(key).and_then(|sha| self.recs.get(sha))
-}
+    fn latest_of(&self, key: &(String, Iteration)) -> Option<&ClaimRec> {
+        self.latest.get(key).and_then(|sha| self.recs.get(sha))
+    }
 }
 
 /// A claim that holds its node at `now`, as [`claim`] judges `already_claimed`: the latest claim of
@@ -677,26 +691,37 @@ fn lock_instance_or_parent<'a>(ledger: &'a Ledger, instance: &InstanceId) -> Res
 }
 
 /// Refreshes `open_index.json` when an instance reaches terminal state (MUST be called AFTER
-/// releasing any per-instance lock to preserve strict `index.lock -> instances/<id>.lock` order).
-fn maybe_mark_terminal_in_open_index(
-    ledger: &Ledger,
-    instance: &InstanceId,
-    log: &Log,
-    started: &Started,
-    now: Timestamp,
-) {
-    if let Ok(next) = next_of(log, started, now)
-        && next.enabled.is_empty()
-        && next.pending.values().all(|n| {
-            matches!(
-                n.state,
-                super::replay::State::Done | super::replay::State::Exhausted | super::replay::State::Failed
-            )
-        })
-    {
-        let owners = super::adoption::owners(log, started).ok();
-        let owner_session = owners.as_ref().and_then(|o| o.owner.as_ref().map(|ow| ow.session.to_string()));
-        let owner_marker = owners.as_ref().and_then(|o| o.owner.as_ref().map(|ow| ow.marker_sha256.clone()));
+/// releasing any per-instance lock AND after `settled()` has run, verifying zero pending repeat
+/// `until` verdicts so repeats awaiting a verdict are never hidden — Finding #9).
+fn maybe_mark_terminal_in_open_index(ledger: &Ledger, instance: &InstanceId) {
+    let Ok(guard) = ledger.lock_instance(instance) else {
+        return;
+    };
+    let Ok(log) = guard.log(instance) else {
+        return;
+    };
+    let Ok(started) = pinned(&log) else {
+        return;
+    };
+    let Ok(now) = wall(&log) else {
+        return;
+    };
+    let no_pending_verdicts = awaiting(&log, &started).is_ok_and(|v| v.is_empty());
+    let terminal = no_pending_verdicts
+        && next_of(&log, &started, now).is_ok_and(|next| {
+            next.enabled.is_empty()
+                && next.pending.values().all(|n| {
+                    matches!(
+                        n.state,
+                        super::replay::State::Done | super::replay::State::Exhausted | super::replay::State::Failed
+                    )
+                })
+        });
+    let owners = super::adoption::owners(&log, &started).ok();
+    let owner_session = owners.as_ref().and_then(|o| o.owner.as_ref().map(|ow| ow.session.to_string()));
+    let owner_marker = owners.as_ref().and_then(|o| o.owner.as_ref().map(|ow| ow.marker_sha256.clone()));
+    drop(guard);
+    if terminal {
         ledger.open_index_upsert(instance, owner_session, owner_marker, true, false);
     }
 }
@@ -756,11 +781,39 @@ pub fn claim_as(
         return Err(Refusal::RoutingViolated { node: node.to_string(), detail }.into());
     }
 
+    // Wire `Class::Subflow` directly into normal kernel `claim_as` (Spec §D1 Wave 0 D1):
+    // spawn (or idempotently resume) the deterministic child under canonical pair lock!
+    let mut subflow_child_meta: Option<String> = None;
+    if matches!(&n.class, Class::Subflow { .. }) {
+        let caller_owner = owner(session)?;
+        let perf = who.clone().unwrap_or_else(|| performer(session));
+        let target_child =
+            super::subflow::child_instance_id(instance, node, &enabled.iteration, 0, "__subflow__", 0).map_err(
+                |e| Refusal::ChildFenced { child: instance.to_string(), code: e.code(), detail: e.to_string() },
+            )?;
+        drop(guard);
+        guard = ledger.lock_instance_pair(instance, &target_child)?;
+        let (cid, _epoch) = super::subflow::claim_subflow(
+            &mut guard,
+            instance,
+            node,
+            enabled.iteration.clone(),
+            Some(perf),
+            &caller_owner,
+        )
+        .map_err(|e| Refusal::ChildFenced {
+            child: instance.to_string(),
+            code: e.code(),
+            detail: e.to_string(),
+        })?;
+        subflow_child_meta = Some(cid.to_string());
+    }
+
     // Wire `Class::Map` directly into normal kernel `claim_as`: expand `over:` on first claim,
-    // pick the next eligible item respecting `disjoint_writes` / `max_concurrency` / `reserve_providers`,
-    // spawn its deterministic child via `claim_map_item`, and bind the parent claim to it!
+    // reap expired/cancelled in-flight items, pick the next eligible item using indexed MapState,
+    // acquire canonical min->max (parent, child) pair lock with TOCTOU re-verification, and bind!
     let mut map_claim_meta: Option<(String, String)> = None;
-    if let Class::Map { over, item_key: item_key_expr, item_retry_max, .. } = &n.class {
+    if let Class::Map { over, item_key: item_key_expr, item_retry_max, on_item_failure, ready_when, .. } = &n.class {
         let caller_owner = owner(session)?;
         let cur_state = fold_map_state(&log, node, &enabled.iteration);
         if cur_state.latest_epoch.is_none() {
@@ -785,29 +838,29 @@ pub fn claim_as(
                 detail: e.to_string(),
             })?;
         }
-        // D1: Reap any in-flight map items whose parent claim lease has expired at `now`.
+        // D1 + Finding #3: Reap any in-flight map items whose parent claim lease or cancel_at has
+        // expired at `now` (checking finished children first so succeeded work is never discarded!).
         {
             let pre_log = guard.log(instance)?;
             let pre_claims = Claims::fold(&pre_log)?;
             let pre_st = fold_map_state(&pre_log, node, &enabled.iteration);
-            let expired_items: Vec<(String, String)> = pre_st
+            let expired_items: Vec<(String, String, &'static str)> = pre_st
                 .in_flight
                 .iter()
                 .filter_map(|(k, started_ev)| {
-                    let latest_sha = pre_claims.latest_by_item.get(&(
-                        node.to_string(),
-                        enabled.iteration.clone(),
-                        k.clone(),
-                    ))?;
+                    let latest_sha =
+                        pre_claims.latest_by_item.get(&(node.to_string(), enabled.iteration.clone(), k.clone()))?;
                     let rec = pre_claims.recs.get(latest_sha)?;
-                    if !rec.spent && now >= rec.lease_until {
-                        Some((k.clone(), started_ev.child_instance.clone()))
+                    if !rec.spent && rec.cancel_at.is_some_and(|at| now >= at) {
+                        Some((k.clone(), started_ev.child_instance.clone(), "claim_cancelled"))
+                    } else if !rec.spent && now >= rec.lease_until {
+                        Some((k.clone(), started_ev.child_instance.clone(), "claim_lease_expired"))
                     } else {
                         None
                     }
                 })
                 .collect();
-            for (ik, cid_str) in expired_items {
+            for (ik, cid_str, reason) in expired_items {
                 if let Ok(cid) = InstanceId::new(&cid_str) {
                     drop(guard);
                     let mut pair_guard = ledger.lock_instance_pair(instance, &cid)?;
@@ -818,6 +871,8 @@ pub fn claim_as(
                         enabled.iteration.clone(),
                         &ik,
                         &cid,
+                        reason,
+                        enabled.inputs.clone(),
                         &caller_owner,
                     );
                     drop(pair_guard);
@@ -825,56 +880,138 @@ pub fn claim_as(
                 }
             }
         }
-        let refreshed_log = guard.log(instance)?;
-        let st = fold_map_state(&refreshed_log, node, &enabled.iteration);
-        // If empty map expanded and settled immediately, report NotEnabled(done).
-        if st.items.is_empty() {
-            return Err(Refusal::NotEnabled { node: node.to_string(), state: "done".to_string() }.into());
-        }
         let perf = who.clone().unwrap_or_else(|| performer(session));
         let mut last_err: Option<super::subflow::SubflowError> = None;
-        let mut any_exhausted = false;
-        let map_epoch = st.latest_epoch.unwrap_or(0);
-        for k in st.items.keys() {
-            if st.completed.contains_key(k) || st.in_flight.contains_key(k) {
-                continue;
+        let mut attempts_loop = 0usize;
+        // Finding #4 + #10: Indexed pre-filter + TOCTOU re-verify loop under canonical pair lock.
+        loop {
+            attempts_loop += 1;
+            let refreshed_log = guard.log(instance)?;
+            let st = fold_map_state(&refreshed_log, node, &enabled.iteration);
+            if st.items.is_empty() {
+                return Err(Refusal::NotEnabled { node: node.to_string(), state: "done".to_string() }.into());
             }
-            let fails = st.failed_attempts.get(k).map_or(0, Vec::len) as u32;
-            if fails > *item_retry_max {
-                any_exhausted = true;
-                continue;
+            // Check if any item already exhausted retries.
+            let mut any_exhausted = false;
+            for k in st.items.keys() {
+                if !st.completed.contains_key(k)
+                    && st.failed_attempts.get(k).map_or(0, Vec::len) as u32 > *item_retry_max
+                {
+                    any_exhausted = true;
+                }
             }
-            // D12: Acquire parent + deterministic child lock in canonical lexicographic min -> max order.
-            let target_child = super::subflow::child_instance_id(
-                instance,
-                node,
-                &enabled.iteration,
-                map_epoch,
-                k,
-                fails,
-            )
-            .map_err(|e| Refusal::ChildFenced {
-                child: instance.to_string(),
-                code: e.code(),
-                detail: e.to_string(),
-            })?;
+            // Finding #3: Under FailFast, once any item is exhausted, stop dispatching siblings!
+            if matches!(on_item_failure, super::ir::OnItemFailure::FailFast) && any_exhausted {
+                return Err(Refusal::AttemptsExhausted { node: node.to_string(), attempts: *item_retry_max }.into());
+            }
+
+            let map_epoch = st.latest_epoch.unwrap_or(0);
+            let mut chosen: Option<(String, u32, InstanceId)> = None;
+            let mut skipped_by_conflict = false;
+            for (k, item_spec) in &st.items {
+                if st.completed.contains_key(k) || st.in_flight.contains_key(k) {
+                    continue;
+                }
+                let fails = st.failed_attempts.get(k).map_or(0, Vec::len) as u32;
+                if fails > *item_retry_max {
+                    continue;
+                }
+                if st.failed_unquiesced.values().any(|f| f.item_key == *k) {
+                    skipped_by_conflict = true;
+                    continue;
+                }
+                // Indexed write_set pre-filter (Finding #10) avoids taking pair locks on conflicting items.
+                if matches!(ready_when, Some(super::ir::ReadyWhen::DisjointWrites)) && !item_spec.write_set.is_empty() {
+                    let conflict = st.in_flight.values().any(|a| {
+                        super::writeset::write_sets_intersect(&item_spec.write_set, &a.write_set).unwrap_or(true)
+                    }) || st.superseded_unquiesced.keys().any(|cid| {
+                        st.started_by_child.get(cid).is_some_and(|o| {
+                            super::writeset::write_sets_intersect(&item_spec.write_set, &o.write_set).unwrap_or(true)
+                        })
+                    }) || st.failed_unquiesced.keys().any(|cid| {
+                        st.started_by_child.get(cid).is_some_and(|o| {
+                            super::writeset::write_sets_intersect(&item_spec.write_set, &o.write_set).unwrap_or(true)
+                        })
+                    });
+                    if conflict {
+                        skipped_by_conflict = true;
+                        continue;
+                    }
+                }
+                let target_child =
+                    super::subflow::child_instance_id(instance, node, &enabled.iteration, map_epoch, k, fails)
+                        .map_err(|e| Refusal::ChildFenced {
+                            child: instance.to_string(),
+                            code: e.code(),
+                            detail: e.to_string(),
+                        })?;
+                chosen = Some((k.clone(), fails, target_child));
+                break;
+            }
+
+            let Some((k, expected_fails, target_child)) = chosen else {
+                if let Some(e) = last_err {
+                    return Err(Refusal::ChildFenced {
+                        child: instance.to_string(),
+                        code: e.code(),
+                        detail: e.to_string(),
+                    }
+                    .into());
+                }
+                if any_exhausted
+                    && st.in_flight.is_empty()
+                    && st.failed_unquiesced.is_empty()
+                    && st.superseded_unquiesced.is_empty()
+                {
+                    return Err(Refusal::AttemptsExhausted { node: node.to_string(), attempts: *item_retry_max }.into());
+                }
+                let _ = skipped_by_conflict;
+                return Err(Refusal::NotEnabled { node: node.to_string(), state: "waiting".to_string() }.into());
+            };
+
+            // D12 + Finding #4: Re-acquire canonical min->max pair lock and RE-VERIFY item state
+            // before calling `claim_map_item` so concurrent sibling claims cannot race!
             drop(guard);
             guard = ledger.lock_instance_pair(instance, &target_child)?;
+            let post_log = guard.log(instance)?;
+            let post_st = fold_map_state(&post_log, node, &enabled.iteration);
+            let post_fails = post_st.failed_attempts.get(&k).map_or(0, Vec::len) as u32;
+            if post_st.latest_epoch != Some(map_epoch)
+                || post_st.completed.contains_key(&k)
+                || post_st.in_flight.contains_key(&k)
+                || post_fails != expected_fails
+            {
+                if attempts_loop < 32 {
+                    continue;
+                }
+                return Err(Refusal::NotEnabled { node: node.to_string(), state: "waiting".to_string() }.into());
+            }
+
             match claim_map_item(
                 &mut guard,
                 instance,
                 node,
                 enabled.iteration.clone(),
-                k,
+                &k,
                 Some(perf.clone()),
                 &caller_owner,
             ) {
                 Ok((cid, _epoch)) => {
-                    map_claim_meta = Some((k.clone(), cid.to_string()));
+                    map_claim_meta = Some((k, cid.to_string()));
                     break;
                 }
                 Err(e) => {
                     last_err = Some(e);
+                    if attempts_loop >= 32 {
+                        break;
+                    }
+                    // On non-race refusal (e.g. concurrency limit / provider pool exhausted), stop immediately.
+                    return Err(Refusal::ChildFenced {
+                        child: instance.to_string(),
+                        code: last_err.as_ref().map_or("claim_failed", |err| err.code()),
+                        detail: last_err.map_or_else(String::new, |err| err.to_string()),
+                    }
+                    .into());
                 }
             }
         }
@@ -886,13 +1023,6 @@ pub fn claim_as(
                     detail: e.to_string(),
                 }
                 .into());
-            }
-            if any_exhausted
-                && st.in_flight.is_empty()
-                && st.failed_unquiesced.is_empty()
-                && st.superseded_unquiesced.is_empty()
-            {
-                return Err(Refusal::AttemptsExhausted { node: node.to_string(), attempts: *item_retry_max }.into());
             }
             return Err(Refusal::NotEnabled { node: node.to_string(), state: "waiting".to_string() }.into());
         }
@@ -918,6 +1048,9 @@ pub fn claim_as(
     if let Some((ik, cid)) = map_claim_meta {
         claim_inputs.insert("__map_item_key".to_string(), ik);
         claim_inputs.insert("__map_child_instance".to_string(), cid);
+    }
+    if let Some(cid) = subflow_child_meta {
+        claim_inputs.insert("__subflow_child_instance".to_string(), cid);
     }
     let worker_pgid = session.worker_pgid();
     let worker_cgroup = session.worker_cgroup().map(str::to_string);
@@ -1046,9 +1179,7 @@ fn hold(
     let key = (rec.node.clone(), rec.iteration.clone());
     let latest = claims.latest.get(&key).map(String::as_str);
     let is_map_node = started.ir.nodes.get(&rec.node).is_some_and(|n| matches!(n.class, Class::Map { .. }));
-    let is_latest_token = if is_map_node
-        && let Some(ik) = rec.inputs.get("__map_item_key")
-    {
+    let is_latest_token = if is_map_node && let Some(ik) = rec.inputs.get("__map_item_key") {
         let item_key = (rec.node.clone(), rec.iteration.clone(), ik.clone());
         claims
             .latest_by_item
@@ -1070,8 +1201,12 @@ fn hold(
     if *iteration != rec.iteration || state == Some(State::Exhausted) {
         return Err(Refusal::NotCurrentIteration { node: rec.node }.into());
     }
-    let rec_inputs_clean: BTreeMap<String, String> =
-        rec.inputs.iter().filter(|(k, _)| !k.starts_with("__map_")).map(|(k, v)| (k.clone(), v.clone())).collect();
+    let rec_inputs_clean: BTreeMap<String, String> = rec
+        .inputs
+        .iter()
+        .filter(|(k, _)| !k.starts_with("__map_") && !k.starts_with("__subflow_"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     if *inputs != rec_inputs_clean {
         return Err(Refusal::InputsChanged { node: rec.node }.into());
     }
@@ -1375,30 +1510,135 @@ pub fn complete_as(
         return refuse(&mut guard, &held, ("routing_violated", detail), &[]);
     }
 
-    // Wire `Class::Map` directly into normal kernel `complete_as`: finalize the claimed map item
-    // by reading the child's latched log under canonical (parent, child) pair lock (D12).
+    // Wire `Class::Subflow` directly into normal kernel `complete_as` (Spec §D1 Wave 0 D1/D14):
+    // bind strictly to the token's `__subflow_child_instance`, reject caller `failed_error`, and
+    // derive completion or failure exclusively from the child's terminal log under pair lock!
+    if matches!(held.node()?.class, Class::Subflow { .. }) {
+        let caller_owner = owner(session)?;
+        if outputs.get("failed_error").is_some() {
+            return refuse(
+                &mut guard,
+                &held,
+                (
+                    "caller_failed_error_forbidden",
+                    "SubflowFailed is derived exclusively from the child's terminal log; caller outputs.failed_error is forbidden".to_string(),
+                ),
+                &[],
+            );
+        }
+        let token_child =
+            held.rec.inputs.get("__subflow_child_instance").cloned().ok_or_else(|| Refusal::ChildFenced {
+                child: instance.to_string(),
+                code: "invalid_child",
+                detail: "subflow claim token missing __subflow_child_instance".to_string(),
+            })?;
+        if let Some(req_child) = outputs.get("child_instance").and_then(Value::as_str)
+            && req_child != token_child
+        {
+            return refuse(
+                &mut guard,
+                &held,
+                ("invalid_child", format!("token bound to child {token_child}, cannot complete {req_child}")),
+                &[],
+            );
+        }
+        let child_id = InstanceId::new(&token_child).map_err(|e| Refusal::ChildFenced {
+            child: token_child.clone(),
+            code: "invalid_child",
+            detail: e.to_string(),
+        })?;
+        drop(guard);
+        let mut guard = ledger.lock_instance_pair(&instance, &child_id)?;
+        let log = guard.log(&instance)?;
+        let now = wall(&log)?;
+        let held = name(hold(log, session, &instance, &sha, now)?);
+        let clean_inputs: BTreeMap<String, String> = held
+            .rec
+            .inputs
+            .iter()
+            .filter(|(k, _)| !k.starts_with("__subflow_"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Err(err) = super::subflow::finalize_subflow(
+            &mut guard,
+            &instance,
+            &held.rec.node,
+            held.rec.iteration.clone(),
+            held.rec.attempt,
+            &child_id,
+            clean_inputs,
+            &caller_owner,
+        ) {
+            return refuse(&mut guard, &held, (err.code(), err.to_string()), &[]);
+        }
+        let log_after = guard.log(&instance)?;
+        let last_ev = log_after
+            .events
+            .last()
+            .cloned()
+            .ok_or_else(|| KernelError::Encode("empty log after subflow finalize".into()))?;
+        let appended = Appended { event: last_ev, cache: crate::ledger::CacheWrite::Updated };
+        let verify = VerifyRecord {
+            argv: vec!["maestro-subflow-finalize".to_string(), token_child],
+            exit: 0,
+            stdout_sha256: line_hash(b""),
+            ran_at: clock::now().to_string(),
+        };
+        drop(guard);
+        let verdicts = settled(ledger, session, &instance);
+        maybe_mark_terminal_in_open_index(ledger, &instance);
+        return Ok(Completion::Completed { appended, verify, stderr: String::new(), verdicts });
+    }
+
+    // Wire `Class::Map` directly into normal kernel `complete_as`: bind strictly to the token's
+    // `(__map_item_key, __map_child_instance)`, reject caller `outputs.failed_error`, and derive
+    // `SubflowCompleted` or `SubflowFailed` exclusively from the child's terminal log under
+    // canonical (parent, child) pair lock (D12 + Finding #5 + Spec D14).
     if matches!(held.node()?.class, Class::Map { .. }) {
         let caller_owner = owner(session)?;
-        let item_key = outputs
-            .get("item_key")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .or_else(|| held.rec.inputs.get("__map_item_key").cloned())
-            .ok_or_else(|| Refusal::ChildFenced {
-                child: instance.to_string(),
-                code: "invalid_child",
-                detail: "map completion missing item_key".to_string(),
-            })?;
-        let child_str = outputs
-            .get("child_instance")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .or_else(|| held.rec.inputs.get("__map_child_instance").cloned())
-            .ok_or_else(|| Refusal::ChildFenced {
-                child: instance.to_string(),
-                code: "invalid_child",
-                detail: "map completion missing child_instance".to_string(),
-            })?;
+        if outputs.get("failed_error").is_some() {
+            return refuse(
+                &mut guard,
+                &held,
+                (
+                    "caller_failed_error_forbidden",
+                    "SubflowFailed is derived exclusively from the child's terminal log; caller outputs.failed_error is forbidden".to_string(),
+                ),
+                &[],
+            );
+        }
+        let token_item_key = held.rec.inputs.get("__map_item_key").cloned().ok_or_else(|| Refusal::ChildFenced {
+            child: instance.to_string(),
+            code: "invalid_child",
+            detail: "map claim token missing __map_item_key".to_string(),
+        })?;
+        let token_child = held.rec.inputs.get("__map_child_instance").cloned().ok_or_else(|| Refusal::ChildFenced {
+            child: instance.to_string(),
+            code: "invalid_child",
+            detail: "map claim token missing __map_child_instance".to_string(),
+        })?;
+        if let Some(req_item) = outputs.get("item_key").and_then(Value::as_str)
+            && req_item != token_item_key
+        {
+            return refuse(
+                &mut guard,
+                &held,
+                ("invalid_child", format!("token bound to item {token_item_key:?}, cannot complete {req_item:?}")),
+                &[],
+            );
+        }
+        if let Some(req_child) = outputs.get("child_instance").and_then(Value::as_str)
+            && req_child != token_child
+        {
+            return refuse(
+                &mut guard,
+                &held,
+                ("invalid_child", format!("token bound to child {token_child}, cannot complete {req_child}")),
+                &[],
+            );
+        }
+        let item_key = token_item_key;
+        let child_str = token_child;
         let child_id = InstanceId::new(&child_str).map_err(|e| Refusal::ChildFenced {
             child: child_str.clone(),
             code: "invalid_child",
@@ -1410,7 +1650,9 @@ pub fn complete_as(
         let log = guard.log(&instance)?;
         let now = wall(&log)?;
         let held = name(hold(log, session, &instance, &sha, now)?);
-        let failed_err = outputs.get("failed_error").and_then(Value::as_str);
+        let child_log = guard.log(&child_id)?;
+        // Spec §D1 D14: Derive SubflowFailed exclusively from child terminal log!
+        let derived_failure = super::subflow::child_terminal_failure_reason(&child_log);
         let clean_inputs: BTreeMap<String, String> = held
             .rec
             .inputs
@@ -1425,7 +1667,7 @@ pub fn complete_as(
             held.rec.iteration.clone(),
             &item_key,
             &child_id,
-            failed_err,
+            derived_failure.as_deref(),
             clean_inputs,
             &caller_owner,
         ) {
@@ -1444,10 +1686,9 @@ pub fn complete_as(
             stdout_sha256: line_hash(b""),
             ran_at: clock::now().to_string(),
         };
-        let started_after = held.started.clone();
         drop(guard);
-        maybe_mark_terminal_in_open_index(ledger, &instance, &log_after, &started_after, now);
         let verdicts = settled(ledger, session, &instance);
+        maybe_mark_terminal_in_open_index(ledger, &instance);
         return Ok(Completion::Completed { appended, verify, stderr: String::new(), verdicts });
     }
 
@@ -1721,11 +1962,9 @@ pub fn complete_as(
     }
     let completed = receipt(&held, session, outputs, verify.clone());
     let appended = append_writable(&mut guard, &instance, held.log.seq(), completed.to_event()?)?;
-    let log_after = guard.log(&instance)?;
-    let started_after = held.started.clone();
     drop(guard);
-    maybe_mark_terminal_in_open_index(ledger, &instance, &log_after, &started_after, after);
     let verdicts = settled(ledger, session, &instance);
+    maybe_mark_terminal_in_open_index(ledger, &instance);
     Ok(Completion::Completed { appended, verify, stderr: String::from_utf8_lossy(&stderr).into_owned(), verdicts })
 }
 
@@ -1793,33 +2032,22 @@ fn check_child_fence_in_guard(
     Ok(Some(current_epoch))
 }
 
-/// Evaluates simple dot-path expressions (e.g. `.nodes.plan_waves.outputs.lanes`, `.lane_id`)
-/// for normal `claim_as` map auto-expansion.
-fn resolve_dot_path<'a>(doc: &'a Value, expr: &str) -> Result<&'a Value, String> {
-    let trimmed = expr.trim();
-    if trimmed == "." {
-        return Ok(doc);
-    }
-    let rest = trimmed.strip_prefix('.').ok_or_else(|| format!("map expression must start with '.': {expr:?}"))?;
-    let mut cur = doc;
-    for seg in rest.split('.') {
-        if seg.is_empty() {
-            continue;
-        }
-        cur = cur.get(seg).ok_or_else(|| format!("path {expr:?} missing segment {seg:?}"))?;
-    }
-    Ok(cur)
-}
-
 fn extract_map_items(doc: &Value, over_expr: &str, item_key_expr: &str) -> Result<Vec<MapItemSpec>, String> {
-    let arr = resolve_dot_path(doc, over_expr)?
-        .as_array()
+    // Spec §D1 D3: Evaluate `over:` through real sandboxed jq (guard::eval_json) and preserve
+    // evaluated array order (Finding #6).
+    let over_vals = guard::eval_json(over_expr, doc, GUARD_TIMEOUT)
+        .map_err(|(code, detail)| format!("over expression {over_expr:?} failed ({code}): {detail}"))?;
+    let arr = over_vals
+        .first()
+        .and_then(Value::as_array)
         .ok_or_else(|| format!("over expression {over_expr:?} did not evaluate to a JSON array"))?;
     let mut specs = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
         let _ = super::events::canonical_json_bytes(item)?;
-        let canon_item = super::events::canonicalize_json(item);
-        let key_val = resolve_dot_path(&canon_item, item_key_expr)?;
+        let key_vals = guard::eval_json(item_key_expr, item, GUARD_TIMEOUT)
+            .map_err(|(code, detail)| format!("item[{idx}] item_key {item_key_expr:?} failed ({code}): {detail}"))?;
+        let key_val =
+            key_vals.first().ok_or_else(|| format!("item[{idx}] key {item_key_expr:?} produced no output"))?;
         let key = key_val
             .as_str()
             .map(String::from)
@@ -1832,14 +2060,13 @@ fn extract_map_items(doc: &Value, over_expr: &str, item_key_expr: &str) -> Resul
                 })
             })
             .ok_or_else(|| format!("item[{idx}] key {item_key_expr:?} is not a string or finite number"))?;
-        let write_set: Vec<String> = canon_item
+        let write_set: Vec<String> = item
             .get("write_set")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
             .unwrap_or_default();
-        specs.push(MapItemSpec { key, input_digest: digest(&canon_item), input: canon_item, write_set });
+        specs.push(MapItemSpec { key, input_digest: digest(item), input: item.clone(), write_set });
     }
-    specs.sort_by(|a, b| a.key.cmp(&b.key));
     Ok(specs)
 }
 
@@ -2140,11 +2367,9 @@ pub fn choose(
         audit: held.audit.clone(),
     };
     let appended = append_writable(&mut guard, &instance, held.log.seq(), chosen.to_event()?)?;
-    let log_after = guard.log(&instance)?;
-    let started_after = held.started.clone();
     drop(guard);
-    maybe_mark_terminal_in_open_index(ledger, &instance, &log_after, &started_after, judged_at);
     let verdicts = settled(ledger, session, &instance);
+    maybe_mark_terminal_in_open_index(ledger, &instance);
     Ok(Choosing::Chosen { appended, edge: edge.to_string(), guard_digest: digest, verdicts })
 }
 

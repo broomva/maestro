@@ -1,157 +1,251 @@
-//! Expand/contract content-addressed blob storage for large event outputs (Wave 0 D13).
+//! Expand/contract content-addressed blob storage for large event payloads (Spec §D1 Wave 0 D13).
 //!
-//! - Outputs whose canonical JSON representation is `<= BLOB_INLINE_THRESHOLD` (32 KiB) stay inline
-//!   in `events.jsonl`.
-//! - Outputs `> BLOB_INLINE_THRESHOLD` are written atomically to `<flows_root>/blobs/<sha256>.json`
-//!   and referenced in the JSONL event body as `{ "$blob": "sha256:<64-hex>", "bytes": <N> }`.
-//! - Every read verifies both byte length and SHA-256 digest (fail closed: `blob_missing` or
-//!   `blob_corrupt`).
-//! - [`repack_inline_blobs`] (backing `maestro flow repack --inline-blobs`) safely inlines every
-//!   verified `$blob` reference back into `events.jsonl` and recomputes the hash chain for clean
-//!   rollback to pre-Wave-0 readers.
+//! - **Rollout gate (`MAESTRO_BLOB_REFS`):** Defaults to `0` (writes stay 100% legacy v10 inline
+//!   JSON for rolling-upgrade safety). The reader ALWAYS operates in dual-format mode, accepting
+//!   both legacy inline JSON and explicit `{"$blob_ref": {sha256, bytes, rel_path}}` references.
+//! - When `MAESTRO_BLOB_REFS=1`, payloads (`Completed`/`SubflowCompleted`/`EffectReconciled`
+//!   `outputs`, and `MapExpanded` item `input`) exceeding [`BLOB_INLINE_THRESHOLD`] (16 KiB) are
+//!   written atomically (`tmp + fsync + rename`) to `<flows_root>/blobs/<sha256>.json` BEFORE log
+//!   append, and referenced via `{ "$blob_ref": { "sha256": "<64-hex>", "bytes": <N>, "rel_path": "blobs/<64-hex>.json" } }`.
+//! - Deduplication verifies existing blob bytes + SHA-256 through the no-follow reader before
+//!   committing any reference.
+//! - [`repack_inline_blobs`] (backing `maestro flow inline-blobs` and `maestro flow repack
+//!   --inline-blobs`) converts mixed logs back to legacy inline JSON, checking that every complete
+//!   serialized JSONL event line stays `<= V10_MAX_LINE` and failing closed with
+//!   `event_line_exceeds_v10_limit` otherwise.
 
 use crate::at::Dir;
 use crate::error::{FlowError, Result};
 use crate::ids::InstanceId;
-use crate::kernel::events::canonical_json_bytes;
 use crate::layout::{BLOBS, EVENTS, INSTANCES, SNAPSHOT};
 use crate::ledger::Ledger;
 use crate::log::{self, Event, Log, NewEvent, line_hash};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-/// Outputs up to 32 KiB stay inline; anything larger is externalized into `blobs/<sha256>.json`.
-pub const BLOB_INLINE_THRESHOLD: usize = 32 << 10;
+/// Payloads up to 16 KiB stay inline; larger payloads externalize when `MAESTRO_BLOB_REFS=1`
+/// (Spec §D1 Wave 0 D13).
+pub const BLOB_INLINE_THRESHOLD: usize = 16 << 10;
 
 /// Maximum serialized size of a single content-addressed blob (16 MiB).
 pub const MAX_BLOB_BYTES: usize = 16 << 20;
 
-/// Returns `(digest, expected_bytes)` if `val` is a `$blob` reference object.
-pub fn is_blob_ref(val: &Value) -> Option<(&str, u64)> {
-    let obj = val.as_object()?;
-    if obj.len() != 2 {
-        return None;
-    }
-    let digest = obj.get("$blob")?.as_str()?;
-    let bytes = obj.get("bytes")?.as_u64()?;
-    Some((digest, bytes))
+static BLOB_REFS_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets a process-local override for [`blob_refs_enabled`] without `unsafe` environment mutation
+/// (`None` restores reading `MAESTRO_BLOB_REFS` from the environment).
+pub fn set_blob_refs_override(enabled: Option<bool>) {
+    let v = match enabled {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    BLOB_REFS_OVERRIDE.store(v, std::sync::atomic::Ordering::SeqCst);
 }
 
-fn parse_sha256_hex(digest: &str) -> Result<&str> {
-    let Some(hex) = digest.strip_prefix("sha256:") else {
-        return Err(FlowError::BlobCorrupt {
-            digest: digest.to_string(),
-            detail: "blob digest must start with sha256:".to_string(),
-        });
-    };
+/// Returns `true` iff `MAESTRO_BLOB_REFS=1` is set in the environment (default-off rollout gate).
+pub fn blob_refs_enabled() -> bool {
+    match BLOB_REFS_OVERRIDE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => false,
+        2 => true,
+        _ => std::env::var("MAESTRO_BLOB_REFS").ok().as_deref() == Some("1"),
+    }
+}
+
+/// Parsed `$blob_ref` metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobRef<'a> {
+    pub sha256: &'a str,
+    pub bytes: u64,
+    pub rel_path: &'a str,
+}
+
+/// Returns parsed [`BlobRef`] iff `val` has the exact explicit storage wrapper shape
+/// `{ "$blob_ref": { "sha256": "<64-hex>", "bytes": <u64>, "rel_path": "blobs/<64-hex>.json" } }`.
+pub fn parse_blob_ref(val: &Value) -> Option<BlobRef<'_>> {
+    let outer = val.as_object()?;
+    if outer.len() != 1 {
+        return None;
+    }
+    let inner = outer.get("$blob_ref")?.as_object()?;
+    if inner.len() != 3 {
+        return None;
+    }
+    let sha256 = inner.get("sha256")?.as_str()?;
+    let bytes = inner.get("bytes")?.as_u64()?;
+    let rel_path = inner.get("rel_path")?.as_str()?;
+    Some(BlobRef { sha256, bytes, rel_path })
+}
+
+fn validate_blob_ref<'a>(bref: &BlobRef<'a>) -> Result<&'a str> {
+    let hex = bref.sha256;
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err(FlowError::BlobCorrupt {
-            digest: digest.to_string(),
-            detail: "blob digest must carry 64 lowercase hex characters".to_string(),
+            digest: format!("sha256:{hex}"),
+            detail: "blob sha256 must be 64 lowercase hex characters".to_string(),
+        });
+    }
+    let expected_rel = format!("blobs/{hex}.json");
+    if bref.rel_path != expected_rel {
+        return Err(FlowError::BlobCorrupt {
+            digest: format!("sha256:{hex}"),
+            detail: format!("blob rel_path {:?} does not match {:?}", bref.rel_path, expected_rel),
         });
     }
     Ok(hex)
 }
 
-/// Externalizes `value` into `blobs/<sha256>.json` if its canonical serialization exceeds
-/// [`BLOB_INLINE_THRESHOLD`]; otherwise returns `value` unchanged.
+fn open_or_create_blobs_dir(root: &Dir) -> Result<Dir> {
+    if let Some(d) = root.dir(BLOBS)? {
+        return Ok(d);
+    }
+    match root.mkdir(BLOBS) {
+        Ok(()) => root.sync(),
+        Err(FlowError::Io { source, .. }) if source.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    root.dir(BLOBS)?.ok_or_else(|| FlowError::LedgerDamaged {
+        detail: "blobs directory disappeared right after creation".to_string(),
+    })
+}
+
+/// Externalizes `value` into `blobs/<sha256>.json` if its serialized bytes exceed
+/// [`BLOB_INLINE_THRESHOLD`]; otherwise returns `value` unchanged. Preserves exact JSON
+/// representation (including legacy `-0.0`) so hydrated values match inline values bit-for-bit.
 pub(crate) fn write_blob(root: &Dir, value: &Value) -> Result<Value> {
-    let bytes = canonical_json_bytes(value).map_err(|_| FlowError::Invalid {
-        what: "blob outputs",
+    let bytes = serde_json::to_vec(value).map_err(|_| FlowError::Invalid {
+        what: "blob payload",
         value: "<json>".to_string(),
-        reason: "outputs contain non-finite floats or cannot serialize canonically",
+        reason: "payload failed JSON serialization",
     })?;
     if bytes.len() <= BLOB_INLINE_THRESHOLD {
         return Ok(value.clone());
     }
     if bytes.len() > MAX_BLOB_BYTES {
-        return Err(FlowError::TooLarge {
-            what: "blob",
-            size: bytes.len() as u64,
-            limit: MAX_BLOB_BYTES as u64,
-        });
+        return Err(FlowError::TooLarge { what: "blob", size: bytes.len() as u64, limit: MAX_BLOB_BYTES as u64 });
     }
     let digest = line_hash(&bytes);
-    let hex = parse_sha256_hex(&digest)?;
-    let blobs_dir = match root.dir(BLOBS)? {
-        Some(d) => d,
-        None => {
-            root.mkdir(BLOBS)?;
-            root.sync();
-            root.dir(BLOBS)?.ok_or_else(|| FlowError::LedgerDamaged {
-                detail: "blobs directory disappeared right after creation".to_string(),
-            })?
-        }
-    };
+    let hex = digest.strip_prefix("sha256:").unwrap_or(&digest);
+    let blobs_dir = open_or_create_blobs_dir(root)?;
     let filename = format!("{hex}.json");
-    if !blobs_dir.exists(&filename)? {
-        blobs_dir.write_atomic(&filename, &bytes)?;
-        blobs_dir.sync();
+    // Deduplication: if an entry already exists, verify its exact bytes + SHA-256 through the
+    // no-follow reader BEFORE referencing it; never commit an unverified reference (Finding #11).
+    match blobs_dir.read_as(&filename, MAX_BLOB_BYTES as u64, "blob") {
+        Ok(Some(existing)) => {
+            if existing.len() != bytes.len() || line_hash(&existing) != digest {
+                return Err(FlowError::BlobCorrupt {
+                    digest: digest.clone(),
+                    detail: "existing blob file on disk failed integrity verification before dedup".to_string(),
+                });
+            }
+        }
+        Ok(None) => {
+            blobs_dir.write_atomic(&filename, &bytes)?;
+            blobs_dir.sync();
+        }
+        Err(e) => return Err(e),
     }
-    Ok(json!({ "$blob": digest, "bytes": bytes.len() as u64 }))
+    Ok(json!({
+        "$blob_ref": {
+            "sha256": hex,
+            "bytes": bytes.len() as u64,
+            "rel_path": format!("blobs/{hex}.json"),
+        }
+    }))
 }
 
-/// Reads and integrity-checks a `$blob` reference; passes non-ref values through unchanged.
+/// Reads and integrity-checks a `$blob_ref`; passes non-ref values through unchanged.
 pub(crate) fn read_blob(root: &Dir, val: &Value) -> Result<Value> {
-    let Some((digest, expected_bytes)) = is_blob_ref(val) else {
+    let Some(bref) = parse_blob_ref(val) else {
         return Ok(val.clone());
     };
-    let hex = parse_sha256_hex(digest)?;
+    let hex = validate_blob_ref(&bref)?;
+    let digest = format!("sha256:{hex}");
     let Some(blobs_dir) = root.dir(BLOBS)? else {
-        return Err(FlowError::BlobMissing { digest: digest.to_string() });
+        return Err(FlowError::BlobMissing { digest });
     };
     let filename = format!("{hex}.json");
     let Some(bytes) = blobs_dir.read_as(&filename, MAX_BLOB_BYTES as u64, "blob")? else {
-        return Err(FlowError::BlobMissing { digest: digest.to_string() });
+        return Err(FlowError::BlobMissing { digest });
     };
-    if bytes.len() as u64 != expected_bytes {
+    if bytes.len() as u64 != bref.bytes {
         return Err(FlowError::BlobCorrupt {
-            digest: digest.to_string(),
-            detail: format!("expected {expected_bytes} bytes, found {}", bytes.len()),
+            digest,
+            detail: format!("expected {} bytes, found {}", bref.bytes, bytes.len()),
         });
     }
     let actual_digest = line_hash(&bytes);
     if actual_digest != digest {
-        return Err(FlowError::BlobCorrupt {
-            digest: digest.to_string(),
-            detail: format!("sha256 mismatch (computed {actual_digest})"),
-        });
+        return Err(FlowError::BlobCorrupt { digest, detail: format!("sha256 mismatch (computed {actual_digest})") });
     }
-    serde_json::from_slice(&bytes).map_err(|e| FlowError::BlobCorrupt {
-        digest: digest.to_string(),
-        detail: format!("blob JSON did not parse: {e}"),
-    })
+    serde_json::from_slice(&bytes)
+        .map_err(|e| FlowError::BlobCorrupt { digest, detail: format!("blob JSON did not parse: {e}") })
 }
 
-/// Externalizes `body["outputs"]` when an event carries large outputs (> 32 KiB).
+/// Externalizes large payloads (> 16 KiB) when `MAESTRO_BLOB_REFS=1` is enabled (default-off).
 pub(crate) fn externalize_event(root: &Dir, event: &mut NewEvent) -> Result<()> {
-    if !matches!(event.kind.as_str(), "Completed" | "SubflowCompleted" | "EffectReconciled") {
+    if !blob_refs_enabled() {
         return Ok(());
     }
-    if let Some(outputs) = event.body.get("outputs").cloned() {
-        let maybe_ref = write_blob(root, &outputs)?;
-        if let Some(obj) = event.body.as_object_mut() {
-            obj.insert("outputs".to_string(), maybe_ref);
+    match event.kind.as_str() {
+        "Completed" | "SubflowCompleted" | "EffectReconciled" => {
+            if let Some(outputs) = event.body.get("outputs").cloned()
+                && parse_blob_ref(&outputs).is_none()
+            {
+                let maybe_ref = write_blob(root, &outputs)?;
+                if let Some(obj) = event.body.as_object_mut() {
+                    obj.insert("outputs".to_string(), maybe_ref);
+                }
+            }
         }
+        "MapExpanded" => {
+            if let Some(items) = event.body.get_mut("items").and_then(Value::as_array_mut) {
+                for item in items {
+                    if let Some(input) = item.get("input").cloned()
+                        && parse_blob_ref(&input).is_none()
+                    {
+                        let maybe_ref = write_blob(root, &input)?;
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("input".to_string(), maybe_ref);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
 
-/// Hydrates any `$blob` reference inside an event's `outputs` field, failing closed on missing or
-/// corrupt blobs.
+/// Hydrates any `$blob_ref` inside an event's `outputs` or `MapExpanded.items[].input`, failing
+/// closed on missing or corrupt blobs.
 pub(crate) fn hydrate_event(root: &Dir, event: &mut Event) -> Result<()> {
     if let Some(outputs) = event.body.get("outputs")
-        && is_blob_ref(outputs).is_some()
+        && parse_blob_ref(outputs).is_some()
     {
         let hydrated = read_blob(root, outputs)?;
         if let Some(obj) = event.body.as_object_mut() {
             obj.insert("outputs".to_string(), hydrated);
         }
     }
+    if event.kind == "MapExpanded"
+        && let Some(items) = event.body.get_mut("items").and_then(Value::as_array_mut)
+    {
+        for item in items {
+            if let Some(input) = item.get("input")
+                && parse_blob_ref(input).is_some()
+            {
+                let hydrated = read_blob(root, input)?;
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("input".to_string(), hydrated);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
-/// Hydrates every `$blob` reference across all events in `log`.
+/// Hydrates every `$blob_ref` across all events in `log`.
 pub(crate) fn hydrate_log(root: &Dir, log: &mut Log) -> Result<()> {
     for ev in &mut log.events {
         hydrate_event(root, ev)?;
@@ -168,7 +262,7 @@ pub struct RepackInstance {
     pub rewritten: bool,
 }
 
-/// Result of `maestro flow repack --inline-blobs [--dry-run]`.
+/// Result of `maestro flow inline-blobs` / `maestro flow repack --inline-blobs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RepackReport {
     pub ok: bool,
@@ -179,10 +273,12 @@ pub struct RepackReport {
     pub instances: Vec<RepackInstance>,
 }
 
-/// Rewrites instance logs by replacing verified `$blob` references with their inline JSON payloads
-/// and recomputing the `prev_event` hash chain (Wave 0 D13 rollback safety tool).
+/// Rewrites instance logs by replacing verified `$blob_ref` references with their inline JSON
+/// payloads and recomputing the `prev_event` hash chain (Wave 0 D13 rollback safety tool).
 ///
-/// With `dry_run == true`, verifies every blob and line bound without modifying any file.
+/// Fails closed with [`FlowError::EventLineExceedsV10Limit`] (`event_line_exceeds_v10_limit`) if
+/// any complete serialized JSONL event line exceeds `log::MAX_LINE`. With `dry_run == true`,
+/// verifies every blob and line bound without modifying any file.
 pub fn repack_inline_blobs(
     ledger: &mut Ledger,
     instance_filter: Option<&InstanceId>,
@@ -194,9 +290,9 @@ pub fn repack_inline_blobs(
         Some(id) => vec![id.clone()],
         None => guard.instances()?,
     };
-    let inst_root = root.dir(INSTANCES)?.ok_or_else(|| FlowError::LedgerDamaged {
-        detail: "the instances directory is missing".to_string(),
-    })?;
+    let inst_root = root
+        .dir(INSTANCES)?
+        .ok_or_else(|| FlowError::LedgerDamaged { detail: "the instances directory is missing".to_string() })?;
 
     let mut report = RepackReport {
         ok: true,
@@ -221,7 +317,7 @@ pub fn repack_inline_blobs(
 
         for (idx, mut ev) in parsed.events.into_iter().enumerate() {
             if let Some(outputs) = ev.body.get("outputs")
-                && is_blob_ref(outputs).is_some()
+                && parse_blob_ref(outputs).is_some()
             {
                 let hydrated = read_blob(root, outputs)?;
                 if let Some(obj) = ev.body.as_object_mut() {
@@ -229,16 +325,40 @@ pub fn repack_inline_blobs(
                 }
                 blobs_in_instance += 1;
             }
+            if ev.kind == "MapExpanded"
+                && let Some(items) = ev.body.get_mut("items").and_then(Value::as_array_mut)
+            {
+                for item in items {
+                    if let Some(input) = item.get("input")
+                        && parse_blob_ref(input).is_some()
+                    {
+                        let hydrated = read_blob(root, input)?;
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("input".to_string(), hydrated);
+                        }
+                        blobs_in_instance += 1;
+                    }
+                }
+            }
             ev.prev_event = prev_hash.clone();
             let line = serde_json::to_vec(&ev).map_err(|_| FlowError::Invalid {
                 what: "event",
                 value: ev.kind.clone(),
                 reason: "event serialization failed during repack",
             })?;
-            log::fits((line.len() + 1) as u64, out_bytes.len() as u64, idx as u64)?;
+            let line_len = (line.len() + 1) as u64;
+            if line_len > log::MAX_LINE {
+                return Err(FlowError::EventLineExceedsV10Limit {
+                    instance: id.to_string(),
+                    seq: ev.seq,
+                    size: line_len,
+                    limit: log::MAX_LINE,
+                });
+            }
+            log::fits(line_len, out_bytes.len() as u64, idx as u64)?;
             prev_hash = Some(line_hash(&line));
             out_bytes.extend_from_slice(&line);
-            out_bytes.push(b'\n');
+            out_bytes.push(0x0a);
         }
 
         if blobs_in_instance == 0 {
@@ -250,6 +370,7 @@ pub fn repack_inline_blobs(
             dir.write_atomic(EVENTS, &out_bytes)?;
             dir.sync();
             let _ = dir.unlink(SNAPSHOT);
+            crate::ledger::invalidate_cached_log(&id);
             true
         } else {
             false
