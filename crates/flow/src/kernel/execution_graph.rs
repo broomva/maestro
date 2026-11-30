@@ -255,11 +255,23 @@ fn default_must_dominate() -> Vec<String> {
 }
 
 fn default_governance_prefixes() -> Vec<String> {
-    vec![".control/".into(), "AGENTS.md".into(), "CLAUDE.md".into(), "METALAYER.md".into()]
+    vec![
+        format!("{}/", maestro_store::broomva_paths::REPO_DIR),
+        format!("{}/", maestro_store::broomva_paths::REPO_LEGACY_DIR),
+        "AGENTS.md".into(),
+        "CLAUDE.md".into(),
+        "METALAYER.md".into(),
+    ]
 }
 
 fn default_kernel_security_prefixes() -> Vec<String> {
-    vec!["crates/flow/src/kernel/".into(), "crates/hosts/".into(), ".control/".into(), "security/".into()]
+    vec![
+        "crates/flow/src/kernel/".into(),
+        "crates/hosts/".into(),
+        format!("{}/", maestro_store::broomva_paths::REPO_DIR),
+        format!("{}/", maestro_store::broomva_paths::REPO_LEGACY_DIR),
+        "security/".into(),
+    ]
 }
 
 fn default_max_spawn() -> usize {

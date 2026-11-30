@@ -1105,7 +1105,7 @@ mutate $fk/compile.rs '        if f.all.is_empty() {' '        if false {'
 mutate $fk/compile.rs '        if let Some(b) = f.all.iter().find(|b| !node_ids.contains(b.as_str())) {' '        if let Some(b) = f.all.iter().find(|_| false) {'
 mutate $fk/compile.rs '.into_iter().find(|f| !allowed.contains(f))' '.into_iter().find(|_| false)'
 mutate $fk/compile.rs '        Ok(s) if s > 0 => Ok(s),' '        Ok(s) => Ok(s),'
-mutate $fk/compile.rs '            if !needs.contains(&x) {' '            if true {'
+mutate $fk/compile.rs '                    if !parsed_needs.contains(&x) {' '                    if true {'
 mutate $fk/compile.rs '    if yaml.len() > MAX_SOURCE {' '    if yaml.len() >= MAX_SOURCE {'
 mutate $fk/compile.rs '    if yaml.len() > MAX_SOURCE {' '    if false {'
 mutate $fk/compile.rs '    if bytes > ir::MAX_IR {' '    if bytes >= ir::MAX_IR {'
@@ -1143,8 +1143,8 @@ mutate $fk/ir.rs 'if let Some(other) = membership.insert(b.as_str(), rid.as_str(
 mutate $fk/ir.rs '        if let Some(target) = &r.on_exhausted {
             node(&from, target)?;' '        if let Some(target) = &r.on_exhausted {'
 mutate $fk/ir.rs '            if r.body.contains(target) {' '            if false {'
-mutate $fk/ir.rs '                Need::Node { node: m } => {
-                    node(&from, m)?;' '                Need::Node { node: m } => {
+mutate $fk/ir.rs '                Need::Node { node: m } | Need::Settled { node: m, .. } => {
+                    node(&from, m)?;' '                Need::Node { node: m } | Need::Settled { node: m, .. } => {
                     let _ = m;'
 mutate $fk/ir.rs '        if n.retry == Some(0) {' '        if false {'
 mutate $fk/ir.rs '                Class::Choice { edges, .. } => edges.contains_key(&case.value),' '                Class::Choice { .. } => true,'
@@ -2424,7 +2424,7 @@ mutate $ky 's=$(git show "$1:scripts/kernel-ready.py") && exec python3 -I -c "$s
 kp=scripts/kernel-ready.py
 mutate $kp '    if commit != head:' '    if False:'
 mutate $kp '    missing = [n for n in expected if n not in names]' '    missing = []'
-mutate $kp 'NO_MCP_TWIN = {"help", "driver-skill", "stop-gate", "repack", "inline-blobs"}' 'NO_MCP_TWIN = {"help", "driver-skill", "stop-gate", "repack", "inline-blobs", "spine"}'
+mutate $kp 'NO_MCP_TWIN = {"help", "driver-skill", "stop-gate", "repack", "inline-blobs", "compile-graph"}' 'NO_MCP_TWIN = {"help", "driver-skill", "stop-gate", "repack", "inline-blobs", "compile-graph", "spine"}'
 mutate $kp '        if out.returncode != 0 or report.get("wired") is not True:' '        if False:'
 mutate $kp '    if not gates:' '    if False:'
 mutate $kp 'h.get("enabled") is not True or ' ''
@@ -3021,7 +3021,7 @@ mutate $fk/ir.rs $'                if !n.needs.contains(&Need::Node { node: m.cl
 mutate $fk/write.rs '        "claude-code" => Some("claude"),' '        "claude-code" => Some("claude-code"),'
 mutate $fk/write.rs '        "grok" => Some("grok"),' ''
 mutate $fk/replay.rs '        if !value.is_some_and(|v| super::write::PROVIDERS.contains(&v)) {' '        if false {'
-mutate $fk/write.rs '                excluded.push((m.clone(), p.to_string()));' ''
+mutate $fk/write.rs '                    excluded.push((m.clone(), v.to_string()));' ''
 mutate $fk/write.rs $'        return Err(format!("the performer\'s harness {} has no attested provider", who.harness));' '        return Ok(());'
 mutate $fk/write.rs '    if let Some((from, _)) = excluded.iter().find(|(_, p)| p == mine) {' '    if let Some((from, _)) = excluded.iter().find(|_| false) {'
 mutate $fk/write.rs '    if let Err(detail) = route(&log, &started, node, who.as_ref()) {' '    if let Err(detail) = Ok::<(), String>(()) {'
@@ -3046,9 +3046,9 @@ mutate $ht '            (Some(_), None) => true,' '            (Some(_), None) =
 mutate $ht $'            providers = [p["provider"] if isinstance(p["provider"], str) else "" for p in rows]' $'            providers = [p["provider"] for p in rows]'
 mutate crates/flow/src/driver.rs '    if let Some(refs) = node.class.launch().map(|l| &l.different_from).filter(|r| !r.is_empty()) {' '    if let Some(refs) = None::<&Vec<RouteRef>> {'
 # The registry attests a performer only as the owner's child, on this host, not closed.
-mutate $ht '        if thread.parent_id.as_deref() != Some(owner.session().id.as_str()) {' '        if false {'
+mutate $ht '        if !linked_to_owner {' '        if false {'
 mutate $ht '        if thread.liveness() == SessionLiveness::Closed {' '        if false {'
-mutate $hlb '        if session.parent_id.as_deref() != Some(owner.session().id.as_str()) {' '        if false {'
+mutate $hlb '        if !linked_to_owner {' '        if false {'
 mutate $hlb '        if performer.canonical(host) != resolved.session().canonical(host) {' '        if false {'
 # Dogfood: a ledger-branch answer is not proof that the same answer landed on main.
 mutate crates/view/src/screens/web_today.rs 'base.hash() == ask.hash()' 'true'
