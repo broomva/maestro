@@ -679,42 +679,49 @@ pub(crate) fn is_internal_claim_key(k: &str) -> bool {
     matches!(k, "__map_item_key" | "__map_child_instance" | "__subflow_child_instance")
 }
 
-/// Walks the `parent_ref` chain upward from `instance` (bounded by `MAX_SUBFLOW_DEPTH + 1` hops)
-/// to collect every ancestor instance ID so transitive supersession and ownership fences can be
-/// checked atomically under a single canonical-ordered multi-instance lock (Round 5 Finding #5).
-fn collect_ancestor_chain(ledger: &Ledger, instance: &InstanceId) -> Vec<InstanceId> {
+/// Walks the `parent_ref` chain upward from `instance` (bounded by `MAX_SUBFLOW_DEPTH + 1` hops),
+/// failing closed on any lock timeout, retirement, or read error so transient contention can never
+/// truncate the ancestor lock set (Round 6 Finding #5).
+fn collect_ancestor_chain(ledger: &Ledger, instance: &InstanceId) -> Result<Vec<InstanceId>, KernelError> {
     let mut ancestors = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     seen.insert(instance.as_str().to_string());
     let mut cursor = instance.clone();
     for _ in 0..=super::ir::MAX_SUBFLOW_DEPTH + 1 {
-        let next_parent = ledger
-            .lock_instance(&cursor)
-            .ok()
-            .and_then(|g| g.log(&cursor).ok())
-            .and_then(|log| pinned(&log).ok())
-            .and_then(|s| s.parent_ref)
-            .and_then(|pr| InstanceId::new(&pr.parent_instance).ok());
-        let Some(pid) = next_parent else {
+        let g = ledger.lock_instance(&cursor)?;
+        let log = g.log(&cursor)?;
+        let started = pinned(&log)?;
+        drop(g);
+        let Some(pr) = started.parent_ref else {
             break;
         };
+        let pid = InstanceId::new(&pr.parent_instance).map_err(|_| Refusal::ChildFenced {
+            child: instance.to_string(),
+            code: "invalid_parent_ref",
+            detail: format!("invalid parent instance id {:?}", pr.parent_instance),
+        })?;
         if !seen.insert(pid.as_str().to_string()) {
-            break;
+            return Err(Refusal::ChildFenced {
+                child: instance.to_string(),
+                code: "invalid_parent_ref",
+                detail: format!("cyclic parent_ref chain through {pid}"),
+            }
+            .into());
         }
         ancestors.push(pid.clone());
         cursor = pid;
     }
-    ancestors
+    Ok(ancestors)
 }
 
 /// Locks `instance`, every ancestor in its `parent_ref` chain, and an optional `child` instance
-/// atomically in strict canonical lexicographic order (Wave 0 D9 + D12 + Round 5 Finding #5).
+/// atomically in strict canonical lexicographic order (Wave 0 D9 + D12 + Round 6 Finding #5).
 fn lock_instance_with_ancestors<'a>(
     ledger: &'a Ledger,
     instance: &InstanceId,
     extra_child: Option<&InstanceId>,
 ) -> Result<WriteGuard<'a>, KernelError> {
-    let ancestors = collect_ancestor_chain(ledger, instance);
+    let ancestors = collect_ancestor_chain(ledger, instance)?;
     if ancestors.is_empty() && extra_child.is_none() {
         return Ok(ledger.lock_instance(instance)?);
     }
@@ -1162,13 +1169,23 @@ pub fn claim_as(
                 return Err(Refusal::NotEnabled { node: node.to_string(), state: "waiting".to_string() }.into());
             };
 
-            // D12 + Round 2 Item #4 + Round 4 nested fencing: Re-acquire `(ancestor?, instance,
-            // target_child)` atomically and RE-VERIFY ancestor fence, item state, FailFast
-            // exhaustion, and failed_unquiesced before calling `claim_map_item`!
+            // D12 + Round 2 #4 + Round 4 nested fencing + Round 6 Additional #1: Re-acquire
+            // `(ancestors..., instance, target_child)` atomically and RE-VERIFY ancestor fence,
+            // current scheduler inputs (upstream refresh!), item state, FailFast exhaustion, and
+            // failed_unquiesced before calling `claim_map_item`!
             drop(guard);
             guard = lock_with_ancestor(&target_child)?;
             let post_log = guard.log(instance)?;
             check_child_fence_in_guard(&guard, &post_log, &started, session, None, false)?;
+            let post_now = wall(&post_log)?;
+            let post_next = next_of(&post_log, &started, post_now)?;
+            let Some(post_en) = post_next.enabled.iter().find(|e| e.node == node) else {
+                let state = state_name(post_next.pending.get(node).map(|s| s.state));
+                return Err(Refusal::NotEnabled { node: node.to_string(), state }.into());
+            };
+            if post_en.iteration != enabled.iteration || post_en.inputs != enabled.inputs {
+                return Err(Refusal::InputsChanged { node: node.to_string() }.into());
+            }
             let post_st = fold_map_state(&post_log, node, &enabled.iteration);
             if matches!(on_item_failure, super::ir::OnItemFailure::FailFast)
                 && post_st.items.keys().any(|ik| {
@@ -1232,6 +1249,8 @@ pub fn claim_as(
     }
 
     let log = guard.log(instance)?;
+    // Round 6 Finding #2: Always refresh wall clock post-handoff before computing lease/cancel!
+    let now = wall(&log)?;
     let claims = Claims::fold(&log)?;
     let prior = claims.latest_of(&(node.to_string(), enabled.iteration.clone()));
     if map_claim_meta.is_none()
@@ -1423,10 +1442,11 @@ fn hold(
 /// Extends the lease of the claim `token` names. See the module docs.
 pub fn heartbeat(ledger: &mut Ledger, session: &VerifiedSession, token: &str) -> Result<Beat, KernelError> {
     let (instance, sha) = parse_token(token)?;
-    let mut guard = ledger.lock_instance(&instance)?;
+    let mut guard = lock_instance_or_parent(ledger, &instance)?;
     let log = guard.log(&instance)?;
     let now = wall(&log)?;
     let held = hold(log, session, &instance, &sha, now)?;
+    check_child_fence_in_guard(&guard, &held.log, &held.started, session, held.rec.owner_epoch, false)?;
     let lease_until = capped(until(now, lease(held.node()?))?, held.rec.cancel_at);
     let beat = Heartbeat {
         node: held.rec.node.clone(),
@@ -2223,6 +2243,14 @@ fn check_child_fence_in_guard(
             code: "invalid_parent_ref",
             detail: format!("invalid parent instance id {:?}", parent_ref.parent_instance),
         })?;
+        if !guard.covers(&parent_id) {
+            return Err(Refusal::ChildFenced {
+                child: child_log.instance.to_string(),
+                code: "ancestor_not_locked",
+                detail: format!("ancestor {parent_id} is not held by the current write lock guard"),
+            }
+            .into());
+        }
         let parent_log = guard.log(&parent_id)?;
         let current_epoch = parent_owner_epoch(&parent_log);
         if parent_current_owner(&parent_log).as_ref() != Some(&caller_owner) {

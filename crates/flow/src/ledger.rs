@@ -480,7 +480,7 @@ impl WriteGuard<'_> {
         projection::sync(&self.root, &self.ledger.layout, &self.ledger.epoch, self.ledger.root_id).into()
     }
 
-    fn covers(&self, id: &InstanceId) -> bool {
+    pub(crate) fn covers(&self, id: &InstanceId) -> bool {
         match &self.scope {
             LockScope::Global => true,
             LockScope::Instance { id: locked, .. } => locked == id,
@@ -520,7 +520,22 @@ struct CachedLog {
     stat_key: String,
     prefix_hasher: sha2::Sha256,
     prefix_sha256: String,
+    counts: std::collections::BTreeMap<String, u64>,
     log: Log,
+}
+
+struct TailMeta {
+    seq: u64,
+    last_hash: Option<String>,
+    counts: std::collections::BTreeMap<String, u64>,
+}
+
+fn kind_counts(log: &Log) -> std::collections::BTreeMap<String, u64> {
+    let mut counts = std::collections::BTreeMap::new();
+    for e in &log.events {
+        *counts.entry(e.kind.clone()).or_insert(0) += 1;
+    }
+    counts
 }
 
 fn finish_sha256(hasher: &sha2::Sha256) -> String {
@@ -624,6 +639,9 @@ fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
                 && let Ok((delta_events, new_last_hash)) =
                     log::verify_delta(id, &bytes[prefix_len..], cached.log.seq(), cached.log.last_hash.as_deref())
             {
+                for ev in &delta_events {
+                    *cached.counts.entry(ev.kind.clone()).or_insert(0) += 1;
+                }
                 cached.log.events.extend(delta_events);
                 cached.log.last_hash = new_last_hash;
                 {
@@ -639,12 +657,14 @@ fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
             // so any in-place corruption fails closed identically to a cold read!
             let verified = log::verify(id, &bytes)?;
             let (prefix_hasher, prefix_sha256) = sha256_of(&bytes);
+            let counts = kind_counts(&verified);
             *cached = CachedLog {
                 ino: cur_ino,
                 log_bytes: bytes.len() as u64,
                 stat_key: cur_stat,
                 prefix_hasher,
                 prefix_sha256,
+                counts,
                 log: verified.clone(),
             };
             return Ok(verified);
@@ -658,12 +678,14 @@ fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
                 && let Ok(mut guard) = s.lock()
             {
                 let (prefix_hasher, prefix_sha256) = sha256_of(&bytes);
+                let counts = kind_counts(&verified);
                 *guard = Some(CachedLog {
                     ino: cur_ino,
                     log_bytes: bytes.len() as u64,
                     stat_key: cur_stat,
                     prefix_hasher,
                     prefix_sha256,
+                    counts,
                     log: verified.clone(),
                 });
             }
@@ -673,9 +695,42 @@ fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
     }
 }
 
+/// Returns ONLY `(seq, last_hash, counts)` for `id` in O(1) without cloning `Vec<Event>` when the
+/// per-instance cache slot is warm (Round 6 Finding #4), populating the cache on cold miss/growth.
+fn read_log_tail_meta(root: &Dir, id: &InstanceId) -> Result<TailMeta> {
+    refuse_retired(root, id)?;
+    let root_id = root.id()?;
+    let inst_root = instances(root)?;
+    let Some(dir) = inst_root.dir(id.as_str())? else {
+        return Err(FlowError::UnknownInstance { instance: id.to_string() });
+    };
+    let Some((file_len, cur_ino)) = dir.stat_size_ino(EVENTS) else {
+        return Err(FlowError::UnknownInstance { instance: id.to_string() });
+    };
+    if file_len > log::MAX_LOG {
+        return Err(FlowError::TooLarge { what: "log", size: file_len, limit: log::MAX_LOG });
+    }
+    let cur_stat = dir.stat_key(EVENTS);
+    if let Some(slot) = cache_slot((root_id, id.clone()))
+        && let Ok(guard) = slot.lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.ino == cur_ino
+        && cached.log_bytes == file_len
+        && cached.stat_key == cur_stat
+    {
+        return Ok(TailMeta {
+            seq: cached.log.seq(),
+            last_hash: cached.log.last_hash.clone(),
+            counts: cached.counts.clone(),
+        });
+    }
+    let full = read_log_raw_cached(root, id)?;
+    Ok(TailMeta { seq: full.seq(), last_hash: full.last_hash.clone(), counts: kind_counts(&full) })
+}
+
 /// Updates the per-instance authenticated tail cache slot in-place in O(|appended_line|) via
 /// streaming `Sha256` + `Vec::push` (ZERO global map contention, ZERO full-file reread, and ZERO
-/// full-`Log` deep-clone on warm appends — D10 P1!) and writes the constant-size `snap.json`.
+/// full-`Log` deep-clone on warm appends — D10 + Round 6 Finding #4!) and writes `snap.json`.
 fn write_snapshot_advisory(
     root: &Dir,
     dir: &Dir,
@@ -683,7 +738,6 @@ fn write_snapshot_advisory(
     stored: &Event,
     new_last_hash: Option<&str>,
     appended_line: &[u8],
-    cold_fallback_log: &Log,
 ) {
     let Some((log_bytes, ino)) = dir.stat_size_ino(EVENTS) else {
         return;
@@ -704,24 +758,29 @@ fn write_snapshot_advisory(
             prev.prefix_sha256 = finish_sha256(&prev.prefix_hasher);
             prev.log_bytes = log_bytes;
             prev.stat_key = stat_key.clone();
+            *prev.counts.entry(stored.kind.clone()).or_insert(0) += 1;
             prev.log.events.push(stored.clone());
             prev.log.last_hash = new_last_hash.map(str::to_string);
+        } else if log_bytes == appended_line.len() as u64 {
+            let (prefix_hasher, prefix_sha256) = sha256_of(appended_line);
+            let mut counts = std::collections::BTreeMap::new();
+            counts.insert(stored.kind.clone(), 1);
+            *guard = Some(CachedLog {
+                ino,
+                log_bytes,
+                stat_key: stat_key.clone(),
+                prefix_hasher,
+                prefix_sha256,
+                counts,
+                log: Log {
+                    instance: id.clone(),
+                    events: vec![stored.clone()],
+                    last_hash: new_last_hash.map(str::to_string),
+                },
+            });
         } else {
-            let next_hash = if log_bytes == appended_line.len() as u64 {
-                Some(sha256_of(appended_line))
-            } else {
-                dir.read(EVENTS, log::MAX_LOG).ok().flatten().map(|raw| sha256_of(&raw))
-            };
-            if let Some((prefix_hasher, prefix_sha256)) = next_hash {
-                *guard = Some(CachedLog {
-                    ino,
-                    log_bytes,
-                    stat_key: stat_key.clone(),
-                    prefix_hasher,
-                    prefix_sha256,
-                    log: cold_fallback_log.clone(),
-                });
-            }
+            // Uncached pre-existing file: invalidate slot so next reader populates via full verify.
+            *guard = None;
         }
     }
     let ckpt = TailCheckpoint {
@@ -836,27 +895,29 @@ impl WriteGuard<'_> {
         refuse_retired(&self.root, id)?;
         let instances = instances(&self.root)?;
         let dir = instances.dir(id.as_str())?;
-        let (mut log, existing_len, created) = match &dir {
+        let (mut meta, existing_len, created) = match &dir {
             Some(dir) => {
                 if let Some((len, _)) = dir.stat_size_ino(EVENTS) {
-                    (read_log_raw_cached(&self.root, id)?, len, false)
+                    (read_log_tail_meta(&self.root, id)?, len, false)
                 } else if expected_seq == 0 {
-                    (Log { instance: id.clone(), events: Vec::new(), last_hash: None }, 0, true)
+                    (TailMeta { seq: 0, last_hash: None, counts: std::collections::BTreeMap::new() }, 0, true)
                 } else {
                     return Err(FlowError::UnknownInstance { instance: id.to_string() });
                 }
             }
-            None if expected_seq == 0 => (Log { instance: id.clone(), events: Vec::new(), last_hash: None }, 0, true),
+            None if expected_seq == 0 => {
+                (TailMeta { seq: 0, last_hash: None, counts: std::collections::BTreeMap::new() }, 0, true)
+            }
             None => return Err(FlowError::UnknownInstance { instance: id.to_string() }),
         };
-        if expected_seq != log.seq() {
-            return Err(FlowError::StaleSeq { instance: id.to_string(), expected: expected_seq, current: log.seq() });
+        if expected_seq != meta.seq {
+            return Err(FlowError::StaleSeq { instance: id.to_string(), expected: expected_seq, current: meta.seq });
         }
-        // D13: Externalize outputs > 32 KiB to content-addressed `blobs/<sha256>.json`.
+        // D13: Externalize outputs > 16 KiB when MAESTRO_BLOB_REFS=1.
         let mut disk_event = event.clone();
         let externalized = blobs::externalize_event(&self.root, &mut disk_event)?;
-        let (stored, line) = log::next_line_with_blobs(&log, &disk_event, externalized)?;
-        log::fits(line.len() as u64, existing_len, log.seq())?;
+        let (stored, line) = log::next_line_with_blobs(meta.seq, meta.last_hash.as_deref(), &disk_event, externalized)?;
+        log::fits(line.len() as u64, existing_len, meta.seq)?;
         pause!("append_checked");
         let dir = match dir {
             Some(dir) => dir,
@@ -875,16 +936,29 @@ impl WriteGuard<'_> {
             instances.sync();
         }
         let line_no_nl = &line[..line.len().saturating_sub(1)];
-        log.last_hash = Some(log::line_hash(line_no_nl));
-        log.events.push(stored.clone());
-        // D10: Refresh authenticated tail cache in O(|line|) in-place + constant-size snap.json.
-        write_snapshot_advisory(&self.root, &dir, id, &stored, log.last_hash.as_deref(), &line, &log);
+        let new_last_hash = log::line_hash(line_no_nl);
+        meta.seq += 1;
+        *meta.counts.entry(stored.kind.clone()).or_insert(0) += 1;
+        meta.last_hash = Some(new_last_hash);
+        // D10 + Round 6 #4: Refresh per-instance cache in O(|line|) in-place with ZERO Vec<Event> clone.
+        write_snapshot_advisory(&self.root, &dir, id, &stored, meta.last_hash.as_deref(), &line);
+        let summary = log::InstanceSummary {
+            instance: id.to_string(),
+            seq: meta.seq,
+            last_hash: meta.last_hash,
+            counts: meta.counts,
+        };
         let cache = match self.scope {
             LockScope::Global => self.sync_projection(),
-            LockScope::Instance { .. } | LockScope::Multi { .. } => {
-                projection::sync_one(&self.root, &self.ledger.layout, &self.ledger.epoch, self.ledger.root_id, id, &log)
-                    .into()
-            }
+            LockScope::Instance { .. } | LockScope::Multi { .. } => projection::sync_one(
+                &self.root,
+                &self.ledger.layout,
+                &self.ledger.epoch,
+                self.ledger.root_id,
+                id,
+                summary,
+            )
+            .into(),
         };
         // Return the caller-facing hydrated event (if outputs were externalized, callers still see
         // the exact outputs they passed).

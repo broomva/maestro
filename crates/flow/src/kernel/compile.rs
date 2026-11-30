@@ -273,11 +273,19 @@ fn compile_def(
     let node_ids: BTreeSet<&str> = def.nodes.iter().map(|(id, _)| id.as_str()).collect();
     let forks: BTreeMap<&str, &[String]> = def.forks.iter().map(|(id, f)| (id.as_str(), f.all.as_slice())).collect();
     for (fid, f) in &def.forks {
+        if super::write::is_internal_claim_key(fid) {
+            return Err(CompileError::invalid(format!("fork id {fid:?} is reserved for internal kernel metadata")));
+        }
         if f.all.is_empty() {
             return Err(CompileError::invalid(format!("fork {fid} has no branches")));
         }
         if let Some(b) = f.all.iter().find(|b| !node_ids.contains(b.as_str())) {
             return Err(CompileError::UnknownReference { from: format!("fork {fid}"), name: b.clone() });
+        }
+    }
+    for (rid, _) in &def.repeats {
+        if super::write::is_internal_claim_key(rid) {
+            return Err(CompileError::invalid(format!("repeat id {rid:?} is reserved for internal kernel metadata")));
         }
     }
     let repeat_ids: BTreeSet<&str> = def.repeats.iter().map(|(id, _)| id.as_str()).collect();

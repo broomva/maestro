@@ -1187,4 +1187,101 @@ nodes:
     let gc_err = kernel::claim(&mut ledger, &owner, &gc_id, "leaf")
         .expect_err("grandchild of superseded middle instance MUST be transitively fenced");
     assert_eq!(gc_err.code(), "subflow_superseded");
+
+    // Round 7 Additional #3: Existing live token on superseded middle child MUST ALSO fail heartbeat!
+    let hb_err =
+        kernel::heartbeat(&mut ledger, &owner, &c_gc.token).expect_err("heartbeat on superseded child MUST be fenced");
+    assert_eq!(hb_err.code(), "subflow_superseded");
+}
+
+/// Round 7 Finding #1 + #3: Reserved internal key as repeat ID is rejected at compile time, AND
+/// when a completed map item's payload changes under the SAME key on upstream refresh, its old
+/// completed receipt is evicted so the updated payload is re-dispatched!
+#[test]
+fn round7_same_key_payload_drift_evicts_completed_and_reserves_repeat_id() {
+    let reserved_repeat_yaml = r#"
+flow: bad_repeat
+version: 1
+params: []
+nodes:
+  a: {class: pure, run: [/usr/bin/true]}
+repeats:
+  __map_item_key: {max: 2, body: [a]}
+"#;
+    assert!(
+        compile_with_path(reserved_repeat_yaml, None).is_err(),
+        "repeat id __map_item_key must be rejected at compile time"
+    );
+
+    let (tmp, mut ledger) = make_ledger();
+    let subflows = tmp.path().join("subflows");
+    std::fs::create_dir_all(&subflows).unwrap();
+    std::fs::write(
+        subflows.join("leaf.yaml"),
+        "flow: leaf\nversion: 1\nparams: [item_key]\nworkdir: /tmp\nnodes:\n  w:\n    class: pure\n    run: [/usr/bin/true]\n",
+    )
+    .unwrap();
+    let parent_yaml = r#"
+flow: same_key_drift
+version: 1
+params: []
+workdir: /tmp
+nodes:
+  plan:
+    class: observe
+    run: [/usr/bin/true]
+    exit_map: {0: ok}
+    fresh_for: 1s
+  fanout:
+    class: map
+    needs: [plan]
+    over: ".nodes.plan.outputs.items"
+    item_key: ".id"
+    uses: leaf@1
+    max_items: 4
+"#;
+    let def_path = tmp.path().join("same_key_drift.yaml");
+    std::fs::write(&def_path, parent_yaml).unwrap();
+    let compiled = compile_with_path(parent_yaml, Some(&def_path)).unwrap();
+    let cg = tmp.path().join("cg_samekey");
+    std::fs::create_dir_all(&cg).unwrap();
+    std::fs::write(cg.join("cgroup.procs"), format!("{}\n", std::process::id())).unwrap();
+    std::fs::write(cg.join("cgroup.events"), "populated 1\n").unwrap();
+    let owner = child_worker_session("s-samekey", &cg);
+
+    let fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
+    let cp1 = kernel::claim(&mut ledger, &owner, &fi, "plan").unwrap();
+    kernel::complete(
+        &mut ledger,
+        &owner,
+        &cp1.token,
+        json!({ "items": [{ "id": "k1", "v": 1 }, { "id": "k2", "v": 1 }] }),
+        &Limits::default(),
+    )
+    .unwrap();
+
+    // Complete item `k1` with v=1 while `k2` is still untouched.
+    let c1 = kernel::claim(&mut ledger, &owner, &fi, "fanout").unwrap();
+    let child1 = maestro_flow::InstanceId::new(c1.inputs.get("__map_child_instance").unwrap()).unwrap();
+    let cw1 = kernel::claim(&mut ledger, &owner, &child1, "w").unwrap();
+    kernel::complete(&mut ledger, &owner, &cw1.token, json!({ "res": 1 }), &Limits::default()).unwrap();
+    kernel::complete(&mut ledger, &owner, &c1.token, json!({}), &Limits::default()).unwrap();
+
+    // Refresh `plan` with SAME key `k1` but changed payload `v: 2`!
+    std::thread::sleep(Duration::from_millis(1200));
+    let cp2 = kernel::claim(&mut ledger, &owner, &fi, "plan").unwrap();
+    kernel::complete(
+        &mut ledger,
+        &owner,
+        &cp2.token,
+        json!({ "items": [{ "id": "k1", "v": 2 }, { "id": "k2", "v": 1 }] }),
+        &Limits::default(),
+    )
+    .unwrap();
+
+    // Next claim MUST evict stale completed `k1` (v=1) and re-dispatch `k1` with a new child!
+    let c1_v2 = kernel::claim(&mut ledger, &owner, &fi, "fanout").unwrap();
+    assert_eq!(c1_v2.inputs.get("__map_item_key").map(String::as_str), Some("k1"));
+    let child1_v2 = c1_v2.inputs.get("__map_child_instance").unwrap();
+    assert_ne!(child1_v2, child1.as_str(), "same-key payload drift must spawn a fresh child in new epoch");
 }

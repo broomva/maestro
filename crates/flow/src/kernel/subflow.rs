@@ -202,6 +202,8 @@ pub fn fold_map_state(log: &Log, node: &str, iteration: &Iteration) -> MapRuntim
                     && m.node == node
                     && &m.iteration == iteration
                 {
+                    let prev_digests: BTreeMap<String, String> =
+                        st.items.iter().map(|(k, v)| (k.clone(), v.input_digest.clone())).collect();
                     st.latest_epoch = Some(m.map_epoch);
                     st.expanded_inputs = m.inputs;
                     st.items.clear();
@@ -210,6 +212,14 @@ pub fn fold_map_state(log: &Log, node: &str, iteration: &Iteration) -> MapRuntim
                         st.item_order.push(item.key.clone());
                         st.items.insert(item.key.clone(), item);
                     }
+                    // Round 6 Finding #3: Only preserve completed/failed state for items whose
+                    // `(key, input_digest)` is unchanged; evict same-key items whose payload drifted!
+                    st.completed.retain(|k, _| {
+                        st.items.get(k).is_some_and(|spec| prev_digests.get(k) == Some(&spec.input_digest))
+                    });
+                    st.failed_attempts.retain(|k, _| {
+                        st.items.get(k).is_some_and(|spec| prev_digests.get(k) == Some(&spec.input_digest))
+                    });
                 }
             }
             SubflowStarted::KIND => {
@@ -403,6 +413,37 @@ pub fn check_child_write_fence(
     Ok(())
 }
 
+fn validate_map_expansion_items(
+    max_items: u32,
+    ready_when: &Option<ReadyWhen>,
+    items: Vec<MapItemSpec>,
+) -> Result<Vec<MapItemSpec>, SubflowError> {
+    if items.len() > max_items as usize {
+        return Err(SubflowError::InvalidExpansion {
+            detail: format!("{} items exceeds max_items {max_items}", items.len()),
+        });
+    }
+    let mut keys = BTreeSet::new();
+    let mut normalized_items = Vec::with_capacity(items.len());
+    for mut item in items {
+        if item.key.trim().is_empty() {
+            return Err(SubflowError::InvalidExpansion { detail: "empty item_key".into() });
+        }
+        if !keys.insert(item.key.clone()) {
+            return Err(SubflowError::InvalidExpansion { detail: format!("duplicate item_key {:?}", item.key) });
+        }
+        if matches!(ready_when, Some(ReadyWhen::DisjointWrites)) && item.write_set.is_empty() {
+            return Err(SubflowError::InvalidExpansion {
+                detail: format!("item {:?} has empty write_set under ready_when: disjoint_writes", item.key),
+            });
+        }
+        item.write_set =
+            validate_write_set(&item.write_set).map_err(|detail| SubflowError::InvalidExpansion { detail })?;
+        normalized_items.push(item);
+    }
+    Ok(normalized_items)
+}
+
 /// Atomically appends `MapExpanded` under exclusive `WriteGuard` (never inside read-only `next`).
 /// If `items` is empty (`0` items), also records a clean empty `Completed` receipt on the `map`
 /// node.
@@ -427,29 +468,7 @@ pub fn expand_map(
     let Class::Map { max_items, ready_when, .. } = &n.class else {
         return Err(SubflowError::WrongClass(node.to_string()));
     };
-    if items.len() > *max_items as usize {
-        return Err(SubflowError::InvalidExpansion {
-            detail: format!("{} items exceeds max_items {max_items}", items.len()),
-        });
-    }
-    let mut keys = BTreeSet::new();
-    let mut normalized_items = Vec::with_capacity(items.len());
-    for mut item in items {
-        if item.key.trim().is_empty() {
-            return Err(SubflowError::InvalidExpansion { detail: "empty item_key".into() });
-        }
-        if !keys.insert(item.key.clone()) {
-            return Err(SubflowError::InvalidExpansion { detail: format!("duplicate item_key {:?}", item.key) });
-        }
-        if matches!(ready_when, Some(ReadyWhen::DisjointWrites)) && item.write_set.is_empty() {
-            return Err(SubflowError::InvalidExpansion {
-                detail: format!("item {:?} has empty write_set under ready_when: disjoint_writes", item.key),
-            });
-        }
-        item.write_set =
-            validate_write_set(&item.write_set).map_err(|detail| SubflowError::InvalidExpansion { detail })?;
-        normalized_items.push(item);
-    }
+    let normalized_items = validate_map_expansion_items(*max_items, ready_when, items)?;
 
     let state = fold_map_state(&log, node, &iteration);
     let map_epoch = state.latest_epoch.map_or(0, |e| e + 1);
@@ -812,6 +831,16 @@ pub fn supersede_stale_items(
     if parent_current_owner(&parent_log).as_ref() != Some(caller_owner) {
         return Err(SubflowError::NotOwner);
     }
+    let started = pinned(&parent_log).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    let Some(n) = started.ir.nodes.get(node) else {
+        return Err(SubflowError::WrongClass(node.to_string()));
+    };
+    let Class::Map { max_items, ready_when, .. } = &n.class else {
+        return Err(SubflowError::WrongClass(node.to_string()));
+    };
+    // Round 6 Additional #2: Validate new_items BEFORE appending any Superseded event so an
+    // invalid refresh never fences active children without a valid replacement epoch!
+    let new_items = validate_map_expansion_items(*max_items, ready_when, new_items)?;
     let state = fold_map_state(&parent_log, node, &iteration);
     let next_epoch = state.latest_epoch.map_or(0, |e| e + 1);
     let new_map: BTreeMap<String, &MapItemSpec> = new_items.iter().map(|i| (i.key.clone(), i)).collect();

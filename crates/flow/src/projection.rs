@@ -173,20 +173,21 @@ pub(crate) fn sync(root: &Dir, layout: &Layout, epoch: &str, root_id: FileId) ->
 }
 
 /// Brings a single instance's row up to date in the projection without scanning other instances
-/// (Wave 0 D9). Falls back to full rebuild only when the cache does not yet match `epoch`.
+/// (Wave 0 D9 + Round 6 Finding #4). Falls back to full rebuild only when the cache does not yet
+/// match `epoch`.
 pub(crate) fn sync_one(
     root: &Dir,
     layout: &Layout,
     epoch: &str,
     root_id: FileId,
     id: &InstanceId,
-    log: &crate::log::Log,
+    summary: InstanceSummary,
 ) -> Result<()> {
     let mut conn = open_rw(root, layout, root_id)?;
     if !current(&conn, epoch)? {
         return rebuild_with(&mut conn, root, epoch);
     }
-    let row = Row { state: "ok".to_string(), summary: log.summary(), stat: stat_key(root, id) };
+    let row = Row { state: "ok".to_string(), summary, stat: stat_key(root, id) };
     let tx = conn.transaction()?;
     write_row(&tx, &row)?;
     tx.commit()?;

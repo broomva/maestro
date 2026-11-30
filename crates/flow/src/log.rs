@@ -269,16 +269,17 @@ fn check_line(line: &[u8], want_seq: u64, want_prev: Option<&str>) -> Result<Eve
     Ok(event)
 }
 
-/// The line to append after `log`, recording the exact fields whose payloads were externalized
-/// into content-addressed blob storage.
+/// The line to append after `(seq, last_hash)`, recording the exact fields whose payloads were
+/// externalized into content-addressed blob storage.
 pub(crate) fn next_line_with_blobs(
-    log: &Log,
+    seq: u64,
+    last_hash: Option<&str>,
     event: &NewEvent,
     externalized_fields: Vec<String>,
 ) -> Result<(Event, Vec<u8>)> {
     let stored = Event {
-        seq: log.seq() + 1,
-        prev_event: log.last_hash.clone(),
+        seq: seq + 1,
+        prev_event: last_hash.map(str::to_string),
         at: crate::clock::now().to_string(),
         kind: event.kind.clone(),
         body: event.body.clone(),
