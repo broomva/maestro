@@ -682,10 +682,18 @@ fn read_log_raw_cached(root: &Dir, id: &InstanceId) -> Result<Log> {
     }
 }
 
-/// Updates the in-process authenticated tail cache in O(|appended_line|) via the streaming
-/// `Sha256` hasher (ZERO full-file reread on warm appends — Additional P1 D10!) and writes the
-/// constant-size O(1) `snap.json` checkpoint atomically.
-fn write_snapshot_advisory(root: &Dir, dir: &Dir, id: &InstanceId, log: &Log, appended_line: &[u8]) {
+/// Updates the in-process authenticated tail cache in O(|appended_line|) in-place via
+/// `Arc::make_mut` + streaming `Sha256` (ZERO full-file reread and ZERO full-`Log` deep-clone on
+/// warm appends — D10 P1!) and writes the constant-size O(1) `snap.json` checkpoint atomically.
+fn write_snapshot_advisory(
+    root: &Dir,
+    dir: &Dir,
+    id: &InstanceId,
+    stored: &Event,
+    new_last_hash: Option<&str>,
+    appended_line: &[u8],
+    cold_fallback_log: &Log,
+) {
     let Some((log_bytes, ino)) = dir.stat_size_ino(EVENTS) else {
         return;
     };
@@ -694,34 +702,39 @@ fn write_snapshot_advisory(root: &Dir, dir: &Dir, id: &InstanceId, log: &Log, ap
         && let Ok(mut map) = tail_cache().lock()
     {
         let key = (root_id, id.clone());
-        let next_hash = if let Some(prev) = map.get(&key)
+        if let Some(prev) = map.get_mut(&key)
             && prev.ino == ino
             && prev.log_bytes + appended_line.len() as u64 == log_bytes
         {
-            let mut h = prev.prefix_hasher.clone();
             {
                 use sha2::Digest as _;
-                h.update(appended_line);
+                prev.prefix_hasher.update(appended_line);
             }
-            let hex = finish_sha256(&h);
-            Some((h, hex))
-        } else if log_bytes == appended_line.len() as u64 {
-            Some(sha256_of(appended_line))
+            prev.prefix_sha256 = finish_sha256(&prev.prefix_hasher);
+            prev.log_bytes = log_bytes;
+            prev.stat_key = stat_key.clone();
+            let log_mut = std::sync::Arc::make_mut(&mut prev.log);
+            log_mut.events.push(stored.clone());
+            log_mut.last_hash = new_last_hash.map(str::to_string);
         } else {
-            dir.read(EVENTS, log::MAX_LOG).ok().flatten().map(|raw| sha256_of(&raw))
-        };
-        if let Some((prefix_hasher, prefix_sha256)) = next_hash {
-            map.insert(
-                key,
-                CachedLog {
-                    ino,
-                    log_bytes,
-                    stat_key: stat_key.clone(),
-                    prefix_hasher,
-                    prefix_sha256,
-                    log: std::sync::Arc::new(log.clone()),
-                },
-            );
+            let next_hash = if log_bytes == appended_line.len() as u64 {
+                Some(sha256_of(appended_line))
+            } else {
+                dir.read(EVENTS, log::MAX_LOG).ok().flatten().map(|raw| sha256_of(&raw))
+            };
+            if let Some((prefix_hasher, prefix_sha256)) = next_hash {
+                map.insert(
+                    key,
+                    CachedLog {
+                        ino,
+                        log_bytes,
+                        stat_key: stat_key.clone(),
+                        prefix_hasher,
+                        prefix_sha256,
+                        log: std::sync::Arc::new(cold_fallback_log.clone()),
+                    },
+                );
+            }
         }
     }
     let ckpt = TailCheckpoint {
@@ -730,8 +743,8 @@ fn write_snapshot_advisory(root: &Dir, dir: &Dir, id: &InstanceId, log: &Log, ap
         ino,
         log_bytes,
         stat_key,
-        seq: log.seq(),
-        last_hash: log.last_hash.clone(),
+        seq: stored.seq,
+        last_hash: new_last_hash.map(str::to_string),
     };
     if let Ok(bytes) = serde_json::to_vec(&ckpt) {
         let _ = dir.write_atomic(SNAPSHOT, &bytes);
@@ -877,8 +890,8 @@ impl WriteGuard<'_> {
         let line_no_nl = &line[..line.len().saturating_sub(1)];
         log.last_hash = Some(log::line_hash(line_no_nl));
         log.events.push(stored.clone());
-        // D10: Refresh authenticated tail cache in O(|line|) + constant-size snap.json checkpoint.
-        write_snapshot_advisory(&self.root, &dir, id, &log, &line);
+        // D10: Refresh authenticated tail cache in O(|line|) in-place + constant-size snap.json.
+        write_snapshot_advisory(&self.root, &dir, id, &stored, log.last_hash.as_deref(), &line, &log);
         let cache = match self.scope {
             LockScope::Global => self.sync_projection(),
             LockScope::Instance { .. } | LockScope::Multi { .. } => {

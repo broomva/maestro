@@ -767,28 +767,56 @@ nodes:
     assert_eq!(comp.body["outputs"], literal_user_val);
 }
 
-/// Round 4 Item #11: With `MAESTRO_BLOB_REFS=1`, a mixed `MapExpanded` containing one >16 KiB
-/// input AND one small literal user JSON shaped like `$blob_ref` MUST externalize/hydrate ONLY
-/// the large item (`items[0].input`) while preserving the literal item verbatim!
+/// Round 5 Item #11: With `MAESTRO_BLOB_REFS=1`, a mixed `MapExpanded` containing one >16 KiB
+/// input AND one exact single-key `{ "$blob_ref": { sha256, bytes, rel_path } }` user literal
+/// (`parse_blob_ref().is_some()`) MUST externalize/hydrate ONLY `items[0].input` while preserving
+/// the literal user item verbatim!
 #[test]
 fn d13_mixed_map_expanded_only_hydrates_kernel_externalized_items() {
     let _env_guard = ENV_LOCK.lock().unwrap();
     let (tmp, mut ledger) = make_ledger();
-    let def_path = write_map_flow_files(tmp.path(), 0);
-    let yaml = std::fs::read_to_string(&def_path).unwrap();
-    let compiled = compile_with_path(&yaml, Some(&def_path)).unwrap();
+    let subflows = tmp.path().join("subflows");
+    std::fs::create_dir_all(&subflows).unwrap();
+    std::fs::write(
+        subflows.join("leaf.yaml"),
+        "flow: leaf\nversion: 1\nparams: [item_key]\nworkdir: /tmp\nnodes:\n  w:\n    class: pure\n    run: [/usr/bin/true]\n",
+    )
+    .unwrap();
+    let parent_yaml = r#"
+flow: mixed_blob_map
+version: 1
+params: []
+workdir: /tmp
+nodes:
+  plan:
+    class: pure
+    run: [/usr/bin/true]
+  fanout:
+    class: map
+    needs: [plan]
+    over: ".nodes.plan.outputs.items"
+    item_key: 'if has("$blob_ref") then .["$blob_ref"].sha256 else .id end'
+    uses: leaf@1
+    max_items: 4
+"#;
+    let def_path = tmp.path().join("mixed_blob.yaml");
+    std::fs::write(&def_path, parent_yaml).unwrap();
+    let compiled = compile_with_path(parent_yaml, Some(&def_path)).unwrap();
     let owner = owner_session("s-mixed-blob");
 
     let fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
     let fake_hex = "b".repeat(64);
     let literal_user_input = json!({
-        "id": "lit",
         "$blob_ref": {
             "sha256": fake_hex,
             "bytes": 12345,
             "rel_path": format!("blobs/{fake_hex}.json"),
         }
     });
+    assert!(
+        maestro_flow::blobs::parse_blob_ref(&literal_user_input).is_some(),
+        "fixture must genuinely match parse_blob_ref() shape"
+    );
     let big_input = json!({
         "id": "big",
         "payload": "z".repeat(20 * 1024),
@@ -816,9 +844,9 @@ fn d13_mixed_map_expanded_only_hydrates_kernel_externalized_items() {
     assert_eq!(items[1]["input"], literal_user_input);
 }
 
-/// Round 4 Item #13: Single-node `Class::Subflow` with `retry: {attempts: 1}` MUST NOT latch
-/// terminal upon claiming the last allowed attempt (internal `__subflow_child_instance` binding
-/// must be stripped when replay checks `c.inputs == *inputs`).
+/// Round 5 Item #13: Single-node `Class::Subflow` with `retry: {attempts: 1}` MUST NOT latch
+/// terminal upon claiming the last allowed attempt, AND a second `claim()` during the live lease
+/// MUST refuse with `already_claimed` without spawning a second child!
 #[test]
 fn d13_single_attempt_standalone_subflow_does_not_prematurely_exhaust() {
     let (tmp, mut ledger) = make_ledger();
@@ -852,6 +880,14 @@ nodes:
     let fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
     let c_sub = kernel::claim(&mut ledger, &owner, &fi, "run_child").unwrap();
     let child_id = maestro_flow::InstanceId::new(c_sub.inputs.get("__subflow_child_instance").unwrap()).unwrap();
+
+    // A second claim during the live lease MUST refuse with `already_claimed` and NOT spawn a second child!
+    let dup_err = kernel::claim(&mut ledger, &owner, &fi, "run_child")
+        .expect_err("duplicate claim on live standalone subflow MUST be refused");
+    assert_eq!(dup_err.code(), "already_claimed");
+    let parent_log_mid = ledger.lock_instance(&fi).unwrap().log(&fi).unwrap();
+    let started_children = parent_log_mid.events.iter().filter(|e| e.kind == "SubflowStarted").count();
+    assert_eq!(started_children, 1, "duplicate claim must not spawn a second child");
 
     // Replay MUST still see `run_child` as Ready (NOT Exhausted/Failed) while child is running!
     let reader = maestro_flow::Reader::new(&tmp.path().join("flows"), Options::default()).unwrap();

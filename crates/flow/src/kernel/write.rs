@@ -781,8 +781,38 @@ pub fn claim_as(
         return Err(Refusal::RoutingViolated { node: node.to_string(), detail }.into());
     }
 
-    // Wire `Class::Subflow` directly into normal kernel `claim_as` (Spec §D1 Wave 0 D1 + Item #13):
-    // spawn (or idempotently resume) the deterministic child at retry_attempt under canonical pair lock!
+    // Item #13: For non-Map nodes (including standalone `Class::Subflow`), refuse a duplicate live
+    // claim BEFORE touching/spawning any child, stripping internal `__map_*`/`__subflow_*` keys
+    // when comparing stored claim inputs against scheduler inputs!
+    if !matches!(&n.class, Class::Map { .. }) {
+        let pre_claims = Claims::fold(&log)?;
+        if let Some(p) = pre_claims.latest_of(&(node.to_string(), enabled.iteration.clone())) {
+            let prior_inputs_clean: BTreeMap<String, String> = p
+                .inputs
+                .iter()
+                .filter(|(k, _)| !k.starts_with("__map_") && !k.starts_with("__subflow_"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !p.spent && now < p.lease_until && prior_inputs_clean == enabled.inputs {
+                return Err(
+                    Refusal::AlreadyClaimed { node: node.to_string(), lease_until: p.lease_until.to_string() }.into()
+                );
+            }
+        }
+    }
+
+    let ancestor_id = started.parent_ref.as_ref().and_then(|pref| InstanceId::new(&pref.parent_instance).ok());
+    let lock_with_ancestor = |child: &InstanceId| -> Result<WriteGuard<'_>, KernelError> {
+        let g = match ancestor_id.as_ref() {
+            Some(anc) => ledger.lock_instances(&[anc, instance, child])?,
+            None => ledger.lock_instance_pair(instance, child)?,
+        };
+        Ok(g)
+    };
+
+    // Wire `Class::Subflow` directly into normal kernel `claim_as` (Spec §D1 Wave 0 D1 + Item #13 +
+    // Round 4 nested fencing): hold `(ancestor?, instance, child)` atomically and re-verify
+    // ancestor fence before spawning child!
     let mut subflow_child_meta: Option<String> = None;
     if matches!(&n.class, Class::Subflow { .. }) {
         let caller_owner = owner(session)?;
@@ -798,7 +828,9 @@ pub fn claim_as(
                     detail: e.to_string(),
                 })?;
         drop(guard);
-        guard = ledger.lock_instance_pair(instance, &target_child)?;
+        guard = lock_with_ancestor(&target_child)?;
+        let post_log = guard.log(instance)?;
+        check_child_fence_in_guard(&guard, &post_log, &started, session, None, false)?;
         let (cid, _epoch) = super::subflow::claim_subflow(
             &mut guard,
             instance,
@@ -817,9 +849,10 @@ pub fn claim_as(
     }
 
     // Wire `Class::Map` directly into normal kernel `claim_as`: expand `over:` on first claim,
-    // reap expired/cancelled in-flight items, adopt Crash-Point-B orphans (in_flight with no
-    // parent Claimed), pick the next eligible item in preserved `item_order` using indexed MapState,
-    // acquire canonical min->max (parent, child) pair lock with TOCTOU re-verification, and bind!
+    // reap expired/cancelled in-flight items under `(ancestor?, instance, child)` with fence
+    // re-verification, adopt Crash-Point-B orphans (after FailFast check), pick the next eligible
+    // item in preserved `item_order`, acquire `(ancestor?, instance, child)` with TOCTOU + fence
+    // re-verification, and bind!
     let mut map_claim_meta: Option<(String, String)> = None;
     if let Class::Map { over, item_key: item_key_expr, item_retry_max, on_item_failure, ready_when, .. } = &n.class {
         let caller_owner = owner(session)?;
@@ -846,8 +879,8 @@ pub fn claim_as(
                 detail: e.to_string(),
             })?;
         }
-        // D1 + Finding #3: Reap any in-flight map items whose parent claim lease or cancel_at has
-        // expired at `now` (checking finished children first so succeeded work is never discarded!).
+        // D1 + Finding #3 + Round 4 nested fencing: Reap expired/cancelled in-flight items while
+        // holding `(ancestor?, instance, child)` atomically and re-verifying ancestor fence!
         {
             let pre_log = guard.log(instance)?;
             let pre_claims = Claims::fold(&pre_log)?;
@@ -871,7 +904,9 @@ pub fn claim_as(
             for (ik, cid_str, reason) in expired_items {
                 if let Ok(cid) = InstanceId::new(&cid_str) {
                     drop(guard);
-                    let mut pair_guard = ledger.lock_instance_pair(instance, &cid)?;
+                    let mut pair_guard = lock_with_ancestor(&cid)?;
+                    let pair_log = pair_guard.log(instance)?;
+                    check_child_fence_in_guard(&pair_guard, &pair_log, &started, session, None, false)?;
                     let _ = super::subflow::reap_expired_map_item(
                         &mut pair_guard,
                         instance,
@@ -885,6 +920,8 @@ pub fn claim_as(
                     );
                     drop(pair_guard);
                     guard = lock_instance_or_parent(ledger, instance)?;
+                    let post_reap_fence_log = guard.log(instance)?;
+                    check_child_fence_in_guard(&guard, &post_reap_fence_log, &started, session, None, false)?;
                 }
             }
         }
@@ -1035,11 +1072,13 @@ pub fn claim_as(
                 return Err(Refusal::NotEnabled { node: node.to_string(), state: "waiting".to_string() }.into());
             };
 
-            // D12 + Round 2 Item #4: Re-acquire canonical min->max pair lock and RE-VERIFY item
-            // state, FailFast exhaustion, and failed_unquiesced before calling `claim_map_item`!
+            // D12 + Round 2 Item #4 + Round 4 nested fencing: Re-acquire `(ancestor?, instance,
+            // target_child)` atomically and RE-VERIFY ancestor fence, item state, FailFast
+            // exhaustion, and failed_unquiesced before calling `claim_map_item`!
             drop(guard);
-            guard = ledger.lock_instance_pair(instance, &target_child)?;
+            guard = lock_with_ancestor(&target_child)?;
             let post_log = guard.log(instance)?;
+            check_child_fence_in_guard(&guard, &post_log, &started, session, None, false)?;
             let post_st = fold_map_state(&post_log, node, &enabled.iteration);
             if matches!(on_item_failure, super::ir::OnItemFailure::FailFast)
                 && post_st.items.keys().any(|ik| {
@@ -1107,11 +1146,18 @@ pub fn claim_as(
     let prior = claims.latest_of(&(node.to_string(), enabled.iteration.clone()));
     if map_claim_meta.is_none()
         && let Some(p) = prior
-        && !p.spent
-        && now < p.lease_until
-        && p.inputs == enabled.inputs
     {
-        return Err(Refusal::AlreadyClaimed { node: node.to_string(), lease_until: p.lease_until.to_string() }.into());
+        let prior_inputs_clean: BTreeMap<String, String> = p
+            .inputs
+            .iter()
+            .filter(|(k, _)| !k.starts_with("__map_") && !k.starts_with("__subflow_"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !p.spent && now < p.lease_until && prior_inputs_clean == enabled.inputs {
+            return Err(
+                Refusal::AlreadyClaimed { node: node.to_string(), lease_until: p.lease_until.to_string() }.into()
+            );
+        }
     }
     let last = prior.map_or(0, |p| p.attempt);
     let attempt = last.checked_add(1).ok_or_else(|| Refusal::AttemptOverflow { node: node.to_string() })?;

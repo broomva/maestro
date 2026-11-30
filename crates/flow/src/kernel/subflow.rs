@@ -168,6 +168,9 @@ fn parent_is_retired(log: &Log) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct MapRuntimeState {
     pub latest_epoch: Option<u64>,
+    /// Upstream input digests recorded on the latest `MapExpanded` event (Additional #4: prevents
+    /// certifying stale expansion results under newer upstream input digests).
+    pub expanded_inputs: BTreeMap<String, String>,
     pub items: BTreeMap<String, MapItemSpec>,
     /// Evaluated `MapExpanded` item keys in preserved `over:` array order (Item #6).
     pub item_order: Vec<String>,
@@ -200,6 +203,7 @@ pub fn fold_map_state(log: &Log, node: &str, iteration: &Iteration) -> MapRuntim
                     && &m.iteration == iteration
                 {
                     st.latest_epoch = Some(m.map_epoch);
+                    st.expanded_inputs = m.inputs;
                     st.items.clear();
                     st.item_order.clear();
                     for item in m.items {
@@ -2224,6 +2228,9 @@ pub(crate) fn maybe_settle_map_aggregate(
         return Err(SubflowError::WrongClass(node.to_string()));
     };
     let updated = fold_map_state(&updated_log, node, &iteration);
+    if updated.expanded_inputs != inputs {
+        return Ok(false);
+    }
     if !updated.superseded_unquiesced.is_empty()
         || !updated.failed_unquiesced.is_empty()
         || !updated.in_flight.is_empty()
