@@ -9,8 +9,10 @@
 //! `requires_owner_approval: true` (never rejecting before `ir_hash` exists) so the owner can
 //! inspect and approve the exact `(source_digest, ir_hash, base_sha)` tuple.
 
-use super::events::canonicalize_json;
-use super::ir::{self, Class, IR_VERSION, Ir, Launch, MAX_SPAWN, Need, Node, RouteRef, Tier, content_hash, validate};
+use super::events::canonical_json_bytes;
+use super::ir::{
+    self, Class, IR_VERSION, Ir, Launch, MAX_SPAWN, Need, Node, RouteRef, Tier, WriteScope, content_hash, validate,
+};
 use super::writeset::{normalize_pattern, patterns_intersect};
 use crate::log::line_hash;
 use serde::{Deserialize, Serialize};
@@ -26,8 +28,13 @@ pub const MAX_DECOMPOSITION_DEPTH: u32 = 2;
 /// Default maximum USD budget that may be auto-authorized without explicit owner approval.
 pub const DEFAULT_AUTO_APPROVE_USD: f64 = 25.0;
 
+/// Reserved prefix for synthetic kernel-lowered nodes (e.g. `__review__<task_id>`).
+/// User task and contract IDs may never start with this prefix (P1 #3).
+pub const SYNTHETIC_NODE_PREFIX: &str = "__";
+
 /// Top-level `ExecutionGraph@1` document emitted by an Architect (`T3`) node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionGraph {
     pub schema: String,
     pub intent: Intent,
@@ -42,6 +49,7 @@ pub struct ExecutionGraph {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Intent {
     pub initiative_id: String,
     pub objective: String,
@@ -70,6 +78,7 @@ pub enum Regime {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OwnerApprovalMeta {
     pub summary: String,
     #[serde(default)]
@@ -79,6 +88,7 @@ pub struct OwnerApprovalMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Contract {
     pub id: String,
     pub kind: String,
@@ -87,6 +97,7 @@ pub struct Contract {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Task {
     pub id: String,
     pub kind: TaskKind,
@@ -151,6 +162,7 @@ pub enum ReversibilityClass {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Dependency {
     #[serde(rename = "ref")]
     pub target: String,
@@ -163,12 +175,14 @@ fn default_dep_kind() -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TokenLimits {
     pub input: u64,
     pub output: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EscalationPolicy {
     #[serde(default)]
     pub ladder: Vec<String>,
@@ -181,6 +195,7 @@ fn default_one() -> u32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Decomposition {
     #[serde(default)]
     pub allowed: bool,
@@ -191,6 +206,7 @@ pub struct Decomposition {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerificationGate {
     pub id: String,
     pub applies_to: TaskKind,
@@ -201,6 +217,7 @@ pub struct VerificationGate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CrossReviewGate {
     pub required: bool,
     pub routing: String,
@@ -214,6 +231,7 @@ fn default_min_score() -> u32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MergeUnit {
     pub id: String,
     pub strategy: String,
@@ -225,6 +243,7 @@ pub struct MergeUnit {
 
 /// Parent-pinned policy evaluated by `Class::Compile` and `maestro flow compile-graph`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompilePolicy {
     /// Maximum USD cap eligible for automatic authorization (`> cap` sets `requires_owner_approval = true`).
     #[serde(default = "default_auto_approve_usd")]
@@ -235,6 +254,9 @@ pub struct CompilePolicy {
     /// Explicitly allowlisted effect identifiers (empty by default: unlisted effects are rejected).
     #[serde(default)]
     pub allowed_effects: Vec<String>,
+    /// Allowlisted direct-exec oracle binaries eligible for auto-approval without shell interpretation.
+    #[serde(default = "default_allowed_oracle_bins")]
+    pub allowed_oracle_bins: Vec<String>,
     /// Governance-class path prefixes requiring `requires_owner_approval = true` and `tier >= T2`.
     #[serde(default = "default_governance_prefixes")]
     pub governance_paths: Vec<String>,
@@ -244,6 +266,23 @@ pub struct CompilePolicy {
     /// Hard spawn ceiling (capped at [`MAX_SPAWN`]).
     #[serde(default = "default_max_spawn")]
     pub max_spawn: usize,
+}
+
+fn default_allowed_oracle_bins() -> Vec<String> {
+    vec![
+        "cargo".into(),
+        "bun".into(),
+        "npm".into(),
+        "npx".into(),
+        "pytest".into(),
+        "python3".into(),
+        "git".into(),
+        "make".into(),
+        "go".into(),
+        "just".into(),
+        "true".into(),
+        "/usr/bin/true".into(),
+    ]
 }
 
 fn default_auto_approve_usd() -> f64 {
@@ -284,6 +323,7 @@ impl Default for CompilePolicy {
             auto_approve_usd: default_auto_approve_usd(),
             must_dominate: default_must_dominate(),
             allowed_effects: Vec::new(),
+            allowed_oracle_bins: default_allowed_oracle_bins(),
             governance_paths: default_governance_prefixes(),
             security_kernel_paths: default_kernel_security_prefixes(),
             max_spawn: default_max_spawn(),
@@ -366,11 +406,63 @@ impl GraphCompileError {
     }
 }
 
-/// Computes the deterministic RFC 8785-compatible canonical JSON SHA-256 digest of `value`.
+/// Computes the deterministic RFC 8785 JCS canonical JSON SHA-256 digest of `value`.
 pub fn canonical_digest(value: &Value) -> Result<String, GraphCompileError> {
-    let canon = canonicalize_json(value);
-    let bytes = serde_json::to_vec(&canon).map_err(|e| GraphCompileError::Invalid { detail: e.to_string() })?;
+    let bytes = canonical_json_bytes(value).map_err(|detail| GraphCompileError::Invalid { detail })?;
     Ok(line_hash(&bytes))
+}
+
+/// Parses an oracle command into direct argv tokens if and only if it contains zero shell
+/// metacharacters and its binary is explicitly allowlisted in `allowed_bins` (P0 #1).
+/// Returns `Err(reason)` if shell interpretation or a non-allowlisted binary is required.
+pub fn parse_safe_oracle_argv(oracle: &str, allowed_bins: &[String]) -> Result<Vec<String>, String> {
+    let trimmed = oracle.trim();
+    if trimmed.is_empty() {
+        return Err("empty oracle".into());
+    }
+    const SHELL_META: &[char] = &[';', '|', '&', '$', '`', '>', '<', '\n', '\r', '(', ')', '{', '}', '\\', '*', '?'];
+    if let Some(ch) = trimmed.chars().find(|c| SHELL_META.contains(c)) {
+        return Err(format!("oracle contains shell metacharacter {ch:?}"));
+    }
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in trimmed.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+            }
+            None if ch.is_ascii_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if quote.is_some() {
+        return Err("unclosed quote in oracle".into());
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    if tokens.is_empty() {
+        return Err("empty oracle argv".into());
+    }
+    let bin = tokens[0].as_str();
+    let base = std::path::Path::new(bin).file_name().and_then(|s| s.to_str()).unwrap_or(bin);
+    if matches!(base, "sh" | "bash" | "zsh" | "dash" | "fish" | "eval" | "curl" | "wget" | "rm") {
+        return Err(format!("forbidden shell or network binary {bin:?}"));
+    }
+    let allowed = allowed_bins.iter().any(|a| a == bin || a == base);
+    if !allowed {
+        return Err(format!("binary {bin:?} is not in policy.allowed_oracle_bins"));
+    }
+    Ok(tokens)
 }
 
 fn normalize_path(raw: &str) -> Result<String, String> {
@@ -386,10 +478,29 @@ fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     path == norm_pref || path.starts_with(&format!("{norm_pref}/")) || patterns_overlap(path, prefix)
 }
 
+/// Validates and compiles a raw JSON/YAML `Value` into a [`CompiledGraph`], computing
+/// `source_digest` directly from the raw source document before struct deserialization (P1 #5).
+pub fn compile_execution_graph_value(raw: &Value, policy: &CompilePolicy) -> Result<CompiledGraph, GraphCompileError> {
+    let source_digest = canonical_digest(raw)?;
+    let graph: ExecutionGraph =
+        serde_json::from_value(raw.clone()).map_err(|e| GraphCompileError::Invalid { detail: e.to_string() })?;
+    compile_execution_graph_with_digest(&graph, policy, source_digest)
+}
+
 /// Validates `graph` against `policy` and lowers it deterministically to a validated IR v11 [`Ir`].
 pub fn compile_execution_graph(
     graph: &ExecutionGraph,
     policy: &CompilePolicy,
+) -> Result<CompiledGraph, GraphCompileError> {
+    let source_val = serde_json::to_value(graph).map_err(|e| GraphCompileError::Invalid { detail: e.to_string() })?;
+    let source_digest = canonical_digest(&source_val)?;
+    compile_execution_graph_with_digest(graph, policy, source_digest)
+}
+
+fn compile_execution_graph_with_digest(
+    graph: &ExecutionGraph,
+    policy: &CompilePolicy,
+    source_digest: String,
 ) -> Result<CompiledGraph, GraphCompileError> {
     if graph.schema != EXECUTION_GRAPH_SCHEMA {
         return Err(GraphCompileError::InvalidSchema { schema: graph.schema.clone() });
@@ -408,10 +519,14 @@ pub fn compile_execution_graph(
     if graph.tasks.is_empty() && graph.contracts.is_empty() {
         return Err(GraphCompileError::Invalid { detail: "execution graph has no contracts or tasks".into() });
     }
+    // Fail-closed validation of policy.must_dominate rule names (P1 #4).
+    for rule in &policy.must_dominate {
+        if rule != "cross_review" {
+            return Err(GraphCompileError::Invalid { detail: format!("unknown policy.must_dominate rule {rule:?}") });
+        }
+    }
 
-    // 1. Canonical source_digest & policy_hash.
-    let source_val = serde_json::to_value(graph).map_err(|e| GraphCompileError::Invalid { detail: e.to_string() })?;
-    let source_digest = canonical_digest(&source_val)?;
+    // 1. Canonical policy_hash (source_digest was computed over the raw input document).
     let policy_val = serde_json::to_value(policy).map_err(|e| GraphCompileError::Invalid { detail: e.to_string() })?;
     let policy_hash = canonical_digest(&policy_val)?;
 
@@ -422,7 +537,10 @@ pub fn compile_execution_graph(
     let mut contract_norm_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for c in &graph.contracts {
-        if c.id.trim().is_empty() || super::write::is_internal_claim_key(&c.id) {
+        if c.id.trim().is_empty()
+            || c.id.starts_with(SYNTHETIC_NODE_PREFIX)
+            || super::write::is_internal_claim_key(&c.id)
+        {
             return Err(GraphCompileError::Invalid { detail: format!("invalid contract id {:?}", c.id) });
         }
         if !all_ids.insert(c.id.clone()) {
@@ -456,7 +574,10 @@ pub fn compile_execution_graph(
     }
 
     for t in &graph.tasks {
-        if t.id.trim().is_empty() || super::write::is_internal_claim_key(&t.id) {
+        if t.id.trim().is_empty()
+            || t.id.starts_with(SYNTHETIC_NODE_PREFIX)
+            || super::write::is_internal_claim_key(&t.id)
+        {
             return Err(GraphCompileError::Invalid { detail: format!("invalid task id {:?}", t.id) });
         }
         if !all_ids.insert(t.id.clone()) {
@@ -466,6 +587,11 @@ pub fn compile_execution_graph(
             && t.oracle.trim().is_empty()
         {
             return Err(GraphCompileError::MissingOracle { context: format!("task {}", t.id) });
+        }
+        if matches!(t.kind, TaskKind::Explore) && t.oracle.trim().is_empty() && t.holdout_oracle_ref.is_none() {
+            return Err(GraphCompileError::MissingOracle {
+                context: format!("explore task {} (requires oracle or holdout_oracle_ref)", t.id),
+            });
         }
         let mut ws = Vec::with_capacity(t.write_set.len());
         for p in &t.write_set {
@@ -685,9 +811,28 @@ pub fn compile_execution_graph(
         ));
     }
 
+    // Check every contract oracle against policy.allowed_oracle_bins (no raw shell without owner approval).
+    let mut contract_argvs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for c in &graph.contracts {
+        match parse_safe_oracle_argv(&c.oracle, &policy.allowed_oracle_bins) {
+            Ok(argv) => {
+                contract_argvs.insert(c.id.clone(), argv);
+            }
+            Err(why) => {
+                approval_reasons.push(format!("contract {} oracle requires owner approval ({why})", c.id));
+                contract_argvs.insert(c.id.clone(), vec!["sh".into(), "-c".into(), c.oracle.clone()]);
+            }
+        }
+    }
+
     let spawn_cap = policy.max_spawn.min(MAX_SPAWN);
     let mut estimated_spawn_count: usize = graph.contracts.len();
     let mut has_implement_task = false;
+    let cross_review_implement = graph.verification_gates.iter().find(|g| {
+        matches!(g.applies_to, TaskKind::Implement) && g.stage1_cross_review.as_ref().is_some_and(|cr| cr.required)
+    });
+    let mut task_argvs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut effect_argvs: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for t in &graph.tasks {
         if matches!(t.kind, TaskKind::Implement) {
@@ -712,8 +857,34 @@ pub fn compile_execution_graph(
         if touches_governance {
             approval_reasons.push(format!("task {} writes governance path", t.id));
         }
+        // Validate oracle command against safe direct-argv allowlist; any shell syntax or
+        // non-allowlisted binary forces requires_owner_approval = true (P0 #1).
+        if !t.oracle.trim().is_empty() {
+            match parse_safe_oracle_argv(&t.oracle, &policy.allowed_oracle_bins) {
+                Ok(argv) => {
+                    task_argvs.insert(t.id.clone(), argv);
+                }
+                Err(why) => {
+                    approval_reasons.push(format!("task {} oracle requires owner approval ({why})", t.id));
+                    task_argvs.insert(t.id.clone(), vec!["sh".into(), "-c".into(), t.oracle.clone()]);
+                }
+            }
+        }
+        if matches!(t.kind, TaskKind::Effect) {
+            let eff = t.effect.as_deref().unwrap_or("");
+            match parse_safe_oracle_argv(eff, &policy.allowed_oracle_bins) {
+                Ok(argv) => {
+                    effect_argvs.insert(t.id.clone(), argv);
+                }
+                Err(why) => {
+                    approval_reasons.push(format!("effect task {} requires owner approval ({why})", t.id));
+                    effect_argvs.insert(t.id.clone(), vec!["sh".into(), "-c".into(), eff.to_string()]);
+                }
+            }
+        }
 
-        // Fork-bomb check on recursive decomposition.
+        // Fork-bomb check on recursive decomposition (+1 for synthetic review node on implement tasks, P1 #15).
+        let review_extra = usize::from(matches!(t.kind, TaskKind::Implement) && cross_review_implement.is_some());
         let task_spawn = if let Some(dec) = &t.decomposition
             && dec.allowed
         {
@@ -737,9 +908,11 @@ pub fn compile_execution_graph(
                     });
                 }
             }
-            acc
+            acc.checked_add(review_extra).ok_or_else(|| GraphCompileError::ForkBombBound {
+                detail: format!("task {} spawn count overflows", t.id),
+            })?
         } else {
-            1
+            1usize + review_extra
         };
         estimated_spawn_count = estimated_spawn_count
             .checked_add(task_spawn)
@@ -753,10 +926,7 @@ pub fn compile_execution_graph(
 
     // Policy must_dominate check (e.g. cross_review for implement tasks at >= T3).
     if has_implement_task && policy.must_dominate.iter().any(|g| g == "cross_review") {
-        let implement_gate = graph.verification_gates.iter().find(|g| {
-            matches!(g.applies_to, TaskKind::Implement) && g.stage1_cross_review.as_ref().is_some_and(|cr| cr.required)
-        });
-        let Some(gate) = implement_gate else {
+        let Some(gate) = cross_review_implement else {
             return Err(GraphCompileError::MustDominateViolated { gate: "cross_review".into() });
         };
         if let Some(cr) = &gate.stage1_cross_review
@@ -785,7 +955,7 @@ pub fn compile_execution_graph(
     }
 
     // 8. Lower deterministically to a validated IR v11 `Ir`.
-    let ir = lower_to_ir(graph)?;
+    let ir = lower_to_ir(graph, &contract_argvs, &task_argvs, &effect_argvs, &task_write_sets, &task_read_sets)?;
     validate(&ir).map_err(|e| GraphCompileError::Invalid { detail: format!("lowered IR invalid: {e}") })?;
     let ir_hash = content_hash(&ir).map_err(|e| GraphCompileError::Invalid { detail: e.to_string() })?;
 
@@ -801,18 +971,43 @@ pub fn compile_execution_graph(
     })
 }
 
-fn lower_to_ir(graph: &ExecutionGraph) -> Result<Ir, GraphCompileError> {
+fn posture_name(p: Posture) -> &'static str {
+    match p {
+        Posture::ReadOnly => "read_only",
+        Posture::Execute => "execute",
+    }
+}
+
+fn lower_to_ir(
+    graph: &ExecutionGraph,
+    contract_argvs: &BTreeMap<String, Vec<String>>,
+    task_argvs: &BTreeMap<String, Vec<String>>,
+    effect_argvs: &BTreeMap<String, Vec<String>>,
+    task_write_sets: &BTreeMap<String, Vec<String>>,
+    task_read_sets: &BTreeMap<String, Vec<String>>,
+) -> Result<Ir, GraphCompileError> {
     let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
     let cross_review_implement = graph.verification_gates.iter().find(|g| {
         matches!(g.applies_to, TaskKind::Implement) && g.stage1_cross_review.as_ref().is_some_and(|cr| cr.required)
     });
 
+    // Map every reviewed implement task -> its collision-free synthetic dominating review node ID (P1 #3, #4).
+    let mut reviewed_by: BTreeMap<String, String> = BTreeMap::new();
+    if cross_review_implement.is_some() {
+        for t in &graph.tasks {
+            if matches!(t.kind, TaskKind::Implement) {
+                reviewed_by.insert(t.id.clone(), format!("{}review__{}", SYNTHETIC_NODE_PREFIX, t.id));
+            }
+        }
+    }
+
     for c in &graph.contracts {
+        let verify = contract_argvs.get(&c.id).cloned().unwrap_or_else(|| vec!["/usr/bin/true".into()]);
         nodes.insert(
             c.id.clone(),
             Node {
                 class: Class::Work {
-                    verify: vec!["sh".into(), "-c".into(), c.oracle.clone()],
+                    verify,
                     launch: Launch { min_tier: Some(Tier::T3), ..Launch::default() },
                     wait: None,
                 },
@@ -821,32 +1016,78 @@ fn lower_to_ir(graph: &ExecutionGraph) -> Result<Ir, GraphCompileError> {
                 retry: Some(1),
                 cancel_after: None,
                 snapshot: None,
+                write_scope: Some(WriteScope {
+                    write_set: c.paths.clone(),
+                    read_set: Vec::new(),
+                    posture: "execute".into(),
+                    max_deleted_files: None,
+                    base_sha: Some(graph.intent.base_sha.clone()),
+                }),
+                min_review_score: None,
+                max_turn_tokens: None,
+                holdout_oracle_ref: None,
             },
         );
     }
 
     for t in &graph.tasks {
-        let needs: Vec<Need> = t.depends_on.iter().map(|d| Need::Node { node: d.target.clone() }).collect();
-        let verify_cmd = if t.oracle.trim().is_empty() {
-            vec!["/usr/bin/true".into()]
-        } else {
-            vec!["sh".into(), "-c".into(), t.oracle.clone()]
-        };
+        // Rewrite dependencies on reviewed implement tasks to depend on their dominating
+        // `__review__<id>` gate so no downstream task can bypass cross-review (P1 #4).
+        let mut needs: Vec<Need> = Vec::with_capacity(t.depends_on.len());
+        for d in &t.depends_on {
+            let target_id = reviewed_by.get(&d.target).cloned().unwrap_or_else(|| d.target.clone());
+            let need = Need::Node { node: target_id };
+            if !needs.contains(&need) {
+                needs.push(need);
+            }
+        }
         let mut launch = Launch { min_tier: Some(t.tier), ..Launch::default() };
         launch.routing.insert("tier".into(), format!("at_least({})", t.tier.as_str()));
-        let class = Class::Work { verify: verify_cmd, launch, wait: None };
+        let class = if matches!(t.kind, TaskKind::Effect) {
+            let run = effect_argvs.get(&t.id).cloned().ok_or_else(|| GraphCompileError::Invalid {
+                detail: format!("effect task {} missing run argv", t.id),
+            })?;
+            Class::Effect {
+                run,
+                preconditions: Vec::new(),
+                reconcile: vec!["/usr/bin/true".into()],
+                launch,
+                wait: None,
+            }
+        } else {
+            let verify_cmd = task_argvs.get(&t.id).cloned().unwrap_or_else(|| vec!["/usr/bin/true".into()]);
+            Class::Work { verify: verify_cmd, launch, wait: None }
+        };
         let attempts = t.escalation_policy.as_ref().map_or(1, |e| e.max_attempts_per_tier.max(1));
+        let write_scope = Some(WriteScope {
+            write_set: task_write_sets.get(&t.id).cloned().unwrap_or_default(),
+            read_set: task_read_sets.get(&t.id).cloned().unwrap_or_default(),
+            posture: posture_name(t.posture).to_string(),
+            max_deleted_files: t.max_deleted_files,
+            base_sha: Some(graph.intent.base_sha.clone()),
+        });
+        let max_turn_tokens = t.max_turn_tokens.as_ref().map(|tl| tl.input.saturating_add(tl.output));
         nodes.insert(
             t.id.clone(),
-            Node { class, needs, switch: None, retry: Some(attempts), cancel_after: t.timeout_secs, snapshot: None },
+            Node {
+                class,
+                needs,
+                switch: None,
+                retry: Some(attempts),
+                cancel_after: t.timeout_secs,
+                snapshot: None,
+                write_scope,
+                min_review_score: None,
+                max_turn_tokens,
+                holdout_oracle_ref: t.holdout_oracle_ref.clone(),
+            },
         );
 
         // Attach dominating Stage-1 cross-review node for implement tasks when required.
-        if matches!(t.kind, TaskKind::Implement)
+        if let Some(review_id) = reviewed_by.get(&t.id)
             && let Some(gate) = cross_review_implement
             && let Some(cr) = &gate.stage1_cross_review
         {
-            let review_id = format!("{}_review", t.id);
             let mut rlaunch = Launch {
                 min_tier: Some(cr.min_tier),
                 different_from: vec![RouteRef::Node { node: t.id.clone() }],
@@ -855,7 +1096,7 @@ fn lower_to_ir(graph: &ExecutionGraph) -> Result<Ir, GraphCompileError> {
             rlaunch.routing.insert("provider".into(), format!("different_from({})", t.id));
             rlaunch.routing.insert("tier".into(), format!("at_least({})", cr.min_tier.as_str()));
             nodes.insert(
-                review_id,
+                review_id.clone(),
                 Node {
                     class: Class::Work { verify: vec!["/usr/bin/true".into()], launch: rlaunch, wait: None },
                     needs: vec![Need::Node { node: t.id.clone() }],
@@ -863,6 +1104,16 @@ fn lower_to_ir(graph: &ExecutionGraph) -> Result<Ir, GraphCompileError> {
                     retry: Some(1),
                     cancel_after: None,
                     snapshot: None,
+                    write_scope: Some(WriteScope {
+                        write_set: Vec::new(),
+                        read_set: task_write_sets.get(&t.id).cloned().unwrap_or_default(),
+                        posture: "read_only".into(),
+                        max_deleted_files: Some(0),
+                        base_sha: Some(graph.intent.base_sha.clone()),
+                    }),
+                    min_review_score: Some(f64::from(cr.min_score)),
+                    max_turn_tokens: None,
+                    holdout_oracle_ref: None,
                 },
             );
         }
@@ -890,6 +1141,15 @@ fn sanitize_flow_name(raw: &str) -> String {
     let s: String =
         raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
     if s.is_empty() { "swarm".to_string() } else { s }
+}
+
+/// Parses either JSON or YAML text into a raw [`Value`] so `source_digest` is computed from the
+/// exact source document prior to typed deserialization (P1 #5).
+pub fn parse_execution_graph_value(raw: &str) -> Result<Value, GraphCompileError> {
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        return Ok(v);
+    }
+    serde_yaml::from_str::<Value>(raw).map_err(|e| GraphCompileError::Invalid { detail: e.to_string() })
 }
 
 /// Parses either JSON or YAML text into an [`ExecutionGraph`].

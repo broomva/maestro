@@ -63,7 +63,7 @@ const CLASS_FIELDS: &[(ClassDef, &[&str])] = &[
             "with",
         ],
     ),
-    (ClassDef::Compile, &["from", "policy"]),
+    (ClassDef::Compile, &["from", "policy", "performer", "skill", "routing"]),
 ];
 
 fn unique<'a>(kind: &'static str, ids: impl IntoIterator<Item = &'a str>) -> Result<(), CompileError> {
@@ -562,7 +562,19 @@ fn build_node(
             subflow_ir_hash,
             with: n.with.unwrap_or_default(),
         },
-        ClassDef::Compile => Class::Compile { from: n.from.unwrap_or_default(), policy: n.policy },
+        ClassDef::Compile => {
+            let compile_launch = if launch.performer.is_some()
+                || launch.skill.is_some()
+                || !launch.routing.is_empty()
+                || !launch.different_from.is_empty()
+                || launch.min_tier.is_some()
+            {
+                Some(launch)
+            } else {
+                None
+            };
+            Class::Compile { from: n.from.unwrap_or_default(), policy: n.policy, launch: compile_launch }
+        }
     };
     let mut parsed_needs = Vec::new();
     for entry in &n.needs {
@@ -605,6 +617,10 @@ fn build_node(
         retry: n.retry.map(|r| r.attempts),
         cancel_after: n.cancel.map(|c| seconds(&format!("node {id} cancel.after"), &c.after)).transpose()?,
         snapshot,
+        write_scope: None,
+        min_review_score: None,
+        max_turn_tokens: None,
+        holdout_oracle_ref: None,
     })
 }
 

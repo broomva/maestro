@@ -182,7 +182,7 @@ pub fn shape(ir: &Ir) -> view::Shape {
                     facts.push(("item key".into(), item_key.clone()));
                     facts.push(("max items".into(), max_items.to_string()));
                 }
-                Class::Compile { from, policy } => {
+                Class::Compile { from, policy, .. } => {
                     facts.push(("from".into(), from.clone()));
                     if let Some(p) = policy {
                         facts.push(("policy".into(), p.clone()));
@@ -273,6 +273,9 @@ fn unmet(r: &Reason) -> String {
             None => "No exit status recorded".into(),
         },
         Reason::AttemptsExhausted { attempts } => format!("All {attempts} attempts ended without a receipt"),
+        Reason::SettledUnreachable { node, required, max_reachable } => {
+            format!("Map {node} settled threshold unreachable ({max_reachable} < {required})")
+        }
         Reason::Unfiled { .. } => "Its ask is not filed yet".into(),
         Reason::Owner { ask_id, ledger, .. } => format!("Waits on ask {ask_id} in {ledger}"),
         Reason::AnswerWaitingToLand { ask_id, ledger, .. } => format!("Waits on ask {ask_id} in {ledger}"),

@@ -46,6 +46,8 @@ fn the_flow_tools_are_the_kernel_verbs_alone() {
             ("maestro_flow_ask", Authority::AgentWrite),
             ("maestro_flow_propose_adoption", Authority::AgentWrite),
             ("maestro_flow_propose_retirement", Authority::AgentWrite),
+            ("maestro_flow_authorize_graph", Authority::AgentWrite),
+            ("maestro_flow_ack_dead_letter", Authority::AgentWrite),
         ]
     );
     let s = store();

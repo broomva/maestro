@@ -13,9 +13,13 @@ use crate::ids::InstanceId;
 use crate::ledger::{Appended, Ledger};
 use crate::log::{Log, NewEvent};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Maximum revoked/expired lease tombstones retained by [`LocalLeaseBroker`] before FIFO eviction,
+/// preventing unbounded memory growth while preserving stale-lease `LeaseRevoked` reporting.
+const MAX_REVOKED_TOMBSTONES: usize = 1024;
 
 /// Compare-and-swap append-only log store abstraction (Wave 1 P4).
 ///
@@ -36,42 +40,72 @@ pub trait LogStore: Send + Sync {
 }
 
 /// Local filesystem JSONL + per-instance `flock` implementation of [`LogStore`].
+/// Uses a `RwLock<Ledger>` plus per-instance locks so operations on distinct instances execute
+/// concurrently without serializing on a single global mutex (P2 #24).
 pub struct FsLogStore {
-    ledger: Mutex<Ledger>,
+    ledger: RwLock<Ledger>,
+    instance_locks: Mutex<HashMap<InstanceId, Arc<Mutex<()>>>>,
 }
 
 impl FsLogStore {
     pub fn new(ledger: Ledger) -> Self {
-        Self { ledger: Mutex::new(ledger) }
+        Self { ledger: RwLock::new(ledger), instance_locks: Mutex::new(HashMap::new()) }
     }
 
     pub fn into_inner(self) -> Result<Ledger> {
-        self.ledger.into_inner().map_err(|_| FlowError::LedgerDamaged { detail: "FsLogStore mutex poisoned".into() })
+        self.ledger.into_inner().map_err(|_| FlowError::LedgerDamaged { detail: "FsLogStore rwlock poisoned".into() })
+    }
+
+    fn instance_mutex(&self, id: &InstanceId) -> Result<Arc<Mutex<()>>> {
+        let mut map = self
+            .instance_locks
+            .lock()
+            .map_err(|_| FlowError::LedgerDamaged { detail: "FsLogStore lock map poisoned".into() })?;
+        Ok(Arc::clone(map.entry(id.clone()).or_insert_with(|| Arc::new(Mutex::new(())))))
     }
 }
 
 impl LogStore for FsLogStore {
     fn append_cas(&self, id: &InstanceId, expected_seq: u64, event: NewEvent) -> Result<Appended> {
-        let guard = self.ledger.lock().map_err(|_| FlowError::LedgerDamaged { detail: "mutex poisoned".into() })?;
+        let inst_lock = self.instance_mutex(id)?;
+        let _inst_guard = inst_lock
+            .lock()
+            .map_err(|_| FlowError::LedgerDamaged { detail: "FsLogStore instance mutex poisoned".into() })?;
+        let guard =
+            self.ledger.read().map_err(|_| FlowError::LedgerDamaged { detail: "FsLogStore rwlock poisoned".into() })?;
         let mut wg = guard.lock_instance(id)?;
         wg.append(id, expected_seq, event)
     }
 
     fn read_log(&self, id: &InstanceId) -> Result<Log> {
-        let guard = self.ledger.lock().map_err(|_| FlowError::LedgerDamaged { detail: "mutex poisoned".into() })?;
+        let inst_lock = self.instance_mutex(id)?;
+        let _inst_guard = inst_lock
+            .lock()
+            .map_err(|_| FlowError::LedgerDamaged { detail: "FsLogStore instance mutex poisoned".into() })?;
+        let guard =
+            self.ledger.read().map_err(|_| FlowError::LedgerDamaged { detail: "FsLogStore rwlock poisoned".into() })?;
         let wg = guard.lock_instance(id)?;
         wg.log(id)
     }
 
     fn list_instances(&self) -> Result<Vec<InstanceId>> {
-        let mut guard = self.ledger.lock().map_err(|_| FlowError::LedgerDamaged { detail: "mutex poisoned".into() })?;
+        let mut guard = self
+            .ledger
+            .write()
+            .map_err(|_| FlowError::LedgerDamaged { detail: "FsLogStore rwlock poisoned".into() })?;
         let wg = guard.lock()?;
         wg.instances()
     }
 
     fn retire(&self, id: &InstanceId) -> Result<()> {
-        let mut guard = self.ledger.lock().map_err(|_| FlowError::LedgerDamaged { detail: "mutex poisoned".into() })?;
+        let mut guard = self
+            .ledger
+            .write()
+            .map_err(|_| FlowError::LedgerDamaged { detail: "FsLogStore rwlock poisoned".into() })?;
         crate::operator::retire(&mut guard, id)?;
+        if let Ok(mut map) = self.instance_locks.lock() {
+            map.remove(id);
+        }
         Ok(())
     }
 }
@@ -138,6 +172,7 @@ struct LocalBrokerState {
     next_epoch: u64,
     next_id: u64,
     leases: BTreeMap<String, LeaseRecord>,
+    revoked_order: VecDeque<String>,
     now_override_ms: Option<u64>,
 }
 
@@ -164,6 +199,7 @@ impl LocalLeaseBroker {
                 next_epoch: 1,
                 next_id: 1,
                 leases: BTreeMap::new(),
+                revoked_order: VecDeque::new(),
                 now_override_ms: None,
             }),
         }
@@ -182,11 +218,31 @@ impl LocalLeaseBroker {
         })
     }
 
-    fn reap_expired(st: &mut LocalBrokerState, now: u64) {
-        for rec in st.leases.values_mut() {
-            if !rec.revoked && now >= rec.expires_at_unix_ms {
-                rec.revoked = true;
+    fn mark_revoked(st: &mut LocalBrokerState, lease_id: &str) {
+        if let Some(rec) = st.leases.get_mut(lease_id)
+            && !rec.revoked
+        {
+            rec.revoked = true;
+            st.revoked_order.push_back(lease_id.to_string());
+            while st.revoked_order.len() > MAX_REVOKED_TOMBSTONES {
+                if let Some(old_id) = st.revoked_order.pop_front()
+                    && st.leases.get(&old_id).is_some_and(|r| r.revoked)
+                {
+                    st.leases.remove(&old_id);
+                }
             }
+        }
+    }
+
+    fn reap_expired(st: &mut LocalBrokerState, now: u64) {
+        let expired: Vec<String> = st
+            .leases
+            .iter()
+            .filter(|(_, rec)| !rec.revoked && now >= rec.expires_at_unix_ms)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in expired {
+            Self::mark_revoked(st, &id);
         }
     }
 }
@@ -257,13 +313,13 @@ impl LeaseBroker for LocalLeaseBroker {
         let mut st = self.state.lock().map_err(|_| BrokerError::InvalidRequest { detail: "mutex poisoned".into() })?;
         let now = Self::current_ms(&st);
         Self::reap_expired(&mut st, now);
-        let Some(rec) = st.leases.get_mut(lease_id) else {
+        let Some(rec) = st.leases.get(lease_id) else {
             return Err(BrokerError::UnknownLease { lease_id: lease_id.to_string() });
         };
         if rec.revoked || rec.lease_epoch != lease_epoch {
             return Err(BrokerError::LeaseRevoked { lease_id: lease_id.to_string(), epoch: lease_epoch });
         }
-        rec.revoked = true;
+        Self::mark_revoked(&mut st, lease_id);
         Ok(())
     }
 

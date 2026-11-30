@@ -667,12 +667,21 @@ impl DirectRegistry {
             let Some(parent_session) = self.lookup(&pid)? else {
                 break;
             };
+            if parent_session.liveness == SessionLiveness::Closed {
+                return Err(unverified(format!(
+                    "direct session {} has closed intermediate ancestor {}",
+                    short_id(id),
+                    short_id(&pid)
+                )));
+            }
             cur_parent = parent_session.parent_id;
         }
         if !linked_to_owner {
             return Err(unverified(format!("direct session {} is not a child of the owner", short_id(id))));
         }
         let provider = session.harness.as_ref().map(|h| h.as_str().to_string());
+        let tier =
+            maestro_core::session::infer_tier(None, provider.as_deref(), session.harness.as_ref()).map(str::to_string);
         let mut verified = VerifiedSession::new(
             SessionRef { surface: Surface::Direct, environment: None, id: session.id },
             session.cwd,
@@ -683,6 +692,9 @@ impl DirectRegistry {
         .with_lineage(lineage);
         if let Some(p) = provider {
             verified = verified.with_provider(p);
+        }
+        if let Some(t) = tier {
+            verified = verified.with_tier(t);
         }
         if let Some(pgid) = session.pid.and_then(|pid| attribution::attest_worker_pgid(reader, pid)) {
             verified = verified.with_worker_pgid(pgid);
@@ -756,6 +768,9 @@ impl DirectRegistry {
         }
         let incarnation = format!("direct:{}:{}", session.cwd, hex_sha256(session.token.as_bytes()));
         let owner_marker = format!("direct-owner:{}", hex_sha256(session.token.as_bytes()));
+        let provider = session.harness.as_ref().map(|h| h.as_str().to_string());
+        let tier =
+            maestro_core::session::infer_tier(None, provider.as_deref(), session.harness.as_ref()).map(str::to_string);
         let mut verified = VerifiedSession::new(
             SessionRef { surface: Surface::Direct, environment: None, id: session.id },
             session.cwd,
@@ -765,6 +780,12 @@ impl DirectRegistry {
         )
         .with_incarnation(incarnation)
         .with_owner_marker(owner_marker);
+        if let Some(p) = provider {
+            verified = verified.with_provider(p);
+        }
+        if let Some(t) = tier {
+            verified = verified.with_tier(t);
+        }
         if let Some(pgid) = session.pid.and_then(|pid| attribution::attest_worker_pgid(reader, pid)) {
             verified = verified.with_worker_pgid(pgid);
         }

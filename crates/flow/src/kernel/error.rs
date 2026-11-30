@@ -267,6 +267,18 @@ pub enum Refusal {
     /// `Class::Compile` rejected an invalid `ExecutionGraph@1` (IR v11 P3).
     #[error("Compile node {node} rejected ExecutionGraph ({code}): {detail}.")]
     CompileFailed { node: String, code: &'static str, detail: String },
+    /// Completed node touched paths outside its lowered `write_scope` or exceeded `max_deleted_files` (IR v11 P3).
+    #[error("Node {node} violated its declared write scope: {detail}.")]
+    WriteScopeViolated { node: String, detail: String },
+    /// Live repository HEAD or flow `base_sha` drifted from the compiled graph's `base_sha` (IR v11 P3).
+    #[error("Compiled graph on node {node} drifted from base_sha (compiled {compiled}, actual {actual}).")]
+    BaseShaDrift { node: String, compiled: String, actual: String },
+    /// Synthetic cross-review node did not meet its `min_review_score` or `verdict == "APPROVE"` (IR v11 P3).
+    #[error("Review node {node} did not meet its review gate: {detail}.")]
+    ReviewGateFailed { node: String, detail: String },
+    /// No unacknowledged dead-lettered item matched `(node, item_key)` in the active epoch (IR v11 P1).
+    #[error("No unacknowledged dead-letter exists for map node {node} item {item_key}.")]
+    DeadLetterNotFound { node: String, item_key: String },
 }
 
 impl Refusal {
@@ -321,6 +333,10 @@ impl Refusal {
             Refusal::TierFloorViolated { .. } => "tier_floor_violated",
             Refusal::StaggerWaiting { .. } => "stagger_waiting",
             Refusal::CompileFailed { code, .. } => code,
+            Refusal::WriteScopeViolated { .. } => "write_scope_violated",
+            Refusal::BaseShaDrift { .. } => "base_sha_drift",
+            Refusal::ReviewGateFailed { .. } => "review_gate_failed",
+            Refusal::DeadLetterNotFound { .. } => "dead_letter_not_found",
         }
     }
 }

@@ -1256,10 +1256,10 @@ mutate $fk/replay.rs '                    out.dead = true;
 mutate $fk/replay.rs '                out.observed.extend(e.observed.iter().copied());
                 // A node' '                // A node'
 mutate $fk/replay.rs '                            out.observed.extend(e.observed.iter().copied());' ''
-mutate $fk/replay.rs '                        out.consumed.insert(r.as_str(), judged);' ''
+mutate $fk/replay.rs '                        out.consumed.insert(Cow::Borrowed(r.as_str()), judged);' ''
 mutate $fk/replay.rs '            && e.value.as_deref() != Some(case.value.as_str())' '            && false'
 mutate $fk/replay.rs '        if let Some(failure) = &r.failure {' '        if let Some(failure) = r.failure.as_ref().filter(|_| false) {'
-mutate $fk/replay.rs '            if r.inputs.get(*input).map(String::as_str) != Some(&**d) {' '            if false {'
+mutate $fk/replay.rs '            if r.inputs.get(input.as_ref()).map(String::as_str) != Some(&**d) {' '            if false {'
 mutate $fk/replay.rs '        out.satisfies = out.reasons.is_empty();' '        out.satisfies = true;'
 mutate $fk/replay.rs '            out.observed.insert((id, i));' ''
 mutate $fk/replay.rs '        (age > secs(*f) || age.is_negative()).then_some(age)' '        (age >= secs(*f) || age.is_negative()).then_some(age)'

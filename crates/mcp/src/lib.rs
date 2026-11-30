@@ -536,6 +536,26 @@ pub const TOOLS: &[ToolSpec] = &[
         ui: Ui::None,
         schema: schema_of::<flow::FlowProposeArgs>,
     },
+    ToolSpec {
+        name: flow::AUTHORIZE_GRAPH,
+        title: "Authorize a compiled dynamic execution graph",
+        description: "Authorize a compiled ExecutionGraph@1 (`SubflowCompiled`) for dynamic execution (`uses: dynamic(<node>)`), recording `GraphAuthorized` bound to `(node, source_digest, ir_hash, base_sha)`. Verifies the live repository HEAD against `base_sha`, enforces `MAX_SPAWN`, and when `requires_owner_approval` is true requires a non-circular owner `Answered` receipt on a `Class::Human` gate bound to the compile node.",
+        authority: Authority::AgentWrite,
+        request: None,
+        scope: flow::FLOWS,
+        ui: Ui::None,
+        schema: schema_of::<flow::FlowAuthorizeGraphArgs>,
+    },
+    ToolSpec {
+        name: flow::ACK_DEAD_LETTER,
+        title: "Acknowledge a dead-lettered map item",
+        description: "Acknowledge an active-epoch dead-lettered map item (`ItemDeadLettered`), appending `DeadLetterAcknowledged` so the stop-gate hold for that item clears.",
+        authority: Authority::AgentWrite,
+        request: None,
+        scope: flow::FLOWS,
+        ui: Ui::None,
+        schema: schema_of::<flow::FlowAckDeadLetterArgs>,
+    },
 ];
 
 fn parse<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, McpError> {
@@ -827,7 +847,9 @@ fn dispatch(
         | flow::ASK
         | flow::PROPOSE_ADOPTION
         | flow::PROPOSE_RETIREMENT
-        | flow::OPEN => flow::call(&store.paths, hosts, ambient, name, args),
+        | flow::OPEN
+        | flow::AUTHORIZE_GRAPH
+        | flow::ACK_DEAD_LETTER => flow::call(&store.paths, hosts, ambient, name, args),
         other => match request_of(other) {
             Some(kind) => agent_request_in(store, hosts, ambient, kind, args),
             None => Err(McpError::invalid_params(format!("unknown tool `{other}`"), None)),

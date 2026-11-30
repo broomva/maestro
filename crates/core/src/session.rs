@@ -654,7 +654,64 @@ impl VerifiedSession {
         self.provider = Some(provider.into());
         self
     }
+}
 
+/// Derives a canonical attested capability tier (`T0`..`T3`) from host-attested model,
+/// provider, and harness metadata (IR v11 P2). Returns `None` when none of the attested fields
+/// map to a known capability tier (fail-closed).
+pub fn infer_tier(model: Option<&str>, provider: Option<&str>, harness: Option<&Harness>) -> Option<&'static str> {
+    if let Some(m) = model.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if m.contains("opus")
+            || m.contains("o1")
+            || m.contains("o3")
+            || m.contains("gpt-5.4")
+            || m.contains("codex-max")
+            || m.contains("gemini-3.1-pro")
+            || m.contains("gemini-2.5-pro")
+            || m.contains("grok-4")
+        {
+            return Some("T3");
+        }
+        if m.contains("haiku") || m.contains("mini") || m.contains("nano") || m.contains("flash-lite") {
+            return Some("T1");
+        }
+        if m.contains("sonnet")
+            || m.contains("gpt-5")
+            || m.contains("gpt-4")
+            || m.contains("codex")
+            || m.contains("gemini")
+            || m.contains("grok")
+            || m.contains("claude")
+        {
+            return Some("T2");
+        }
+        if m == "deterministic" || m == "script" || m == "local" {
+            return Some("T0");
+        }
+    }
+    if let Some(h) = harness {
+        match h {
+            Harness::ClaudeCode | Harness::Codex | Harness::Gemini | Harness::Agy => return Some("T2"),
+            Harness::Other(other) => {
+                let lower = other.trim().to_ascii_lowercase();
+                if matches!(lower.as_str(), "grok" | "xai" | "claude" | "openai" | "anthropic" | "google") {
+                    return Some("T2");
+                }
+            }
+        }
+    }
+    if let Some(p) = provider.map(|s| s.trim().to_ascii_lowercase())
+        && matches!(
+            p.as_str(),
+            "claude" | "claude-code" | "anthropic" | "codex" | "openai" | "gemini" | "google" | "grok" | "xai" | "agy"
+        )
+    {
+        return Some("T2");
+    }
+    None
+}
+
+impl VerifiedSession {
     pub fn provider(&self) -> Option<&str> {
         self.provider.as_deref()
     }

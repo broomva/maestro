@@ -36,6 +36,10 @@ pub fn version_for(ir: &Ir) -> u32 {
                     | Class::Map { stagger_secs: Some(_), .. }
             )
             || matches!(&n.class, Class::Subflow { uses, .. } | Class::Map { uses, .. } if parse_dynamic_uses(uses).is_some())
+            || n.write_scope.is_some()
+            || n.min_review_score.is_some()
+            || n.max_turn_tokens.is_some()
+            || n.holdout_oracle_ref.is_some()
             || n.class.launch().is_some_and(|l| {
                 l.min_tier.is_some() || l.different_from.iter().any(|r| matches!(r, RouteRef::Item { .. }))
             })
@@ -144,6 +148,20 @@ pub enum ParamType {
     Sha256,
 }
 
+/// Declared file scope lowered from `ExecutionGraph@1` and enforced on `complete()` (IR v11 P3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteScope {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_set: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_set: Vec<String>,
+    pub posture: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_deleted_files: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub class: Class,
@@ -160,6 +178,18 @@ pub struct Node {
     /// version 4 and left out of the JSON when absent, so earlier IRs keep their hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
+    /// Lowered file scope from `ExecutionGraph@1`, enforced at completion (IR v11 P3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_scope: Option<WriteScope>,
+    /// Minimum required review score for synthetic cross-review gates (IR v11 P3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_review_score: Option<f64>,
+    /// Token ceiling hint lowered from `ExecutionGraph@1` (IR v11 P3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turn_tokens: Option<u64>,
+    /// Holdout oracle reference lowered from `ExecutionGraph@1` (IR v11 P3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdout_oracle_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -264,6 +294,8 @@ pub enum Class {
         from: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch: Option<Launch>,
     },
 }
 
@@ -347,6 +379,7 @@ impl Class {
     pub fn launch(&self) -> Option<&Launch> {
         match self {
             Class::Work { launch, .. } | Class::Choice { launch, .. } | Class::Effect { launch, .. } => Some(launch),
+            Class::Compile { launch, .. } => launch.as_ref(),
             _ => None,
         }
     }
@@ -479,8 +512,32 @@ fn check_route(ir: &Ir, id: &str, n: &Node, refs: &[RouteRef]) -> Result<(), Com
                 }
             }
             RouteRef::Item { node: m } => {
-                if m.trim().is_empty() {
-                    return Err(CompileError::invalid(format!("node {id} has empty item reference in different_from")));
+                if m.trim().is_empty() || !m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+                    return Err(CompileError::invalid(format!(
+                        "node {id} has invalid item reference {m:?} in different_from"
+                    )));
+                }
+                if let Some(target) = ir.nodes.get(m) {
+                    if !matches!(target.class, Class::Work { .. } | Class::Map { .. } | Class::Subflow { .. }) {
+                        return Err(CompileError::invalid(format!(
+                            "node {id} differs from item.{m}, which is a {} node",
+                            target.class.name()
+                        )));
+                    }
+                    let depends = n.needs.iter().any(|need| match need {
+                        Need::Node { node } | Need::Settled { node, .. } => node == m,
+                        _ => false,
+                    });
+                    if !depends {
+                        return Err(CompileError::invalid(format!(
+                            "node {id} differs from item.{m} without needing {m}"
+                        )));
+                    }
+                } else if !ir.params.contains_key("item_key") {
+                    // References to an upstream map node from inside a map child subflow are only
+                    // valid when the flow accepts an `item_key` parameter; standalone flows must
+                    // declare the referenced producer node.
+                    return Err(unknown(format!("node {id} different_from(item.{m})"), m));
                 }
             }
         }
@@ -762,22 +819,27 @@ pub fn validate(ir: &Ir) -> Result<(), CompileError> {
         for need in &n.needs {
             if let Need::Settled { node: target_id, min, quorum_bps, .. } = need {
                 let target = node(&from, target_id)?;
-                if !matches!(target.class, Class::Map { .. }) {
+                let Class::Map { max_items, .. } = &target.class else {
                     return Err(CompileError::invalid(format!(
                         "node {id} has settled need on {target_id}, which is not a map node"
                     )));
-                }
+                };
                 if min.is_none() && quorum_bps.is_none() {
                     return Err(CompileError::invalid(format!(
                         "node {id} settled need on {target_id} requires min or quorum"
                     )));
                 }
-                if let Some(m) = min
-                    && *m == 0
-                {
-                    return Err(CompileError::invalid(format!(
-                        "node {id} settled need min on {target_id} must be >= 1"
-                    )));
+                if let Some(m) = min {
+                    if *m == 0 {
+                        return Err(CompileError::invalid(format!(
+                            "node {id} settled need min on {target_id} must be >= 1"
+                        )));
+                    }
+                    if *m > *max_items {
+                        return Err(CompileError::invalid(format!(
+                            "node {id} settled need min ({m}) on {target_id} exceeds map max_items ({max_items})"
+                        )));
+                    }
                 }
                 if let Some(bps) = quorum_bps
                     && (*bps == 0 || *bps > 10_000)
@@ -789,7 +851,11 @@ pub fn validate(ir: &Ir) -> Result<(), CompileError> {
             }
         }
     }
-    if !ir.subflows.is_empty() {
+    let has_dynamic = ir.nodes.values().any(|n| match &n.class {
+        Class::Subflow { uses, .. } | Class::Map { uses, .. } => parse_dynamic_uses(uses).is_some(),
+        _ => false,
+    });
+    if !ir.subflows.is_empty() || has_dynamic {
         let mut visiting = BTreeSet::new();
         visiting.insert(format!("{}@{}", ir.flow, ir.version));
         let limit = if ir.ir_version >= 11 { MAX_SPAWN } else { MAX_EXPANDED_NODES };

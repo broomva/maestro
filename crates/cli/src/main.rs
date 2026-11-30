@@ -506,6 +506,39 @@ enum FlowCommand {
         #[arg(long)]
         policy: Option<PathBuf>,
     },
+    /// Authorize a compiled `ExecutionGraph@1` (`SubflowCompiled` -> `GraphAuthorized`).
+    AuthorizeGraph {
+        #[command(flatten)]
+        session: FlowSessionArg,
+        /// Flow instance id.
+        instance: String,
+        /// `Class::Compile` node id.
+        node_id: String,
+        /// Expected `ir_hash` recorded on `SubflowCompiled`.
+        #[arg(long)]
+        ir_hash: String,
+        /// Expected `base_sha` recorded on `SubflowCompiled`.
+        #[arg(long)]
+        base_sha: String,
+        /// Optional `Class::Human` approval gate node id.
+        #[arg(long)]
+        approval_node: Option<String>,
+    },
+    /// Acknowledge a dead-lettered map item so its stop-gate hold clears.
+    AckDeadLetter {
+        #[command(flatten)]
+        session: FlowSessionArg,
+        /// Flow instance id.
+        instance: String,
+        /// `Class::Map` node id.
+        node_id: String,
+        /// Dead-lettered `item_key`.
+        #[arg(long)]
+        item_key: String,
+        /// Optional acknowledgment reason.
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -956,6 +989,27 @@ fn flow(store: &Store, command: &FlowCommand) -> Result<()> {
             let body = json_arg("--ask", ask.as_deref())?;
             let args = json!({ "session": session.session, "instance": instance, "ledger": ledger, "ask": body, "again": again });
             (tool, args)
+        }
+        FlowCommand::AuthorizeGraph { session, instance, node_id, ir_hash, base_sha, approval_node } => {
+            let args = json!({
+                "session": session.session,
+                "instance": instance,
+                "node_id": node_id,
+                "ir_hash": ir_hash,
+                "base_sha": base_sha,
+                "approval_node": approval_node,
+            });
+            (f::AUTHORIZE_GRAPH, args)
+        }
+        FlowCommand::AckDeadLetter { session, instance, node_id, item_key, reason } => {
+            let args = json!({
+                "session": session.session,
+                "instance": instance,
+                "node_id": node_id,
+                "item_key": item_key,
+                "reason": reason,
+            });
+            (f::ACK_DEAD_LETTER, args)
         }
         FlowCommand::CompileGraph { .. } => unreachable!("handled in main"),
     };
@@ -1604,7 +1658,7 @@ fn repack_flows(cli: &Cli, inline_blobs: bool, dry_run: bool, instance: Option<&
 fn compile_graph_cmd(json_out: bool, path: &std::path::Path, policy_path: Option<&std::path::Path>) -> Result<()> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read execution graph at {}", path.display()))?;
-    let graph = maestro_flow::kernel::execution_graph::parse_execution_graph(&raw)
+    let raw_val = maestro_flow::kernel::execution_graph::parse_execution_graph_value(&raw)
         .map_err(|e| anyhow::anyhow!("[{}] {e}", e.code()))?;
     let policy = match policy_path {
         Some(p) => {
@@ -1615,7 +1669,7 @@ fn compile_graph_cmd(json_out: bool, path: &std::path::Path, policy_path: Option
         }
         None => maestro_flow::kernel::execution_graph::CompilePolicy::default(),
     };
-    let compiled = maestro_flow::kernel::execution_graph::compile_execution_graph(&graph, &policy)
+    let compiled = maestro_flow::kernel::execution_graph::compile_execution_graph_value(&raw_val, &policy)
         .map_err(|e| anyhow::anyhow!("[{}] {e}", e.code()))?;
     if json_out {
         println!(

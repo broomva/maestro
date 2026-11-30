@@ -290,12 +290,8 @@ pub(crate) fn assess(
         }
     }
     if !retired {
-        for ev in &log.events {
-            if ev.kind == super::events::ItemDeadLettered::KIND
-                && let Ok(dl) = serde_json::from_value::<super::events::ItemDeadLettered>(ev.body.clone())
-            {
-                work.push(Work::DeadLetter { node: dl.node, item_key: dl.item_key, child_instance: dl.child_instance });
-            }
+        for dl in unacknowledged_dead_letters(log) {
+            work.push(Work::DeadLetter { node: dl.node, item_key: dl.item_key, child_instance: dl.child_instance });
         }
     }
     if !retired && super::subflow::has_unsettled_subflows(log) && work.is_empty() {
@@ -326,10 +322,62 @@ pub(crate) fn assess(
             .rev()
             .find(|e| !super::adoption::BOOKKEEPING.contains(&e.kind.as_str()) && e.kind != StopUnblockable::KIND)
             .map_or(0, |e| e.seq),
-        terminal: status.terminal,
+        terminal: status.terminal && work.is_empty(),
         work,
         waiting,
     })
+}
+
+/// Active-epoch dead-lettered items that have neither been superseded nor acknowledged (IR v11 P1).
+pub(crate) fn unacknowledged_dead_letters(log: &Log) -> Vec<super::events::ItemDeadLettered> {
+    let mut active_epoch: std::collections::BTreeMap<(String, super::ir::Iteration), u64> =
+        std::collections::BTreeMap::new();
+    let mut acknowledged: std::collections::BTreeSet<(String, super::ir::Iteration, u64, String)> =
+        std::collections::BTreeSet::new();
+    let mut superseded: std::collections::BTreeSet<(String, super::ir::Iteration, u64, String)> =
+        std::collections::BTreeSet::new();
+    let mut dead_letters: Vec<super::events::ItemDeadLettered> = Vec::new();
+    for ev in &log.events {
+        if ev.kind == super::events::MapExpanded::KIND
+            && let Ok(me) = serde_json::from_value::<super::events::MapExpanded>(ev.body.clone())
+        {
+            let entry = active_epoch.entry((me.node, me.iteration)).or_insert(0);
+            if me.map_epoch > *entry {
+                *entry = me.map_epoch;
+            }
+        } else if ev.kind == super::events::Superseded::KIND
+            && let Ok(sup) = serde_json::from_value::<super::events::Superseded>(ev.body.clone())
+        {
+            superseded.insert((sup.node, sup.iteration, sup.map_epoch, sup.item_key));
+        } else if ev.kind == super::events::DeadLetterAcknowledged::KIND
+            && let Ok(ack) = serde_json::from_value::<super::events::DeadLetterAcknowledged>(ev.body.clone())
+        {
+            acknowledged.insert((ack.node, ack.iteration, ack.map_epoch, ack.item_key));
+        } else if ev.kind == super::events::ItemDeadLettered::KIND
+            && let Ok(dl) = serde_json::from_value::<super::events::ItemDeadLettered>(ev.body.clone())
+        {
+            dead_letters.push(dl);
+        }
+    }
+    let mut emitted: std::collections::BTreeSet<(String, super::ir::Iteration, u64, String)> =
+        std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for dl in dead_letters {
+        let cur_epoch = active_epoch.get(&(dl.node.clone(), dl.iteration.clone())).copied().unwrap_or(dl.map_epoch);
+        let key = (dl.node.clone(), dl.iteration.clone(), dl.map_epoch, dl.item_key.clone());
+        if dl.map_epoch == cur_epoch
+            && !acknowledged.contains(&key)
+            && !superseded.contains(&key)
+            && emitted.insert(key)
+        {
+            out.push(dl);
+        }
+    }
+    out
+}
+
+pub(crate) fn has_unacknowledged_dead_letters(log: &Log) -> bool {
+    !unacknowledged_dead_letters(log).is_empty()
 }
 
 /// [`assess`] of one instance, read under the shared lock. Writes nothing.
