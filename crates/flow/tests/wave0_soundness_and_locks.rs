@@ -1009,3 +1009,182 @@ nodes:
         .expect("CollectAll map MUST emit aggregate Completed receipt when final item expires on reap");
     assert_eq!(comp.body["outputs"]["items"]["only"]["status"], json!("failed"));
 }
+
+/// Round 6 Finding #1: A valid user node named `__subflow_seed` MUST NOT have its dependency
+/// digest stripped by internal-key filtering: duplicate live claims refuse with `already_claimed`
+/// and completion succeeds cleanly without `inputs_changed`!
+#[test]
+fn round6_user_node_prefixed_subflow_not_stripped() {
+    let (_tmp, mut ledger) = make_ledger();
+    let yaml = r#"
+flow: prefixed_node_flow
+version: 1
+params: []
+workdir: /tmp
+nodes:
+  __subflow_seed:
+    class: pure
+    run: [/usr/bin/true]
+  downstream:
+    class: pure
+    needs: [__subflow_seed]
+    run: [/usr/bin/true]
+"#;
+    let compiled = compile_with_path(yaml, None).unwrap();
+    let owner = owner_session("s-prefix-node");
+    let fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
+
+    let c_seed = kernel::claim(&mut ledger, &owner, &fi, "__subflow_seed").unwrap();
+    kernel::complete(&mut ledger, &owner, &c_seed.token, json!({ "seed": 1 }), &Limits::default()).unwrap();
+
+    let c_down = kernel::claim(&mut ledger, &owner, &fi, "downstream").unwrap();
+    let dup = kernel::claim(&mut ledger, &owner, &fi, "downstream")
+        .expect_err("live downstream claim depending on __subflow_seed must refuse duplicate claim");
+    assert_eq!(dup.code(), "already_claimed");
+
+    let done = kernel::complete(&mut ledger, &owner, &c_down.token, json!({ "ok": true }), &Limits::default()).unwrap();
+    assert!(matches!(done, Completion::Completed { .. }));
+}
+
+/// Round 6 Finding #3: When an upstream dependency refreshes from `[old-a, old-b]` to `[new-c]`,
+/// the next map claim MUST re-expand via `supersede_stale_items` (emitting a second `MapExpanded`
+/// with the new `inputs`) and dispatch `new-c` instead of stale `old-b`!
+#[test]
+fn round6_map_reexpands_on_upstream_input_drift() {
+    let (tmp, mut ledger) = make_ledger();
+    let subflows = tmp.path().join("subflows");
+    std::fs::create_dir_all(&subflows).unwrap();
+    std::fs::write(
+        subflows.join("leaf.yaml"),
+        "flow: leaf\nversion: 1\nparams: [item_key]\nworkdir: /tmp\nnodes:\n  w:\n    class: pure\n    run: [/usr/bin/true]\n",
+    )
+    .unwrap();
+    let parent_yaml = r#"
+flow: map_reexpand_drift
+version: 1
+params: []
+workdir: /tmp
+nodes:
+  plan:
+    class: observe
+    run: [/usr/bin/true]
+    exit_map: {0: ok}
+    fresh_for: 1s
+  fanout:
+    class: map
+    needs: [plan]
+    over: ".nodes.plan.outputs.items"
+    item_key: ".id"
+    uses: leaf@1
+    max_items: 4
+"#;
+    let def_path = tmp.path().join("map_drift.yaml");
+    std::fs::write(&def_path, parent_yaml).unwrap();
+    let compiled = compile_with_path(parent_yaml, Some(&def_path)).unwrap();
+    let owner = owner_session("s-drift");
+    let fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
+
+    // Initial upstream plan: [old-a, old-b]. Claim old-a.
+    let cp1 = kernel::claim(&mut ledger, &owner, &fi, "plan").unwrap();
+    kernel::complete(
+        &mut ledger,
+        &owner,
+        &cp1.token,
+        json!({ "items": [{ "id": "old-a" }, { "id": "old-b" }] }),
+        &Limits::default(),
+    )
+    .unwrap();
+    let c_old_a = kernel::claim(&mut ledger, &owner, &fi, "fanout").unwrap();
+    assert_eq!(c_old_a.inputs.get("__map_item_key").map(String::as_str), Some("old-a"));
+
+    // Wait for `plan` (`observe`, fresh_for: 1s) to go stale and refresh to `[new-c]`.
+    std::thread::sleep(Duration::from_millis(1200));
+    let cp2 = kernel::claim(&mut ledger, &owner, &fi, "plan").unwrap();
+    kernel::complete(&mut ledger, &owner, &cp2.token, json!({ "items": [{ "id": "new-c" }] }), &Limits::default())
+        .unwrap();
+
+    // Next claim on `fanout` MUST re-expand (2 MapExpanded events) and dispatch `new-c`!
+    let c_new = kernel::claim(&mut ledger, &owner, &fi, "fanout").unwrap();
+    assert_eq!(c_new.inputs.get("__map_item_key").map(String::as_str), Some("new-c"));
+    let log = ledger.lock_instance(&fi).unwrap().log(&fi).unwrap();
+    let expanded_count = log.events.iter().filter(|e| e.kind == "MapExpanded").count();
+    assert_eq!(expanded_count, 2, "upstream input drift must emit a second MapExpanded event");
+}
+
+/// Round 6 Finding #5: In a 3-level nested flow (`root -> middle -> grandchild`), superseding
+/// `middle` on `root` MUST transitively fence `grandchild` with `subflow_superseded`!
+#[test]
+fn round6_three_level_supersession_fences_grandchild() {
+    let (tmp, mut ledger) = make_ledger();
+    let subflows = tmp.path().join("subflows");
+    std::fs::create_dir_all(&subflows).unwrap();
+    std::fs::write(
+        subflows.join("grandchild.yaml"),
+        "flow: grandchild\nversion: 1\nparams: []\nworkdir: /tmp\nnodes:\n  leaf:\n    class: pure\n    run: [/usr/bin/true]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        subflows.join("middle.yaml"),
+        r#"
+flow: middle
+version: 1
+params: [item_key]
+workdir: /tmp
+nodes:
+  call_gc:
+    class: subflow
+    uses: grandchild@1
+"#,
+    )
+    .unwrap();
+    let root_yaml = r#"
+flow: root_3level
+version: 1
+params: []
+workdir: /tmp
+nodes:
+  plan:
+    class: observe
+    run: [/usr/bin/true]
+    exit_map: {0: ok}
+    fresh_for: 1s
+  outer:
+    class: map
+    needs: [plan]
+    over: ".nodes.plan.outputs.items"
+    item_key: ".id"
+    uses: middle@1
+    max_items: 4
+"#;
+    let root_path = tmp.path().join("root_3level.yaml");
+    std::fs::write(&root_path, root_yaml).unwrap();
+    let compiled = compile_with_path(root_yaml, Some(&root_path)).unwrap();
+
+    let cg = tmp.path().join("cg_3lvl");
+    std::fs::create_dir_all(&cg).unwrap();
+    std::fs::write(cg.join("cgroup.procs"), format!("{}\n", std::process::id())).unwrap();
+    std::fs::write(cg.join("cgroup.events"), "populated 1\n").unwrap();
+    let owner = child_worker_session("s-3lvl", &cg);
+
+    let root_id = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
+    let cp1 = kernel::claim(&mut ledger, &owner, &root_id, "plan").unwrap();
+    kernel::complete(&mut ledger, &owner, &cp1.token, json!({ "items": [{ "id": "m1", "v": 1 }] }), &Limits::default())
+        .unwrap();
+
+    let c_mid = kernel::claim(&mut ledger, &owner, &root_id, "outer").unwrap();
+    let mid_id = maestro_flow::InstanceId::new(c_mid.inputs.get("__map_child_instance").unwrap()).unwrap();
+    let c_gc = kernel::claim(&mut ledger, &owner, &mid_id, "call_gc").unwrap();
+    let gc_id = maestro_flow::InstanceId::new(c_gc.inputs.get("__subflow_child_instance").unwrap()).unwrap();
+
+    // Refresh `plan` so `m1` changes -> triggers `supersede_stale_items` superseding `mid_id`!
+    std::thread::sleep(Duration::from_millis(1200));
+    let cp2 = kernel::claim(&mut ledger, &owner, &root_id, "plan").unwrap();
+    kernel::complete(&mut ledger, &owner, &cp2.token, json!({ "items": [{ "id": "m2", "v": 2 }] }), &Limits::default())
+        .unwrap();
+    let _c_mid2 = kernel::claim(&mut ledger, &owner, &root_id, "outer").unwrap();
+
+    // Grandchild claim MUST be transitively fenced with `subflow_superseded`!
+    let gc_err = kernel::claim(&mut ledger, &owner, &gc_id, "leaf")
+        .expect_err("grandchild of superseded middle instance MUST be transitively fenced");
+    assert_eq!(gc_err.code(), "subflow_superseded");
+}

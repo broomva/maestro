@@ -992,11 +992,8 @@ impl<'a> Fold<'a> {
                     let claims = self.attempts.entry((id, i)).or_default();
                     if claims.last().is_none_or(|last| c.attempt > last.attempt) {
                         let lease_until = stamp(&c.lease_until)?;
-                        let clean_inputs = c
-                            .inputs
-                            .into_iter()
-                            .filter(|(k, _)| !k.starts_with("__map_") && !k.starts_with("__subflow_"))
-                            .collect();
+                        let clean_inputs =
+                            c.inputs.into_iter().filter(|(k, _)| !super::write::is_internal_claim_key(k)).collect();
                         claims.push(Attempt { attempt: c.attempt, lease_until, inputs: clean_inputs, spent: false });
                     }
                 }

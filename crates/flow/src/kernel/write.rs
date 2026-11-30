@@ -672,22 +672,66 @@ pub fn claim(
     claim_as(ledger, session, instance, node, None)
 }
 
-/// Locks `instance` via its per-instance lock (`instances/<id>.lock`), or — when `instance` is a
-/// child subflow with a `parent_ref` — locks `(parent, instance)` in canonical lexicographic
-/// `min -> max` order (Wave 0 D9 + D12). Never acquires the global `flows.lock`.
-fn lock_instance_or_parent<'a>(ledger: &'a Ledger, instance: &InstanceId) -> Result<WriteGuard<'a>, KernelError> {
-    let guard = ledger.lock_instance(instance)?;
-    let parent_opt = guard
-        .log(instance)
-        .ok()
-        .and_then(|log| pinned(&log).ok())
-        .and_then(|s| s.parent_ref)
-        .and_then(|pr| InstanceId::new(&pr.parent_instance).ok());
-    if let Some(parent_id) = parent_opt {
-        drop(guard);
-        return Ok(ledger.lock_instance_pair(&parent_id, instance)?);
+/// Returns `true` ONLY for the 3 exact internal claim metadata keys bound by the kernel for
+/// `Class::Map` and `Class::Subflow` claims (Round 5 Finding #1: never prefix-strip user node names
+/// like `__subflow_seed`).
+pub(crate) fn is_internal_claim_key(k: &str) -> bool {
+    matches!(k, "__map_item_key" | "__map_child_instance" | "__subflow_child_instance")
+}
+
+/// Walks the `parent_ref` chain upward from `instance` (bounded by `MAX_SUBFLOW_DEPTH + 1` hops)
+/// to collect every ancestor instance ID so transitive supersession and ownership fences can be
+/// checked atomically under a single canonical-ordered multi-instance lock (Round 5 Finding #5).
+fn collect_ancestor_chain(ledger: &Ledger, instance: &InstanceId) -> Vec<InstanceId> {
+    let mut ancestors = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(instance.as_str().to_string());
+    let mut cursor = instance.clone();
+    for _ in 0..=super::ir::MAX_SUBFLOW_DEPTH + 1 {
+        let next_parent = ledger
+            .lock_instance(&cursor)
+            .ok()
+            .and_then(|g| g.log(&cursor).ok())
+            .and_then(|log| pinned(&log).ok())
+            .and_then(|s| s.parent_ref)
+            .and_then(|pr| InstanceId::new(&pr.parent_instance).ok());
+        let Some(pid) = next_parent else {
+            break;
+        };
+        if !seen.insert(pid.as_str().to_string()) {
+            break;
+        }
+        ancestors.push(pid.clone());
+        cursor = pid;
     }
-    Ok(guard)
+    ancestors
+}
+
+/// Locks `instance`, every ancestor in its `parent_ref` chain, and an optional `child` instance
+/// atomically in strict canonical lexicographic order (Wave 0 D9 + D12 + Round 5 Finding #5).
+fn lock_instance_with_ancestors<'a>(
+    ledger: &'a Ledger,
+    instance: &InstanceId,
+    extra_child: Option<&InstanceId>,
+) -> Result<WriteGuard<'a>, KernelError> {
+    let ancestors = collect_ancestor_chain(ledger, instance);
+    if ancestors.is_empty() && extra_child.is_none() {
+        return Ok(ledger.lock_instance(instance)?);
+    }
+    let mut refs: Vec<&InstanceId> = Vec::with_capacity(ancestors.len() + 2);
+    refs.push(instance);
+    for a in &ancestors {
+        refs.push(a);
+    }
+    if let Some(c) = extra_child {
+        refs.push(c);
+    }
+    Ok(ledger.lock_instances(&refs)?)
+}
+
+/// Locks `instance` and every ancestor in its `parent_ref` chain in canonical lexicographic order.
+fn lock_instance_or_parent<'a>(ledger: &'a Ledger, instance: &InstanceId) -> Result<WriteGuard<'a>, KernelError> {
+    lock_instance_with_ancestors(ledger, instance, None)
 }
 
 /// Refreshes `open_index.json` when an instance reaches terminal state (MUST be called AFTER
@@ -781,16 +825,16 @@ pub fn claim_as(
         return Err(Refusal::RoutingViolated { node: node.to_string(), detail }.into());
     }
 
-    // Item #13: For non-Map nodes (including standalone `Class::Subflow`), refuse a duplicate live
-    // claim BEFORE touching/spawning any child, stripping internal `__map_*`/`__subflow_*` keys
-    // when comparing stored claim inputs against scheduler inputs!
+    // Item #13 + Round 5 Finding #1: For non-Map nodes (including standalone `Class::Subflow`),
+    // refuse a duplicate live claim BEFORE touching/spawning any child, stripping ONLY the 3 exact
+    // kernel-internal metadata keys!
     if !matches!(&n.class, Class::Map { .. }) {
         let pre_claims = Claims::fold(&log)?;
         if let Some(p) = pre_claims.latest_of(&(node.to_string(), enabled.iteration.clone())) {
             let prior_inputs_clean: BTreeMap<String, String> = p
                 .inputs
                 .iter()
-                .filter(|(k, _)| !k.starts_with("__map_") && !k.starts_with("__subflow_"))
+                .filter(|(k, _)| !is_internal_claim_key(k))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             if !p.spent && now < p.lease_until && prior_inputs_clean == enabled.inputs {
@@ -801,18 +845,13 @@ pub fn claim_as(
         }
     }
 
-    let ancestor_id = started.parent_ref.as_ref().and_then(|pref| InstanceId::new(&pref.parent_instance).ok());
     let lock_with_ancestor = |child: &InstanceId| -> Result<WriteGuard<'_>, KernelError> {
-        let g = match ancestor_id.as_ref() {
-            Some(anc) => ledger.lock_instances(&[anc, instance, child])?,
-            None => ledger.lock_instance_pair(instance, child)?,
-        };
-        Ok(g)
+        lock_instance_with_ancestors(ledger, instance, Some(child))
     };
 
     // Wire `Class::Subflow` directly into normal kernel `claim_as` (Spec §D1 Wave 0 D1 + Item #13 +
-    // Round 4 nested fencing): hold `(ancestor?, instance, child)` atomically and re-verify
-    // ancestor fence before spawning child!
+    // Round 5 Finding #2): hold full ancestor chain + `(instance, child)` atomically, re-verify
+    // ancestor fence AND enabled/live-claim/retry state AFTER lock handoff before spawning child!
     let mut subflow_child_meta: Option<String> = None;
     if matches!(&n.class, Class::Subflow { .. }) {
         let caller_owner = owner(session)?;
@@ -831,6 +870,32 @@ pub fn claim_as(
         guard = lock_with_ancestor(&target_child)?;
         let post_log = guard.log(instance)?;
         check_child_fence_in_guard(&guard, &post_log, &started, session, None, false)?;
+        let post_now = wall(&post_log)?;
+        let post_next = next_of(&post_log, &started, post_now)?;
+        let Some(post_en) = post_next.enabled.iter().find(|e| e.node == node) else {
+            let state = state_name(post_next.pending.get(node).map(|s| s.state));
+            return Err(Refusal::NotEnabled { node: node.to_string(), state }.into());
+        };
+        if post_en.iteration != enabled.iteration || post_en.inputs != enabled.inputs {
+            return Err(Refusal::InputsChanged { node: node.to_string() }.into());
+        }
+        let post_claims = Claims::fold(&post_log)?;
+        if let Some(p) = post_claims.latest_of(&(node.to_string(), enabled.iteration.clone())) {
+            let clean: BTreeMap<String, String> = p
+                .inputs
+                .iter()
+                .filter(|(k, _)| !is_internal_claim_key(k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !p.spent && post_now < p.lease_until && clean == enabled.inputs {
+                return Err(
+                    Refusal::AlreadyClaimed { node: node.to_string(), lease_until: p.lease_until.to_string() }.into()
+                );
+            }
+            if p.attempt != retry_attempt {
+                return Err(Refusal::NotEnabled { node: node.to_string(), state: "waiting".to_string() }.into());
+            }
+        }
         let (cid, _epoch) = super::subflow::claim_subflow(
             &mut guard,
             instance,
@@ -848,10 +913,11 @@ pub fn claim_as(
         subflow_child_meta = Some(cid.to_string());
     }
 
-    // Wire `Class::Map` directly into normal kernel `claim_as`: expand `over:` on first claim,
-    // reap expired/cancelled in-flight items under `(ancestor?, instance, child)` with fence
-    // re-verification, adopt Crash-Point-B orphans (after FailFast check), pick the next eligible
-    // item in preserved `item_order`, acquire `(ancestor?, instance, child)` with TOCTOU + fence
+    // Wire `Class::Map` directly into normal kernel `claim_as`: expand `over:` on first claim (and
+    // re-expand via `supersede_stale_items` whenever upstream input digests drift — Round 5
+    // Finding #3!), reap expired/cancelled in-flight items under transitive ancestor lock with
+    // fence re-verification, adopt Crash-Point-B orphans (after FailFast check), pick the next
+    // eligible item in preserved `item_order`, acquire transitive lock with TOCTOU + fence
     // re-verification, and bind!
     let mut map_claim_meta: Option<(String, String)> = None;
     if let Class::Map { over, item_key: item_key_expr, item_retry_max, on_item_failure, ready_when, .. } = &n.class {
@@ -865,6 +931,30 @@ pub fn claim_as(
                 detail,
             })?;
             expand_map(
+                &mut guard,
+                instance,
+                node,
+                enabled.iteration.clone(),
+                specs,
+                enabled.inputs.clone(),
+                &caller_owner,
+            )
+            .map_err(|e| Refusal::ChildFenced {
+                child: instance.to_string(),
+                code: e.code(),
+                detail: e.to_string(),
+            })?;
+        } else if cur_state.expanded_inputs != enabled.inputs {
+            // Round 5 Finding #3: Upstream inputs changed since the last MapExpanded epoch —
+            // re-expand cleanly via `supersede_stale_items`, preserving unchanged completed items
+            // and superseding stale/removed active items under the new `map_epoch` + `inputs`!
+            let doc = guard_input(&log, &started, node)?;
+            let specs = extract_map_items(&doc, over, item_key_expr).map_err(|detail| Refusal::ChildFenced {
+                child: instance.to_string(),
+                code: "invalid_map_expansion",
+                detail,
+            })?;
+            super::subflow::supersede_stale_items(
                 &mut guard,
                 instance,
                 node,
@@ -1147,12 +1237,8 @@ pub fn claim_as(
     if map_claim_meta.is_none()
         && let Some(p) = prior
     {
-        let prior_inputs_clean: BTreeMap<String, String> = p
-            .inputs
-            .iter()
-            .filter(|(k, _)| !k.starts_with("__map_") && !k.starts_with("__subflow_"))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let prior_inputs_clean: BTreeMap<String, String> =
+            p.inputs.iter().filter(|(k, _)| !is_internal_claim_key(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         if !p.spent && now < p.lease_until && prior_inputs_clean == enabled.inputs {
             return Err(
                 Refusal::AlreadyClaimed { node: node.to_string(), lease_until: p.lease_until.to_string() }.into()
@@ -1321,12 +1407,8 @@ fn hold(
     if *iteration != rec.iteration || state == Some(State::Exhausted) {
         return Err(Refusal::NotCurrentIteration { node: rec.node }.into());
     }
-    let rec_inputs_clean: BTreeMap<String, String> = rec
-        .inputs
-        .iter()
-        .filter(|(k, _)| !k.starts_with("__map_") && !k.starts_with("__subflow_"))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let rec_inputs_clean: BTreeMap<String, String> =
+        rec.inputs.iter().filter(|(k, _)| !is_internal_claim_key(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     if *inputs != rec_inputs_clean {
         return Err(Refusal::InputsChanged { node: rec.node }.into());
     }
@@ -1669,14 +1751,10 @@ pub fn complete_as(
             code: "invalid_child",
             detail: e.to_string(),
         })?;
-        // Additional #2: Hold `(ancestor_parent?, instance, child)` atomically in canonical sorted
-        // order and re-verify `check_child_fence_in_guard` UNDER that same guard before finalization!
-        let ancestor_id = held.started.parent_ref.as_ref().and_then(|pref| InstanceId::new(&pref.parent_instance).ok());
+        // Additional #2 + Round 5 Finding #5: Hold full ancestor chain + `(instance, child)`
+        // atomically in canonical sorted order and re-verify transitive fence UNDER that guard!
         drop(guard);
-        let mut guard = match ancestor_id.as_ref() {
-            Some(anc) => ledger.lock_instances(&[anc, &instance, &child_id])?,
-            None => ledger.lock_instance_pair(&instance, &child_id)?,
-        };
+        let mut guard = lock_instance_with_ancestors(ledger, &instance, Some(&child_id))?;
         let log = guard.log(&instance)?;
         let now = wall(&log)?;
         let held = name(hold(log, session, &instance, &sha, now)?);
@@ -1685,7 +1763,7 @@ pub fn complete_as(
             .rec
             .inputs
             .iter()
-            .filter(|(k, _)| !k.starts_with("__subflow_"))
+            .filter(|(k, _)| !is_internal_claim_key(k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         match super::subflow::finalize_subflow(
@@ -1785,14 +1863,10 @@ pub fn complete_as(
             code: "invalid_child",
             detail: e.to_string(),
         })?;
-        // D12 + Additional #2: Hold `(ancestor_parent?, instance, child)` atomically in canonical
-        // sorted order and re-verify `check_child_fence_in_guard` UNDER that same guard!
-        let ancestor_id = held.started.parent_ref.as_ref().and_then(|pref| InstanceId::new(&pref.parent_instance).ok());
+        // D12 + Additional #2 + Round 5 Finding #5: Hold full ancestor chain + `(instance, child)`
+        // atomically in canonical sorted order and re-verify transitive fence UNDER that guard!
         drop(guard);
-        let mut guard = match ancestor_id.as_ref() {
-            Some(anc) => ledger.lock_instances(&[anc, &instance, &child_id])?,
-            None => ledger.lock_instance_pair(&instance, &child_id)?,
-        };
+        let mut guard = lock_instance_with_ancestors(ledger, &instance, Some(&child_id))?;
         let log = guard.log(&instance)?;
         let now = wall(&log)?;
         let held = name(hold(log, session, &instance, &sha, now)?);
@@ -1804,7 +1878,7 @@ pub fn complete_as(
             .rec
             .inputs
             .iter()
-            .filter(|(k, _)| !k.starts_with("__map_"))
+            .filter(|(k, _)| !is_internal_claim_key(k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         if let Err(err) = finalize_map_item(
@@ -2115,15 +2189,9 @@ pub fn complete_as(
     Ok(Completion::Completed { appended, verify, stderr: String::from_utf8_lossy(&stderr).into_owned(), verdicts })
 }
 
-/// Enforces parent-delegated ownership, `owner_epoch` adoption fencing, and `Superseded` fencing
-/// on every normal write verb (`claim_as`, `complete_as`, `choose`) for child subflow instances.
-///
-/// - When `claim_epoch` is `None` (`claim_as`), checks `parent_current_owner == caller_owner` and
-///   returns `Some(current_parent_epoch)` to stamp on the child's `Claimed` event so the new owner
-///   after adoption can continue working on existing children without stranding them.
-/// - When `claim_epoch` is `Some(ep)` (`complete_as` / `choose`), compares that claim's epoch
-///   against `parent_owner_epoch(&parent_log)` so pre-adoption claims are immediately fenced with
-///   `former_owners_claim`.
+/// Enforces transitive parent-delegated ownership, `owner_epoch` adoption fencing, and `Superseded`
+/// fencing across the ENTIRE ancestor chain (up to `MAX_SUBFLOW_DEPTH` hops — Round 5 Finding #5)
+/// on every normal write verb (`claim_as`, `complete_as`, `choose`) for nested subflow instances.
 fn check_child_fence_in_guard(
     guard: &WriteGuard,
     child_log: &Log,
@@ -2132,51 +2200,88 @@ fn check_child_fence_in_guard(
     claim_epoch: Option<u64>,
     reconcile_only: bool,
 ) -> Result<Option<u64>, KernelError> {
-    let Some(parent_ref) = &child_started.parent_ref else {
+    if child_started.parent_ref.is_none() {
         return Ok(None);
-    };
-    let parent_id = InstanceId::new(&parent_ref.parent_instance).map_err(|_| Refusal::ChildFenced {
-        child: child_log.instance.to_string(),
-        code: "invalid_parent_ref",
-        detail: format!("invalid parent instance id {:?}", parent_ref.parent_instance),
-    })?;
-    let parent_log = guard.log(&parent_id)?;
-    let caller_owner = owner(session)?;
-    let current_epoch = parent_owner_epoch(&parent_log);
-    if parent_current_owner(&parent_log).as_ref() != Some(&caller_owner) {
-        return Err(Refusal::ChildFenced {
-            child: child_log.instance.to_string(),
-            code: "not_owner",
-            detail: "caller is not the current parent owner".to_string(),
-        }
-        .into());
     }
-    let effective_epoch = match claim_epoch {
-        Some(ep) => ep,
-        None => {
-            // Confirm child is registered on parent, then stamp current parent epoch on this new claim.
-            if child_spawn_owner_epoch(&parent_log, child_log.instance.as_str()).is_none() {
+    let caller_owner = owner(session)?;
+    let mut immediate_epoch: Option<u64> = None;
+    let mut cur_log = child_log.clone();
+    let mut cur_started = child_started.clone();
+    let mut hop = 0usize;
+
+    while let Some(parent_ref) = &cur_started.parent_ref {
+        if hop > super::ir::MAX_SUBFLOW_DEPTH as usize + 1 {
+            return Err(Refusal::ChildFenced {
+                child: child_log.instance.to_string(),
+                code: "invalid_parent_ref",
+                detail: "ancestor chain exceeds MAX_SUBFLOW_DEPTH".to_string(),
+            }
+            .into());
+        }
+        let parent_id = InstanceId::new(&parent_ref.parent_instance).map_err(|_| Refusal::ChildFenced {
+            child: child_log.instance.to_string(),
+            code: "invalid_parent_ref",
+            detail: format!("invalid parent instance id {:?}", parent_ref.parent_instance),
+        })?;
+        let parent_log = guard.log(&parent_id)?;
+        let current_epoch = parent_owner_epoch(&parent_log);
+        if parent_current_owner(&parent_log).as_ref() != Some(&caller_owner) {
+            return Err(Refusal::ChildFenced {
+                child: child_log.instance.to_string(),
+                code: "not_owner",
+                detail: format!("caller is not the current owner of ancestor {parent_id}"),
+            }
+            .into());
+        }
+        let effective_epoch = if hop == 0 {
+            immediate_epoch = Some(current_epoch);
+            match claim_epoch {
+                Some(ep) => ep,
+                None => {
+                    if child_spawn_owner_epoch(&parent_log, cur_log.instance.as_str()).is_none() {
+                        return Err(Refusal::ChildFenced {
+                            child: child_log.instance.to_string(),
+                            code: "unregistered_child",
+                            detail: format!(
+                                "parent {} has no SubflowStarted record for child {}",
+                                parent_id, cur_log.instance
+                            ),
+                        }
+                        .into());
+                    }
+                    current_epoch
+                }
+            }
+        } else {
+            // Higher ancestor hop: confirm the intermediate child is registered and NOT superseded,
+            // quiesced, or retired!
+            if child_spawn_owner_epoch(&parent_log, cur_log.instance.as_str()).is_none() {
                 return Err(Refusal::ChildFenced {
                     child: child_log.instance.to_string(),
                     code: "unregistered_child",
                     detail: format!(
-                        "parent {} has no SubflowStarted record for child {}",
-                        parent_id, child_log.instance
+                        "ancestor {} has no SubflowStarted record for intermediate child {}",
+                        parent_id, cur_log.instance
                     ),
                 }
                 .into());
             }
             current_epoch
-        }
-    };
-    check_child_write_fence(&parent_log, child_log, &caller_owner, effective_epoch, reconcile_only).map_err(|err| {
-        KernelError::from(Refusal::ChildFenced {
-            child: child_log.instance.to_string(),
-            code: err.code(),
-            detail: err.to_string(),
-        })
-    })?;
-    Ok(Some(current_epoch))
+        };
+        check_child_write_fence(&parent_log, &cur_log, &caller_owner, effective_epoch, reconcile_only).map_err(
+            |err| {
+                KernelError::from(Refusal::ChildFenced {
+                    child: child_log.instance.to_string(),
+                    code: err.code(),
+                    detail: err.to_string(),
+                })
+            },
+        )?;
+        cur_started = pinned(&parent_log)?;
+        cur_log = parent_log;
+        hop += 1;
+    }
+    Ok(immediate_epoch)
 }
 
 fn extract_map_items(doc: &Value, over_expr: &str, item_key_expr: &str) -> Result<Vec<MapItemSpec>, String> {

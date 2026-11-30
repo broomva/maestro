@@ -296,6 +296,9 @@ fn compile_def(
     let mut subflows: BTreeMap<String, Ir> = BTreeMap::new();
     let mut nodes = BTreeMap::new();
     for (id, n) in def.nodes {
+        if super::write::is_internal_claim_key(&id) {
+            return Err(CompileError::invalid(format!("node id {id:?} is reserved for internal kernel metadata")));
+        }
         let allowed = CLASS_FIELDS.iter().find(|(c, _)| *c == n.class).map_or(&[][..], |(_, f)| *f);
         if let Some(field) = n.class_fields().into_iter().find(|f| !allowed.contains(f)) {
             return Err(CompileError::invalid(format!(
