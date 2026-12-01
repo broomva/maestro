@@ -454,7 +454,18 @@ pub fn parse_safe_oracle_argv(oracle: &str, allowed_bins: &[String]) -> Result<V
         return Err("empty oracle argv".into());
     }
     let bin = tokens[0].as_str();
-    let base = std::path::Path::new(bin).file_name().and_then(|s| s.to_str()).unwrap_or(bin);
+    let base = if bin.contains('/') || bin.contains('\\') {
+        const TRUSTED_PREFIXES: &[&str] = &["/usr/bin/", "/bin/", "/opt/homebrew/bin/"];
+        let Some(rest) = TRUSTED_PREFIXES.iter().find_map(|p| bin.strip_prefix(p)) else {
+            return Err(format!("oracle binary path {bin:?} is not a bare command or trusted system path"));
+        };
+        if rest.is_empty() || rest.contains('/') || rest.contains('\\') || rest == "." || rest == ".." {
+            return Err(format!("oracle binary path {bin:?} is malformed"));
+        }
+        rest
+    } else {
+        bin
+    };
     if matches!(base, "sh" | "bash" | "zsh" | "dash" | "fish" | "eval" | "curl" | "wget" | "rm") {
         return Err(format!("forbidden shell or network binary {bin:?}"));
     }
@@ -1121,13 +1132,14 @@ fn lower_to_ir(
 
     let mut params = BTreeMap::new();
     params.insert("base_sha".to_string(), false);
+    params.insert("workdir".to_string(), false);
     let mut ir = Ir {
         ir_version: IR_VERSION,
         flow: format!("eg_{}", sanitize_flow_name(&graph.intent.initiative_id)),
         version: 1,
         params,
         types: BTreeMap::new(),
-        workdir: None,
+        workdir: Some("{{params.workdir}}".to_string()),
         receipt_stdin: false,
         nodes,
         repeats: BTreeMap::new(),
@@ -1143,13 +1155,87 @@ fn sanitize_flow_name(raw: &str) -> String {
     if s.is_empty() { "swarm".to_string() } else { s }
 }
 
-/// Parses either JSON or YAML text into a raw [`Value`] so `source_digest` is computed from the
-/// exact source document prior to typed deserialization (P1 #5).
-pub fn parse_execution_graph_value(raw: &str) -> Result<Value, GraphCompileError> {
-    if let Ok(v) = serde_json::from_str::<Value>(raw) {
-        return Ok(v);
+/// Strict `serde_json::Value` wrapper that rejects duplicate object keys anywhere in a JSON/YAML
+/// document so conflicting fields (e.g. `"reversibility_class":"irreversible"` shadowed by a
+/// later `"reversibility_class":"reversible"`) are never silently dropped before validation.
+struct UniqueKeyValue(Value);
+
+impl<'de> Deserialize<'de> for UniqueKeyValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct UniqueVisitor;
+        impl<'de> serde::de::Visitor<'de> for UniqueVisitor {
+            type Value = UniqueKeyValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON/YAML value with unique object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(UniqueKeyValue(Value::Bool(v)))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(UniqueKeyValue(Value::from(v)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(UniqueKeyValue(Value::from(v)))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(|n| UniqueKeyValue(Value::Number(n)))
+                    .ok_or_else(|| E::custom("non-finite float"))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(UniqueKeyValue(Value::String(v.to_string())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(UniqueKeyValue(Value::String(v)))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueKeyValue(Value::Null))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueKeyValue(Value::Null))
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                UniqueKeyValue::deserialize(d)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(elem) = seq.next_element::<UniqueKeyValue>()? {
+                    out.push(elem.0);
+                }
+                Ok(UniqueKeyValue(Value::Array(out)))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = Map::new();
+                while let Some((k, v)) = map.next_entry::<String, UniqueKeyValue>()? {
+                    if out.contains_key(&k) {
+                        return Err(serde::de::Error::custom(format!("duplicate object key {k:?}")));
+                    }
+                    out.insert(k, v.0);
+                }
+                Ok(UniqueKeyValue(Value::Object(out)))
+            }
+        }
+        deserializer.deserialize_any(UniqueVisitor)
     }
-    serde_yaml::from_str::<Value>(raw).map_err(|e| GraphCompileError::Invalid { detail: e.to_string() })
+}
+
+/// Parses either JSON or YAML text into a raw [`Value`] while rejecting duplicate object keys,
+/// so `source_digest` is computed from the exact source document prior to typed deserialization.
+pub fn parse_execution_graph_value(raw: &str) -> Result<Value, GraphCompileError> {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return serde_json::from_str::<UniqueKeyValue>(raw)
+            .map(|u| u.0)
+            .map_err(|e| GraphCompileError::Invalid { detail: e.to_string() });
+    }
+    serde_yaml::from_str::<UniqueKeyValue>(raw)
+        .map(|u| u.0)
+        .map_err(|e| GraphCompileError::Invalid { detail: e.to_string() })
 }
 
 /// Parses either JSON or YAML text into an [`ExecutionGraph`].

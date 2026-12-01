@@ -505,6 +505,12 @@ pub struct DirectSession {
     /// real OS process group ID (`worker_pgid`) for IR v10 quiescence verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// Optional host-attested model name for tier inference (IR v11 P2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional explicit host-attested capability tier (`T0`..`T3`) overriding inference (IR v11 P2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_permissions: Vec<PermissionPrompt>,
 }
@@ -519,6 +525,8 @@ impl fmt::Debug for DirectSession {
             .field("harness", &self.harness)
             .field("parent_id", &self.parent_id)
             .field("pid", &self.pid)
+            .field("model", &self.model)
+            .field("tier", &self.tier)
             .field("pending_permissions", &self.pending_permissions)
             .finish()
     }
@@ -680,8 +688,10 @@ impl DirectRegistry {
             return Err(unverified(format!("direct session {} is not a child of the owner", short_id(id))));
         }
         let provider = session.harness.as_ref().map(|h| h.as_str().to_string());
-        let tier =
-            maestro_core::session::infer_tier(None, provider.as_deref(), session.harness.as_ref()).map(str::to_string);
+        let tier = session.tier.clone().filter(|t| matches!(t.as_str(), "T0" | "T1" | "T2" | "T3")).or_else(|| {
+            maestro_core::session::infer_tier(session.model.as_deref(), provider.as_deref(), session.harness.as_ref())
+                .map(str::to_string)
+        });
         let mut verified = VerifiedSession::new(
             SessionRef { surface: Surface::Direct, environment: None, id: session.id },
             session.cwd,
@@ -692,6 +702,9 @@ impl DirectRegistry {
         .with_lineage(lineage);
         if let Some(p) = provider {
             verified = verified.with_provider(p);
+        }
+        if let Some(m) = session.model {
+            verified = verified.with_model(m);
         }
         if let Some(t) = tier {
             verified = verified.with_tier(t);
@@ -769,8 +782,10 @@ impl DirectRegistry {
         let incarnation = format!("direct:{}:{}", session.cwd, hex_sha256(session.token.as_bytes()));
         let owner_marker = format!("direct-owner:{}", hex_sha256(session.token.as_bytes()));
         let provider = session.harness.as_ref().map(|h| h.as_str().to_string());
-        let tier =
-            maestro_core::session::infer_tier(None, provider.as_deref(), session.harness.as_ref()).map(str::to_string);
+        let tier = session.tier.clone().filter(|t| matches!(t.as_str(), "T0" | "T1" | "T2" | "T3")).or_else(|| {
+            maestro_core::session::infer_tier(session.model.as_deref(), provider.as_deref(), session.harness.as_ref())
+                .map(str::to_string)
+        });
         let mut verified = VerifiedSession::new(
             SessionRef { surface: Surface::Direct, environment: None, id: session.id },
             session.cwd,
@@ -782,6 +797,9 @@ impl DirectRegistry {
         .with_owner_marker(owner_marker);
         if let Some(p) = provider {
             verified = verified.with_provider(p);
+        }
+        if let Some(m) = session.model {
+            verified = verified.with_model(m);
         }
         if let Some(t) = tier {
             verified = verified.with_tier(t);

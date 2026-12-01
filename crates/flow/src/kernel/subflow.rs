@@ -851,6 +851,15 @@ pub fn claim_map_item(
         // FIRST (crash-recoverable without stranding), then allocate and verify the detached worktree.
         child_params.remove("base_sha");
         child_params.remove("child_worktree");
+        if child_ir.params.contains_key("workdir")
+            && !child_params.contains_key("workdir")
+            && let Some(parent_wd) = started.ir.workdir.as_deref()
+        {
+            let resolved_wd = resolve_simple_workdir(parent_wd, &started.params);
+            if !resolved_wd.is_empty() {
+                child_params.insert("workdir".to_string(), Value::String(resolved_wd));
+            }
+        }
         let mut pending_wt: Option<(PathBuf, PathBuf, String)> = None;
         if let Some(raw_wd) = child_ir.workdir.as_deref() {
             let wd_val = Value::Object(child_params.clone());
@@ -895,8 +904,9 @@ pub fn claim_map_item(
                 pending_wt = Some((base_wd, child_wt, sha));
             }
         }
+        let child_flow_name = format!("{}@{}", child_ir.flow, child_ir.version);
         let child_started = Started {
-            flow: uses.clone(),
+            flow: child_flow_name,
             ir_hash: subflow_ir_hash.clone(),
             ir: child_ir,
             params: Value::Object(child_params),
@@ -1816,8 +1826,18 @@ pub fn claim_subflow(
         }
         child_params.remove("base_sha");
         child_params.remove("child_worktree");
+        if child_ir.params.contains_key("workdir")
+            && !child_params.contains_key("workdir")
+            && let Some(parent_wd) = started.ir.workdir.as_deref()
+        {
+            let resolved_wd = resolve_simple_workdir(parent_wd, &started.params);
+            if !resolved_wd.is_empty() {
+                child_params.insert("workdir".to_string(), Value::String(resolved_wd));
+            }
+        }
+        let child_flow_name = format!("{}@{}", child_ir.flow, child_ir.version);
         let child_started = Started {
-            flow: uses.clone(),
+            flow: child_flow_name,
             ir_hash: subflow_ir_hash.clone(),
             ir: child_ir,
             params: Value::Object(child_params),
@@ -2134,9 +2154,11 @@ pub fn quiesce_subflow(
         });
     }
     let state = fold_map_state(&parent_log, node, &iteration);
+    let mut failed_meta: Option<(String, Vec<Performer>)> = None;
     let map_epoch = if let Some(sup) = state.superseded_unquiesced.get(child.as_str()) {
         sup.map_epoch
     } else if let Some(fail) = state.failed_unquiesced.get(child.as_str()) {
+        failed_meta = Some((fail.error.clone(), fail.performers.clone()));
         fail.map_epoch
     } else if state.quiesced_children.contains(child.as_str()) {
         return Ok(());
@@ -2159,6 +2181,9 @@ pub fn quiesce_subflow(
         guard.append(parent, _seq, new_ev)
     }
     .map_err(|e| SubflowError::Storage(e.to_string()))?;
+    if let Some((reason, performers)) = failed_meta {
+        maybe_emit_dead_letter(guard, parent, node, &iteration, map_epoch, item_key, child, &reason, &performers)?;
+    }
     // Additional #4: If this delayed quiescence unblocked the final item of a `CollectAll` map,
     // settle the aggregate parent `Completed` receipt immediately using the map's current inputs!
     if let Ok(post_log) = guard.log(parent)
@@ -2557,6 +2582,38 @@ pub(crate) fn maybe_settle_map_aggregate(
     if !all_settled {
         return Ok(false);
     }
+
+    // Round 2 crash recovery: If a crash happened between `SubflowFailed`+`SubflowQuiesced` and
+    // `ItemDeadLettered`, recover every missing `ItemDeadLettered` (and `MapItemSettled` if
+    // `emit: per_item`) BEFORE emitting the aggregate `Completed` receipt so dead-letter holds
+    // are never silently dropped!
+    if matches!(on_item_failure, OnItemFailure::DeadLetter) {
+        let cur_epoch = updated.latest_epoch.unwrap_or(0);
+        for k in &updated.item_order {
+            if !updated.completed.contains_key(k)
+                && !updated.dead_lettered.contains_key(k)
+                && let Some(attempts) = updated.failed_attempts.get(k)
+                && (attempts.len() as u32) > *item_retry_max
+                && let Some(last_fail) = attempts.last()
+                && let Ok(cid) = InstanceId::new(&last_fail.child_instance)
+            {
+                maybe_emit_dead_letter(
+                    guard,
+                    parent,
+                    node,
+                    &iteration,
+                    cur_epoch,
+                    k,
+                    &cid,
+                    &last_fail.error,
+                    &last_fail.performers,
+                )?;
+            }
+        }
+    }
+
+    let updated_log = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    let updated = fold_map_state(&updated_log, node, &iteration);
 
     // Build deterministic `item_key`-sorted outputs + deduplicated union of attested performers
     // across BOTH completed AND failed attempts (so a provider that participated in a failed

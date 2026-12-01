@@ -661,19 +661,27 @@ impl VerifiedSession {
 /// map to a known capability tier (fail-closed).
 pub fn infer_tier(model: Option<&str>, provider: Option<&str>, harness: Option<&Harness>) -> Option<&'static str> {
     if let Some(m) = model.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if m == "deterministic" || m == "script" || m == "local" {
+            return Some("T0");
+        }
+        let is_mini =
+            m == "mini" || m.contains("-mini") || m.contains("_mini") || m.ends_with(" mini") || m.starts_with("mini-");
+        let is_nano = m == "nano" || m.contains("-nano") || m.contains("_nano");
+        if m.contains("haiku") || is_mini || is_nano || m.contains("flash-lite") {
+            return Some("T1");
+        }
         if m.contains("opus")
             || m.contains("o1")
             || m.contains("o3")
             || m.contains("gpt-5.4")
+            || m.contains("gpt-6")
             || m.contains("codex-max")
+            || m.contains("gemini-4")
             || m.contains("gemini-3.1-pro")
             || m.contains("gemini-2.5-pro")
             || m.contains("grok-4")
         {
             return Some("T3");
-        }
-        if m.contains("haiku") || m.contains("mini") || m.contains("nano") || m.contains("flash-lite") {
-            return Some("T1");
         }
         if m.contains("sonnet")
             || m.contains("gpt-5")
@@ -684,9 +692,6 @@ pub fn infer_tier(model: Option<&str>, provider: Option<&str>, harness: Option<&
             || m.contains("claude")
         {
             return Some("T2");
-        }
-        if m == "deterministic" || m == "script" || m == "local" {
-            return Some("T0");
         }
     }
     if let Some(h) = harness {

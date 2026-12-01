@@ -221,6 +221,8 @@ impl Fx {
             pending_permissions: vec![],
             parent_id: None,
             pid: None,
+            model: None,
+            tier: None,
         });
         let t3 = T3Registry::new(match reg {
             Reg::Good => &self.t3,

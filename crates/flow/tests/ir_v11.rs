@@ -1224,7 +1224,7 @@ nodes:
     std::fs::write(&parent_path, parent_yaml).unwrap();
     let compiled = compile_with_path(parent_yaml, Some(&parent_path)).unwrap();
     use std::os::unix::process::CommandExt;
-    let mut worker_proc = std::process::Command::new("/bin/sleep").arg("1").process_group(0).spawn().unwrap();
+    let mut worker_proc = std::process::Command::new("/bin/sleep").arg("30").process_group(0).spawn().unwrap();
     let worker_pgid = worker_proc.id();
     let cg = tmp.path().join("cg_t19");
     std::fs::create_dir_all(&cg).unwrap();
@@ -1241,8 +1241,8 @@ nodes:
     let ch1 = InstanceId::new(c1.inputs.get("__map_child_instance").unwrap()).unwrap();
     let w1 = kernel::claim(&mut ledger, &owner, &ch1, "step").unwrap();
     let _ = kernel::complete(&mut ledger, &owner, &w1.token, json!({}), &Limits::default()).unwrap();
-    // Wait for both the 1s worker process and the 1s step cancel_after to expire cleanly.
     std::thread::sleep(std::time::Duration::from_millis(1200));
+    let _ = worker_proc.kill();
     let _ = worker_proc.wait();
     std::fs::write(cg.join("cgroup.procs"), "").unwrap();
     std::fs::write(cg.join("cgroup.events"), "populated 0\n").unwrap();
@@ -1362,4 +1362,462 @@ nodes:
     let err = kernel::authorize_graph(&mut ledger, &owner, &fi2, "compile_graph", &sc.ir_hash, base_sha, None)
         .expect_err("70 * 32 = 2240 > MAX_SPAWN must be refused at authorize_graph");
     assert_eq!(err.code(), "fork_bomb_bound");
+}
+
+/// P20 Round 2: Dynamically compiled child subflow MUST write `Started.flow = <ir.flow>@<ir.version>`,
+/// inherit parent resolved `workdir`, and allow claiming and completing its child nodes cleanly.
+#[test]
+fn t21_round2_authorized_dynamic_child_claims_and_completes_end_to_end() {
+    let (tmp, mut ledger) = make_ledger();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let base_sha = "1111111111111111111111111111111111111111";
+    let parent_yaml = format!(
+        r#"
+flow: dyn_parent
+version: 1
+params: [base_sha]
+workdir: {}
+nodes:
+  architect:
+    class: pure
+    run: [/usr/bin/true]
+  compile_graph:
+    class: compile
+    needs: [architect]
+    from: "architect.outputs.graph"
+  run_graph:
+    class: subflow
+    needs: [compile_graph]
+    uses: dynamic(compile_graph)
+"#,
+        repo.display()
+    );
+    let compiled = compile(&parent_yaml).unwrap();
+    use std::os::unix::process::CommandExt;
+    let mut worker_proc = std::process::Command::new("/bin/sleep").arg("30").process_group(0).spawn().unwrap();
+    let worker_pgid = worker_proc.id();
+    let cg = tmp.path().join("cg_t21");
+    std::fs::create_dir_all(&cg).unwrap();
+    std::fs::write(cg.join("cgroup.procs"), format!("{worker_pgid}\n")).unwrap();
+    std::fs::write(cg.join("cgroup.events"), "populated 1\n").unwrap();
+    let owner = session("s-r2-dyn", Harness::ClaudeCode, "claudeAgent", "T3", vec!["root".into()])
+        .with_worker_pgid(worker_pgid)
+        .with_worker_cgroup(cg.display().to_string());
+    let fi = start(&mut ledger, &owner, &compiled, json!({ "base_sha": base_sha })).unwrap().instance;
+
+    let graph = json!({
+        "schema": "execution-graph@1",
+        "intent": { "initiative_id": "BRO-4284", "objective": "Dynamic child exec", "base_sha": base_sha },
+        "tasks": [
+            { "id": "t_only", "kind": "test", "tier": "T1", "posture": "read_only", "oracle": "/usr/bin/true" }
+        ]
+    });
+    let ac = kernel::claim(&mut ledger, &owner, &fi, "architect").unwrap();
+    kernel::complete(&mut ledger, &owner, &ac.token, json!({ "graph": graph }), &Limits::default()).unwrap();
+
+    let cc = kernel::claim(&mut ledger, &owner, &fi, "compile_graph").unwrap();
+    kernel::complete(&mut ledger, &owner, &cc.token, json!({}), &Limits::default()).unwrap();
+    let log = ledger.lock_instance(&fi).unwrap().log(&fi).unwrap();
+    let sc = log
+        .events
+        .iter()
+        .find_map(|e| {
+            (e.kind == SubflowCompiled::KIND).then(|| serde_json::from_value::<SubflowCompiled>(e.body.clone()).ok())?
+        })
+        .unwrap();
+    assert_eq!(sc.ir.workdir.as_deref(), Some("{{params.workdir}}"));
+
+    kernel::authorize_graph(&mut ledger, &owner, &fi, "compile_graph", &sc.ir_hash, base_sha, None).unwrap();
+
+    // Claim dynamic subflow -> child instance starts with valid Started.flow and resolved workdir!
+    let rc = kernel::claim(&mut ledger, &owner, &fi, "run_graph").unwrap();
+    let child_id = InstanceId::new(rc.inputs.get("__subflow_child_instance").unwrap()).unwrap();
+    let child_claim = kernel::claim(&mut ledger, &owner, &child_id, "t_only").unwrap();
+    let child_done =
+        kernel::complete(&mut ledger, &owner, &child_claim.token, json!({ "ok": true }), &Limits::default()).unwrap();
+    let _ = worker_proc.kill();
+    let _ = worker_proc.wait();
+    assert!(matches!(child_done, Completion::Completed { .. }), "child node must complete cleanly: {child_done:?}");
+}
+
+/// P20 Round 2: `authorize_graph` MUST accept `asks.rs`'s real `answer_option` / `answer_note`
+/// contract and strictly reject defaulted answers (`defaulted_at != null`) and declines.
+#[test]
+fn t22_round2_authorize_graph_accepts_asks_answer_option_and_rejects_defaulted() {
+    let (_tmp, mut ledger) = make_ledger();
+    let base_sha = "2222222222222222222222222222222222222222";
+    let parent_yaml = r#"
+flow: dyn_ask_contract
+version: 1
+params: [base_sha]
+workdir: /tmp
+nodes:
+  architect:
+    class: pure
+    run: [/usr/bin/true]
+  compile_graph:
+    class: compile
+    needs: [architect]
+    from: "architect.outputs.graph"
+  approve_graph:
+    class: human
+    needs: [compile_graph]
+    ask: "Approve irreversible graph?"
+  run_graph:
+    class: subflow
+    needs: [compile_graph]
+    uses: dynamic(compile_graph)
+"#;
+    let compiled = compile(parent_yaml).unwrap();
+    let owner = session("s-r2-ask", Harness::ClaudeCode, "claudeAgent", "T3", vec!["root".into()]);
+    let irrev_graph = json!({
+        "schema": "execution-graph@1",
+        "intent": { "initiative_id": "BRO-4284", "objective": "Irreversible op", "base_sha": base_sha },
+        "tasks": [
+            {
+                "id": "t_irrev",
+                "kind": "test",
+                "tier": "T2",
+                "posture": "read_only",
+                "reversibility_class": "irreversible",
+                "oracle": "/usr/bin/true"
+            }
+        ]
+    });
+
+    // Helper to start + compile up to approve_graph
+    let setup = |ledger: &mut Ledger| -> (InstanceId, String, BTreeMap<String, String>) {
+        let fi = start(ledger, &owner, &compiled, json!({ "base_sha": base_sha })).unwrap().instance;
+        let ac = kernel::claim(ledger, &owner, &fi, "architect").unwrap();
+        kernel::complete(ledger, &owner, &ac.token, json!({ "graph": irrev_graph }), &Limits::default()).unwrap();
+        let cc = kernel::claim(ledger, &owner, &fi, "compile_graph").unwrap();
+        kernel::complete(ledger, &owner, &cc.token, json!({}), &Limits::default()).unwrap();
+        let log = ledger.lock_instance(&fi).unwrap().log(&fi).unwrap();
+        let sc = log
+            .events
+            .iter()
+            .find_map(|e| {
+                (e.kind == SubflowCompiled::KIND)
+                    .then(|| serde_json::from_value::<SubflowCompiled>(e.body.clone()).ok())?
+            })
+            .unwrap();
+        let comp = log
+            .events
+            .iter()
+            .rev()
+            .find_map(|e| {
+                (e.kind == maestro_flow::kernel::events::Completed::KIND)
+                    .then(|| serde_json::from_value::<maestro_flow::kernel::events::Completed>(e.body.clone()).ok())?
+                    .filter(|c| c.node == "compile_graph")
+            })
+            .unwrap();
+        let mut inputs = BTreeMap::new();
+        inputs.insert("compile_graph".to_string(), maestro_flow::kernel::events::receipt_digest(&comp.outputs, None));
+        (fi, sc.ir_hash, inputs)
+    };
+
+    // Case 1: Defaulted answer MUST be rejected even if answer_option == "approve"
+    let (fi_def, ir_def, inp_def) = setup(&mut ledger);
+    {
+        let mut g = ledger.lock_instance(&fi_def).unwrap();
+        let seq = g.log(&fi_def).unwrap().seq();
+        let ev = maestro_flow::kernel::events::Answered {
+            node: "approve_graph".into(),
+            iteration: Default::default(),
+            inputs: inp_def,
+            ask_id: "ask-def".into(),
+            ledger: "demo.yaml".into(),
+            row_hash: "sha256:def".into(),
+            source: "origin/main".into(),
+            audit: None,
+            outputs: json!({ "answer_option": "approve", "defaulted_at": "2026-11-30T00:00:00Z" }),
+        }
+        .to_event()
+        .unwrap();
+        g.append(&fi_def, seq, ev).unwrap();
+    }
+    let err_def = kernel::authorize_graph(&mut ledger, &owner, &fi_def, "compile_graph", &ir_def, base_sha, None)
+        .expect_err("defaulted answer MUST NOT authorize owner-approval graph");
+    assert_eq!(err_def.code(), "owner_approval_required");
+
+    // Case 2: Non-defaulted asks.rs `answer_option: "approve"` MUST succeed
+    let (fi_ok, ir_ok, inp_ok) = setup(&mut ledger);
+    {
+        let mut g = ledger.lock_instance(&fi_ok).unwrap();
+        let seq = g.log(&fi_ok).unwrap().seq();
+        let ev = maestro_flow::kernel::events::Answered {
+            node: "approve_graph".into(),
+            iteration: Default::default(),
+            inputs: inp_ok,
+            ask_id: "ask-ok".into(),
+            ledger: "demo.yaml".into(),
+            row_hash: "sha256:ok".into(),
+            source: "origin/main".into(),
+            audit: None,
+            outputs: json!({ "answer_option": "approve", "answer_note": "lgtm", "defaulted_at": null }),
+        }
+        .to_event()
+        .unwrap();
+        g.append(&fi_ok, seq, ev).unwrap();
+    }
+    kernel::authorize_graph(&mut ledger, &owner, &fi_ok, "compile_graph", &ir_ok, base_sha, Some("approve_graph"))
+        .expect("normal asks.rs answer_option=approve must authorize graph");
+}
+
+/// P20 Round 2: Relative oracle binary paths (./fixtures/true), o3-mini tier boundary, and
+/// duplicate JSON object keys must all be caught deterministically.
+#[test]
+fn t23_round2_oracle_relative_path_blocked_and_o3_mini_is_t1_and_duplicate_keys_rejected() {
+    let policy = CompilePolicy::default();
+    assert!(
+        maestro_flow::kernel::execution_graph::parse_safe_oracle_argv("./fixtures/true", &policy.allowed_oracle_bins)
+            .is_err(),
+        "relative path ./fixtures/true MUST NOT pass safe oracle allowlist"
+    );
+    assert!(
+        maestro_flow::kernel::execution_graph::parse_safe_oracle_argv("../bin/true", &policy.allowed_oracle_bins)
+            .is_err(),
+        "parent-relative path ../bin/true MUST NOT pass safe oracle allowlist"
+    );
+    assert!(
+        maestro_flow::kernel::execution_graph::parse_safe_oracle_argv("/usr/bin/true", &policy.allowed_oracle_bins)
+            .is_ok(),
+        "trusted /usr/bin/true must pass"
+    );
+
+    // o3-mini must be T1, never T3; gpt-6 / gemini-4 must be T3
+    assert_eq!(maestro_core::session::infer_tier(Some("o3-mini"), Some("openai"), None), Some("T1"));
+    assert_eq!(maestro_core::session::infer_tier(Some("o3"), Some("openai"), None), Some("T3"));
+    assert_eq!(maestro_core::session::infer_tier(Some("gpt-6.2-sol"), Some("openai"), None), Some("T3"));
+    assert_eq!(maestro_core::session::infer_tier(Some("gemini-4-neon"), Some("google"), None), Some("T3"));
+
+    // Duplicate JSON object keys must be rejected before typed validation
+    let dup = r#"{"schema":"execution-graph@1","intent":{"initiative_id":"x","objective":"y","base_sha":"abc"},"tasks":[{"id":"t1","kind":"test","tier":"T1","posture":"read_only","reversibility_class":"irreversible","reversibility_class":"reversible","oracle":"/usr/bin/true"}]}"#;
+    let err = maestro_flow::kernel::execution_graph::parse_execution_graph_value(dup)
+        .expect_err("duplicate object keys MUST be rejected");
+    assert!(err.to_string().contains("duplicate object key"), "unexpected err: {err}");
+}
+
+/// P20 Round 2: Combined global MAX_SPAWN across multiple dynamic compile nodes + RFC 8785
+/// Appendix B JCS number formatting and UTF-16 key ordering.
+#[test]
+fn t24_round2_combined_dynamic_max_spawn_and_jcs_appendix_b_rfc8785() {
+    // 1. RFC 8785 Appendix B numbers & UTF-16 key ordering
+    let nums = json!([
+        f64::from_bits(0x4430000000000000), // 2^68 -> 295147905179352830000
+        f64::from_bits(0x43143ff3c1cb0959), // 1424953923781206.2
+        9223372036854775808.0_f64,          // 2^63 -> 9223372036854776000
+    ]);
+    let bytes = maestro_flow::kernel::events::canonical_json_bytes(&nums).unwrap();
+    assert_eq!(String::from_utf8(bytes).unwrap(), "[295147905179352830000,1424953923781206.2,9223372036854776000]");
+    let unicode_obj = json!({ "\u{e000}": 1, "\u{1f600}": 2 });
+    let ubytes = maestro_flow::kernel::events::canonical_json_bytes(&unicode_obj).unwrap();
+    assert_eq!(String::from_utf8(ubytes).unwrap(), "{\"😀\":2,\"\u{e000}\":1}");
+
+    // 2. Two dynamic compile nodes whose combined fanout exceeds MAX_SPAWN (2048)
+    let (_tmp, mut ledger) = make_ledger();
+    let base_sha = "3333333333333333333333333333333333333333";
+    let parent_yaml = r#"
+flow: dual_dyn_cap
+version: 1
+params: [base_sha]
+workdir: /tmp
+nodes:
+  a1:
+    class: pure
+    run: [/usr/bin/true]
+  c1:
+    class: compile
+    needs: [a1]
+    from: "a1.outputs.graph"
+  m1:
+    class: map
+    needs: [a1, c1]
+    over: ".nodes.a1.outputs.items"
+    item_key: ".id"
+    uses: dynamic(c1)
+    max_items: 32
+  c2:
+    class: compile
+    needs: [a1]
+    from: "a1.outputs.graph"
+  m2:
+    class: map
+    needs: [a1, c2]
+    over: ".nodes.a1.outputs.items"
+    item_key: ".id"
+    uses: dynamic(c2)
+    max_items: 32
+"#;
+    let compiled = compile(parent_yaml).unwrap();
+    let owner = session("s-r2-cap", Harness::ClaudeCode, "claudeAgent", "T3", vec!["root".into()]);
+    let fi = start(&mut ledger, &owner, &compiled, json!({ "base_sha": base_sha })).unwrap().instance;
+    // Graph with estimated_spawn_count = 43 (1 + 6 + 36) -> one map = 43*32 = 1376 <= 2048; two maps = 2752 > 2048!
+    let graph = json!({
+        "schema": "execution-graph@1",
+        "intent": { "initiative_id": "BRO-4284", "objective": "Dual cap", "base_sha": base_sha },
+        "tasks": [
+            {
+                "id": "t_a",
+                "kind": "test",
+                "tier": "T1",
+                "posture": "read_only",
+                "oracle": "/usr/bin/true",
+                "decomposition": { "allowed": true, "max_depth": 2, "max_children": 6 }
+            }
+        ]
+    });
+    let ac = kernel::claim(&mut ledger, &owner, &fi, "a1").unwrap();
+    kernel::complete(
+        &mut ledger,
+        &owner,
+        &ac.token,
+        json!({ "graph": graph, "items": [{"id": "x"}] }),
+        &Limits::default(),
+    )
+    .unwrap();
+
+    let cc1 = kernel::claim(&mut ledger, &owner, &fi, "c1").unwrap();
+    kernel::complete(&mut ledger, &owner, &cc1.token, json!({}), &Limits::default()).unwrap();
+    let cc2 = kernel::claim(&mut ledger, &owner, &fi, "c2").unwrap();
+    kernel::complete(&mut ledger, &owner, &cc2.token, json!({}), &Limits::default()).unwrap();
+    let log = ledger.lock_instance(&fi).unwrap().log(&fi).unwrap();
+    let sc_hash = |node_id: &str| {
+        log.events
+            .iter()
+            .find_map(|e| {
+                (e.kind == SubflowCompiled::KIND)
+                    .then(|| serde_json::from_value::<SubflowCompiled>(e.body.clone()).ok())?
+                    .filter(|s| s.node == node_id)
+                    .map(|s| s.ir_hash)
+            })
+            .unwrap()
+    };
+    kernel::authorize_graph(&mut ledger, &owner, &fi, "c1", &sc_hash("c1"), base_sha, None).unwrap();
+    let err2 = kernel::authorize_graph(&mut ledger, &owner, &fi, "c2", &sc_hash("c2"), base_sha, None)
+        .expect_err("combined dynamic fanout > MAX_SPAWN must be refused on second authorization");
+    assert_eq!(err2.code(), "fork_bomb_bound");
+}
+
+/// P20 Round 2: Crash between `SubflowFailed`+`SubflowQuiesced` and `ItemDeadLettered` MUST
+/// still hold `stop::open` (`refuses_stop == true`) and recover `ItemDeadLettered` before settling
+/// the map aggregate `Completed` receipt.
+#[test]
+fn t25_round2_crash_between_quiesce_and_deadletter_recovers_and_holds_stop_gate() {
+    let (tmp, mut ledger) = make_ledger();
+    std::fs::write(
+        tmp.path().join("child_dl_crash.yaml"),
+        "flow: child_dl_crash\nversion: 1\nparams: []\nworkdir: /tmp\nnodes:\n  step:\n    class: pure\n    run: [/usr/bin/false]\n    retry: {attempts: 1}\n",
+    )
+    .unwrap();
+    let parent_yaml = r#"
+flow: parent_dl_crash
+version: 1
+params: []
+workdir: /tmp
+nodes:
+  plan:
+    class: pure
+    run: [/usr/bin/true]
+  fanout:
+    class: map
+    needs: [plan]
+    over: ".nodes.plan.outputs.items"
+    item_key: ".id"
+    uses: child_dl_crash@1
+    emit: per_item
+    on_item_failure: dead_letter
+    item_retry: { max: 0 }
+    max_items: 4
+"#;
+    let parent_path = tmp.path().join("parent_dl_crash.yaml");
+    std::fs::write(&parent_path, parent_yaml).unwrap();
+    let compiled = compile_with_path(parent_yaml, Some(&parent_path)).unwrap();
+    use std::os::unix::process::CommandExt;
+    let mut worker_proc = std::process::Command::new("/bin/sleep").arg("30").process_group(0).spawn().unwrap();
+    let worker_pgid = worker_proc.id();
+    let cg = tmp.path().join("cg_t25");
+    std::fs::create_dir_all(&cg).unwrap();
+    std::fs::write(cg.join("cgroup.procs"), format!("{worker_pgid}\n")).unwrap();
+    std::fs::write(cg.join("cgroup.events"), "populated 1\n").unwrap();
+    let owner = session("s-r2-crash", Harness::ClaudeCode, "claudeAgent", "T3", vec!["root".into()])
+        .with_worker_pgid(worker_pgid)
+        .with_worker_cgroup(cg.display().to_string());
+    let fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
+
+    let cp = kernel::claim(&mut ledger, &owner, &fi, "plan").unwrap();
+    kernel::complete(&mut ledger, &owner, &cp.token, json!({ "items": [{"id": "bad1"}] }), &Limits::default()).unwrap();
+    let c1 = kernel::claim(&mut ledger, &owner, &fi, "fanout").unwrap();
+    let ch1 = InstanceId::new(c1.inputs.get("__map_child_instance").unwrap()).unwrap();
+    let w1 = kernel::claim(&mut ledger, &owner, &ch1, "step").unwrap();
+    let _ = kernel::complete(&mut ledger, &owner, &w1.token, json!({}), &Limits::default()).unwrap();
+    let _ = worker_proc.kill();
+    let _ = worker_proc.wait();
+
+    // Simulate a crash right after SubflowFailed + SubflowQuiesced, BEFORE ItemDeadLettered was appended.
+    {
+        let mut g = ledger.lock_instance(&fi).unwrap();
+        let seq = g.log(&fi).unwrap().seq();
+        let sf = maestro_flow::kernel::events::SubflowFailed {
+            node: "fanout".into(),
+            iteration: Default::default(),
+            map_epoch: 0,
+            item_key: "bad1".into(),
+            retry_attempt: 0,
+            child_instance: ch1.to_string(),
+            error: "child failed".into(),
+            performers: Vec::new(),
+        }
+        .to_event()
+        .unwrap();
+        g.append(&fi, seq, sf).unwrap();
+        let sq = maestro_flow::kernel::events::SubflowQuiesced {
+            node: "fanout".into(),
+            iteration: Default::default(),
+            map_epoch: 0,
+            item_key: "bad1".into(),
+            child_instance: ch1.to_string(),
+            termination_receipt: "no_live_worker:simulated".into(),
+        }
+        .to_event()
+        .unwrap();
+        g.append(&fi, seq + 1, sq).unwrap();
+    }
+
+    // 1. Even BEFORE recovery runs, stop::open MUST hold refuses_stop == true on parent fi!
+    let reader = Reader::new(&tmp.path().join("flows"), Options::default()).unwrap();
+    let pre =
+        stop::open(&reader.lock().unwrap(), &owner, maestro_flow::clock::now(), &|_, _| kernel::AnswerSeen::Open)
+            .unwrap();
+    assert!(
+        pre.instances.iter().any(|i| i.instance == fi.as_str() && i.refuses_stop()),
+        "unrecovered dead-letter crash window must hold stop gate on parent fi"
+    );
+
+    // 2. Next map claim settles aggregate AND recovers ItemDeadLettered first!
+    let _ = kernel::claim(&mut ledger, &owner, &fi, "fanout");
+    let log = ledger.lock_instance(&fi).unwrap().log(&fi).unwrap();
+    assert!(
+        log.events.iter().any(|e| e.kind == ItemDeadLettered::KIND),
+        "maybe_settle_map_aggregate must recover missing ItemDeadLettered before emitting Completed"
+    );
+    let mid =
+        stop::open(&reader.lock().unwrap(), &owner, maestro_flow::clock::now(), &|_, _| kernel::AnswerSeen::Open)
+            .unwrap();
+    assert!(
+        mid.instances.iter().any(|i| i.instance == fi.as_str() && i.refuses_stop()),
+        "recovered dead-letter must keep stop gate open on parent fi"
+    );
+
+    // 3. Explicit acknowledgment releases stop gate on parent fi
+    kernel::acknowledge_dead_letter(&mut ledger, &owner, &fi, "fanout", "bad1", "triaged after crash").unwrap();
+    let post =
+        stop::open(&reader.lock().unwrap(), &owner, maestro_flow::clock::now(), &|_, _| kernel::AnswerSeen::Open)
+            .unwrap();
+    assert!(
+        !post.instances.iter().any(|i| i.instance == fi.as_str() && i.refuses_stop()),
+        "ack must release stop gate on parent fi: {:?}",
+        post.instances
+    );
 }

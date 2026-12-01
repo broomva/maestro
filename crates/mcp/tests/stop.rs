@@ -94,6 +94,8 @@ fn fx() -> Fx {
             pending_permissions: vec![],
             parent_id: None,
             pid: None,
+            model: None,
+            tier: None,
         });
     }
     let mut paths = Paths::under(&root);

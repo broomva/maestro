@@ -290,8 +290,62 @@ pub(crate) fn assess(
         }
     }
     if !retired {
+        let mut seen_dl: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
         for dl in unacknowledged_dead_letters(log) {
+            seen_dl.insert((dl.node.clone(), dl.item_key.clone()));
             work.push(Work::DeadLetter { node: dl.node, item_key: dl.item_key, child_instance: dl.child_instance });
+        }
+        // Crash recovery: if a crash occurred between `SubflowFailed`+`SubflowQuiesced` and
+        // `ItemDeadLettered`, an exhausted `OnItemFailure::DeadLetter` item MUST still hold the
+        // stop gate open until recovered or explicitly acknowledged.
+        let acked: std::collections::BTreeSet<(String, super::ir::Iteration, u64, String)> = log
+            .events
+            .iter()
+            .filter_map(|ev| {
+                (ev.kind == super::events::DeadLetterAcknowledged::KIND)
+                    .then(|| serde_json::from_value::<super::events::DeadLetterAcknowledged>(ev.body.clone()).ok())
+                    .flatten()
+                    .map(|a| (a.node, a.iteration, a.map_epoch, a.item_key))
+            })
+            .collect();
+        for (node_name, node_def) in &started.ir.nodes {
+            if let super::ir::Class::Map {
+                on_item_failure: super::ir::OnItemFailure::DeadLetter, item_retry_max, ..
+            } = &node_def.class
+            {
+                let iters: std::collections::BTreeSet<super::ir::Iteration> = log
+                    .events
+                    .iter()
+                    .filter_map(|ev| {
+                        (ev.kind == super::events::MapExpanded::KIND)
+                            .then(|| serde_json::from_value::<super::events::MapExpanded>(ev.body.clone()).ok())
+                            .flatten()
+                            .filter(|me| me.node == *node_name)
+                            .map(|me| me.iteration)
+                    })
+                    .collect();
+                for iter in iters {
+                    let st = super::subflow::fold_map_state(log, node_name, &iter);
+                    let cur_epoch = st.latest_epoch.unwrap_or(0);
+                    for k in &st.item_order {
+                        if st.completed.contains_key(k) || st.in_flight.contains_key(k) {
+                            continue;
+                        }
+                        if let Some(attempts) = st.failed_attempts.get(k)
+                            && (attempts.len() as u32) > *item_retry_max
+                            && !acked.contains(&(node_name.clone(), iter.clone(), cur_epoch, k.clone()))
+                            && seen_dl.insert((node_name.clone(), k.clone()))
+                        {
+                            let child_instance = attempts.last().map(|f| f.child_instance.clone()).unwrap_or_default();
+                            work.push(Work::DeadLetter {
+                                node: node_name.clone(),
+                                item_key: k.clone(),
+                                child_instance,
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
     if !retired && super::subflow::has_unsettled_subflows(log) && work.is_empty() {

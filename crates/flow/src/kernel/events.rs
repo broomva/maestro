@@ -792,17 +792,6 @@ fn write_jcs_f64(out: &mut String, f: f64) -> Result<(), String> {
         return Ok(());
     }
     let abs = f.abs();
-    if f.fract() == 0.0 && abs < 1e21 {
-        // Exact integer-valued float: avoid trailing `.0`.
-        if abs <= (i64::MAX as f64) {
-            out.push_str(&(f as i64).to_string());
-            return Ok(());
-        }
-        // Large exact integer < 1e21: format fixed with 0 decimals.
-        use std::fmt::Write as _;
-        let _ = write!(out, "{f:.0}");
-        return Ok(());
-    }
     if !(1e-6..1e21).contains(&abs) {
         // Scientific notation: Rust `{:e}` omits `+` for positive exponents; JCS requires `e+`.
         let raw = format!("{f:e}");
@@ -818,8 +807,41 @@ fn write_jcs_f64(out: &mut String, f: f64) -> Result<(), String> {
         }
         return Ok(());
     }
-    // Plain shortest decimal representation (Ryū-equivalent in Rust std).
-    out.push_str(&f.to_string());
+    // Plain shortest round-trip decimal representation with ECMA-262 ties-to-even
+    // (`serde_json` uses Ryū). For `1e-6 <= |f| < 1e21`, ECMA-262 / RFC 8785 §3.2.2.3
+    // requires non-exponential form; expand Ryū's scientific notation (which starts at 1e16)
+    // using its exact shortest significand digits.
+    let raw = serde_json::to_string(&f).map_err(|e| format!("float encode failed: {e}"))?;
+    let (sign, unsigned) = raw.strip_prefix('-').map_or(("", raw.as_str()), |rest| ("-", rest));
+    if let Some((mant, exp_str)) = unsigned.split_once(['e', 'E']) {
+        let exp: i32 = exp_str.parse().map_err(|_| format!("invalid exponent in {raw}"))?;
+        let digits: String = mant.chars().filter(|&c| c != '.').collect();
+        let int_digits = mant.find('.').unwrap_or(mant.len()) as i32;
+        let dec_pos = int_digits + exp;
+        out.push_str(sign);
+        if dec_pos <= 0 {
+            out.push_str("0.");
+            for _ in 0..(-dec_pos) {
+                out.push('0');
+            }
+            out.push_str(&digits);
+        } else if (dec_pos as usize) >= digits.len() {
+            out.push_str(&digits);
+            for _ in 0..((dec_pos as usize) - digits.len()) {
+                out.push('0');
+            }
+        } else {
+            let split = dec_pos as usize;
+            out.push_str(&digits[..split]);
+            out.push('.');
+            out.push_str(&digits[split..]);
+        }
+    } else if let Some(int_part) = unsigned.strip_suffix(".0") {
+        out.push_str(sign);
+        out.push_str(int_part);
+    } else {
+        out.push_str(&raw);
+    }
     Ok(())
 }
 

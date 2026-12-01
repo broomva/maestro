@@ -1567,6 +1567,20 @@ pub fn claim_as(
                     && st.failed_unquiesced.is_empty()
                     && st.superseded_unquiesced.is_empty()
                 {
+                    if matches!(
+                        on_item_failure,
+                        super::ir::OnItemFailure::CollectAll | super::ir::OnItemFailure::DeadLetter
+                    ) && super::subflow::maybe_settle_map_aggregate(
+                        &mut guard,
+                        instance,
+                        node,
+                        enabled.iteration.clone(),
+                        enabled.inputs.clone(),
+                    )
+                    .unwrap_or(false)
+                    {
+                        return Err(Refusal::NotEnabled { node: node.to_string(), state: "done".to_string() }.into());
+                    }
                     return Err(Refusal::AttemptsExhausted { node: node.to_string(), attempts: *item_retry_max }.into());
                 }
                 let _ = skipped_by_conflict;
@@ -1957,18 +1971,46 @@ pub fn authorize_graph(
         .into());
     }
 
-    // P1 #15: Enforce global `MAX_SPAWN` across any dynamic `Class::Map` / `Class::Subflow`
-    // consumer referencing `dynamic(<compile_node>)`!
+    // P1 #15 + Round 2: Enforce global `MAX_SPAWN` across ALL already-authorized dynamic
+    // authorizations in this instance PLUS any dynamic `Class::Map` / `Class::Subflow` consumer
+    // referencing `dynamic(<compile_node>)`!
     let compiled_spawn = compiled.estimated_spawn_count.unwrap_or_else(|| compiled.ir.nodes.len().max(1));
-    let dynamic_tag = format!("dynamic({compile_node})");
+    let mut effective_spawns: BTreeMap<String, usize> = BTreeMap::new();
+    // Collect latest `SubflowCompiled` estimated spawn count per (node, ir_hash).
+    let mut compiled_spawns_by_hash: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for ev in &log.events {
+        if ev.kind == super::events::SubflowCompiled::KIND
+            && let Ok(sc) = serde_json::from_value::<super::events::SubflowCompiled>(ev.body.clone())
+        {
+            let cnt = sc.estimated_spawn_count.unwrap_or_else(|| sc.ir.nodes.len().max(1));
+            compiled_spawns_by_hash.insert((sc.node, sc.ir_hash), cnt);
+        }
+    }
+    for ev in &log.events {
+        if ev.kind == super::events::GraphAuthorized::KIND
+            && let Ok(ga) = serde_json::from_value::<super::events::GraphAuthorized>(ev.body.clone())
+            && ga.node != compile_node
+            && let Some(&cnt) = compiled_spawns_by_hash.get(&(ga.node.clone(), ga.ir_hash.clone()))
+        {
+            effective_spawns.insert(ga.node, cnt);
+        }
+    }
+    effective_spawns.insert(compile_node.to_string(), compiled_spawn);
+
     let mut dynamic_total: usize = started.ir.nodes.len();
     for n in started.ir.nodes.values() {
-        let mult = match &n.class {
-            Class::Map { uses, max_items, .. } if uses == &dynamic_tag => (*max_items as usize).max(1),
-            Class::Subflow { uses, .. } if uses == &dynamic_tag => 1usize,
+        let (uses_str, mult) = match &n.class {
+            Class::Map { uses, max_items, .. } => (uses.as_str(), (*max_items as usize).max(1)),
+            Class::Subflow { uses, .. } => (uses.as_str(), 1usize),
             _ => continue,
         };
-        let added = compiled_spawn.checked_mul(mult).ok_or_else(|| Refusal::CompileFailed {
+        let Some(ref_compile) = super::ir::parse_dynamic_uses(uses_str) else {
+            continue;
+        };
+        let Some(&spawn_cnt) = effective_spawns.get(ref_compile) else {
+            continue;
+        };
+        let added = spawn_cnt.checked_mul(mult).ok_or_else(|| Refusal::CompileFailed {
             node: compile_node.to_string(),
             code: "fork_bomb_bound",
             detail: "dynamic fan-out spawn count overflows".into(),
@@ -1983,7 +2025,7 @@ pub fn authorize_graph(
                 node: compile_node.to_string(),
                 code: "fork_bomb_bound",
                 detail: format!(
-                    "dynamic fan-out total spawn count {dynamic_total} ({compiled_spawn} * {mult}) exceeds MAX_SPAWN ({})",
+                    "dynamic fan-out combined spawn count {dynamic_total} ({spawn_cnt} * {mult}) exceeds MAX_SPAWN ({})",
                     super::ir::MAX_SPAWN
                 ),
             }
@@ -1991,7 +2033,9 @@ pub fn authorize_graph(
         }
     }
 
-    // P0 #2: Non-circular owner approval via attested `Answered` on a `Class::Human` gate!
+    // P0 #2 + Round 2: Non-circular owner approval via attested `Answered` on a `Class::Human`
+    // gate! Recognizes the real `asks.rs` output contract (`answer_option`, `answer`,
+    // `answer_note`, `defaulted_at`) and strictly rejects defaulted answers.
     let mut approved_node_name: Option<String> = None;
     let mut approved_ask_id: Option<String> = None;
     if compiled.requires_owner_approval {
@@ -2014,6 +2058,10 @@ pub fn authorize_graph(
             if !matches!(h_node.class, Class::Human { .. }) {
                 return None;
             }
+            // A defaulted ask answer can NEVER authorize an owner-approval-required graph.
+            if ans.outputs.get("defaulted_at").is_some_and(|v| !v.is_null()) {
+                return None;
+            }
             let bound = ans
                 .inputs
                 .get(compile_node)
@@ -2023,13 +2071,15 @@ pub fn authorize_graph(
             }
             let opt_str = ans
                 .outputs
-                .get("option")
+                .get("answer_option")
+                .or_else(|| ans.outputs.get("option"))
                 .or_else(|| ans.outputs.get("decision"))
                 .and_then(Value::as_str)
                 .map(str::trim);
             let ans_str = ans
                 .outputs
                 .get("answer")
+                .or_else(|| ans.outputs.get("answer_note"))
                 .or_else(|| ans.outputs.get("value"))
                 .and_then(Value::as_str)
                 .or_else(|| ans.outputs.as_str())
