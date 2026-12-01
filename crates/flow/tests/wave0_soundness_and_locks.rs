@@ -26,7 +26,14 @@ fn child_worker_session(id: &str, cgroup_dir: &std::path::Path) -> VerifiedSessi
         .with_worker_cgroup(cgroup_dir.to_string_lossy().to_string())
 }
 
+/// Guard evaluator subprocess entry point for this integration test binary.
+#[test]
+fn guard_process_entry() {
+    maestro_flow::kernel::guard_entry();
+}
+
 fn make_ledger() -> (TempDir, Ledger) {
+    maestro_flow::kernel::guard_entry();
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("flows");
     let ledger = Ledger::open(&root, &HostId::new("mac").unwrap(), Options::default()).unwrap();
@@ -1284,4 +1291,268 @@ nodes:
     assert_eq!(c1_v2.inputs.get("__map_item_key").map(String::as_str), Some("k1"));
     let child1_v2 = c1_v2.inputs.get("__map_child_instance").unwrap();
     assert_ne!(child1_v2, child1.as_str(), "same-key payload drift must spawn a fresh child in new epoch");
+}
+
+#[test]
+fn copilot_hydrated_blob_budget_caps_repeated_refs() {
+    let _env = ENV_LOCK.lock().unwrap();
+    maestro_flow::blobs::set_blob_refs_override(Some(true));
+    let (_tmp, ledger) = make_ledger();
+    let id = maestro_flow::InstanceId::new("fi_blob_budget").unwrap();
+    let mut g = ledger.lock_instance(&id).unwrap();
+    // Each payload is ~2 MiB serialized JSON (>16 KiB -> externalized to a single deduplicated blob).
+    // 32 appends = ~64 MiB; the 33rd must be refused by MAX_HYDRATED_LOG_BYTES at write time!
+    let big = "x".repeat(2 * 1024 * 1024);
+    let mut seq = 0u64;
+    let mut hit_limit = false;
+    for _ in 0..35 {
+        let ev = maestro_flow::NewEvent { kind: "Completed".to_string(), body: json!({ "outputs": { "blob": big } }) };
+        match g.append(&id, seq, ev) {
+            Ok(_) => seq += 1,
+            Err(maestro_flow::FlowError::TooLarge { what: "hydrated log", .. }) => {
+                hit_limit = true;
+                break;
+            }
+            Err(e) => panic!("unexpected error before hydrated log limit: {e}"),
+        }
+    }
+    maestro_flow::blobs::set_blob_refs_override(None);
+    assert!(hit_limit, "repeated refs to a 2 MiB blob must hit MAX_HYDRATED_LOG_BYTES (64 MiB)");
+    // Log written up to the cap remains cleanly readable and hydrated.
+    let loaded = g.log(&id).unwrap();
+    assert_eq!(loaded.events.len(), seq as usize);
+}
+
+#[test]
+fn copilot_eval_json_64kib_framing_headroom() {
+    let (tmp, mut ledger) = make_ledger();
+    let subflows = tmp.path().join("subflows");
+    std::fs::create_dir_all(&subflows).unwrap();
+    std::fs::write(
+        subflows.join("leaf.yaml"),
+        "flow: leaf\nversion: 1\nparams: [item_key]\nworkdir: /tmp\nnodes:\n  w:\n    class: pure\n    run: [/usr/bin/true]\n",
+    )
+    .unwrap();
+    let parent_yaml = r#"
+flow: big_jq
+version: 1
+params: []
+workdir: /tmp
+nodes:
+  plan:
+    class: pure
+    run: [/usr/bin/true]
+  fanout:
+    class: map
+    needs: [plan]
+    over: ".nodes.plan.outputs.items"
+    item_key: ".id"
+    uses: leaf@1
+    max_items: 4
+"#;
+    let def_path = tmp.path().join("big_jq.yaml");
+    std::fs::write(&def_path, parent_yaml).unwrap();
+    let compiled = compile_with_path(parent_yaml, Some(&def_path)).unwrap();
+    let owner = owner_session("s-headroom");
+    let fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
+    let cp = kernel::claim(&mut ledger, &owner, &fi, "plan").unwrap();
+    // Build an item array whose serialized JSON size is right at 65,450 bytes (~64 KiB),
+    // leaving zero room if subprocess cap == 64 KiB without framing headroom.
+    let payload = "a".repeat(65_400);
+    kernel::complete(
+        &mut ledger,
+        &owner,
+        &cp.token,
+        json!({ "items": [{ "id": "k1", "p": payload }] }),
+        &Limits::default(),
+    )
+    .unwrap();
+    let c = kernel::claim(&mut ledger, &owner, &fi, "fanout").unwrap();
+    assert_eq!(c.inputs.get("__map_item_key").map(String::as_str), Some("k1"));
+}
+
+#[test]
+fn copilot_standalone_subflow_live_claim_and_lease_expiry_resume() {
+    let (tmp, mut ledger) = make_ledger();
+    let subflows = tmp.path().join("subflows");
+    std::fs::create_dir_all(&subflows).unwrap();
+    std::fs::write(
+        subflows.join("child.yaml"),
+        "flow: child\nversion: 1\nparams: []\nworkdir: /tmp\nnodes:\n  work:\n    class: pure\n    run: [/usr/bin/true]\n",
+    )
+    .unwrap();
+    let parent_yaml = r#"
+flow: parent_sf
+version: 1
+params: []
+workdir: /tmp
+nodes:
+  sub:
+    class: subflow
+    uses: child@1
+"#;
+    let def_path = tmp.path().join("parent_sf.yaml");
+    std::fs::write(&def_path, parent_yaml).unwrap();
+    let compiled = compile_with_path(parent_yaml, Some(&def_path)).unwrap();
+    let owner = owner_session("s-sf-resume");
+    let fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
+
+    // Claim standalone subflow.
+    let c1 = kernel::claim(&mut ledger, &owner, &fi, "sub").unwrap();
+    let child1 = c1.inputs.get("__subflow_child_instance").unwrap().clone();
+
+    // While claim is live, `kernel::stop::open` (via `stop::assess`) MUST recognize the live claim
+    // (internal `__subflow_child_instance` metadata stripped from `live_claims().inputs`),
+    // reporting `Work::Node { node: "sub", held: true, .. }`.
+    let read_guard = maestro_flow::Reader::new(ledger.root(), Options::default()).unwrap().lock().unwrap();
+    let open =
+        kernel::stop::open(&read_guard, &owner, maestro_flow::clock::now(), &|_, _| kernel::AnswerSeen::Open).unwrap();
+    let parent_assess = open.instances.iter().find(|a| a.instance == fi.as_str()).unwrap();
+    assert!(
+        parent_assess.work.iter().any(|w| matches!(
+            w,
+            kernel::stop::Work::Node { node, held: true, .. } if node == "sub"
+        )),
+        "stop::assess must see live standalone subflow claim with held=true: got {:?}",
+        parent_assess.work
+    );
+    drop(read_guard);
+
+    // Simulate parent claim lease expiry by recording an expired Claimed event while `child1` is
+    // still in-flight, then re-claiming: MUST resume the SAME deterministic `child1` instead of
+    // incrementing retry_attempt and spawning a second unfenced child!
+    {
+        let mut g = ledger.lock_instance(&fi).unwrap();
+        let log = g.log(&fi).unwrap();
+        let past = maestro_flow::clock::now().checked_sub(Duration::from_secs(60)).unwrap();
+        let mut expired_claim: maestro_flow::kernel::events::Claimed =
+            serde_json::from_value(log.events.last().unwrap().body.clone()).unwrap();
+        expired_claim.attempt += 1;
+        expired_claim.token_sha256 = maestro_flow::kernel::events::digest(&json!("expired_token"));
+        expired_claim.lease_until = past.to_string();
+        let ev = maestro_flow::kernel::events::KernelEvent::to_event(&expired_claim).unwrap();
+        g.append(&fi, log.seq(), ev).unwrap();
+    }
+    let c2 = kernel::claim(&mut ledger, &owner, &fi, "sub").unwrap();
+    let child2 = c2.inputs.get("__subflow_child_instance").unwrap().clone();
+    assert_eq!(child1, child2, "re-claiming standalone subflow after lease expiry must resume same child");
+}
+
+#[test]
+fn copilot_nested_grandchild_blocks_parent_quiescence() {
+    let (tmp, mut ledger) = make_ledger();
+    let subflows = tmp.path().join("subflows");
+    std::fs::create_dir_all(&subflows).unwrap();
+    std::fs::write(
+        subflows.join("grand.yaml"),
+        "flow: grand\nversion: 1\nparams: []\nworkdir: /tmp\nnodes:\n  g:\n    class: pure\n    run: [/usr/bin/true]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        subflows.join("mid.yaml"),
+        "flow: mid\nversion: 1\nparams: [item_key]\nworkdir: /tmp\nnodes:\n  inner:\n    class: subflow\n    uses: grand@1\n",
+    )
+    .unwrap();
+    let top_yaml = r#"
+flow: top
+version: 1
+params: []
+workdir: /tmp
+nodes:
+  plan:
+    class: pure
+    run: [/usr/bin/true]
+  fan:
+    class: map
+    needs: [plan]
+    over: ".nodes.plan.outputs.items"
+    item_key: ".id"
+    uses: mid@1
+    max_items: 2
+"#;
+    let def_path = tmp.path().join("top.yaml");
+    std::fs::write(&def_path, top_yaml).unwrap();
+    let compiled = compile_with_path(top_yaml, Some(&def_path)).unwrap();
+    let cg = tmp.path().join("cg_nested_q");
+    std::fs::create_dir_all(&cg).unwrap();
+    std::fs::write(cg.join("cgroup.procs"), format!("{}\n", std::process::id())).unwrap();
+    std::fs::write(cg.join("cgroup.events"), "populated 1\n").unwrap();
+    let owner = child_worker_session("s-nested-q", &cg);
+    let top_fi = start(&mut ledger, &owner, &compiled, json!({})).unwrap().instance;
+
+    let cp = kernel::claim(&mut ledger, &owner, &top_fi, "plan").unwrap();
+    kernel::complete(&mut ledger, &owner, &cp.token, json!({ "items": [{ "id": "a" }] }), &Limits::default()).unwrap();
+
+    // Spawn mid child, then spawn grand child inside mid!
+    let c_top = kernel::claim(&mut ledger, &owner, &top_fi, "fan").unwrap();
+    let mid_id = maestro_flow::InstanceId::new(c_top.inputs.get("__map_child_instance").unwrap()).unwrap();
+    let _c_mid = kernel::claim(&mut ledger, &owner, &mid_id, "inner").unwrap();
+
+    // Try to quiesce mid while grandchild is still active: MUST refuse!
+    let mut g = ledger.lock_instance_pair(&top_fi, &mid_id).unwrap();
+    let owner_id = maestro_flow::kernel::events::Owner {
+        session: owner.session().clone(),
+        marker_sha256: maestro_flow::kernel::events::marker_digest(owner.owner_marker().unwrap()),
+    };
+    let res = maestro_flow::kernel::subflow::quiesce_subflow(
+        &mut g,
+        &top_fi,
+        "fan",
+        maestro_flow::kernel::Iteration::default(),
+        "a",
+        &mid_id,
+        "no_live_worker:test",
+        &owner_id,
+    );
+    assert!(
+        matches!(res, Err(maestro_flow::kernel::subflow::SubflowError::QuiescenceRefused { .. })),
+        "quiesce_subflow must refuse while child has an unquiesced grandchild: got {res:?}"
+    );
+}
+
+#[test]
+fn copilot_lock_replacement_preserves_exclusion() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("flows");
+    let opts = Options { lock_wait: Duration::from_millis(80) };
+    let ledger1 = Ledger::open(&root, &HostId::new("mac").unwrap(), opts.clone()).unwrap();
+    let ledger2 = Ledger::open(&root, &HostId::new("mac").unwrap(), opts).unwrap();
+
+    // Seed an existing instance so `instances/<id>/` exists on disk.
+    let id = maestro_flow::InstanceId::new("fi_lock_split").unwrap();
+    let ev = maestro_flow::NewEvent { kind: "Started".to_string(), body: json!({ "ok": true }) };
+    ledger1.start_instance(&id, ev, None, None).unwrap();
+
+    // Hold per-instance guard on `id`.
+    let _guard = ledger1.lock_instance(&id).unwrap();
+
+    // (a) Replace `flows.lock` on disk while `_guard` holds the per-instance lock.
+    // Global `Ledger::lock()` MUST STILL be blocked by the shared root-directory flock!
+    let flows_lock = tmp.path().join("flows.lock");
+    let epoch = std::fs::read_to_string(&flows_lock).unwrap();
+    let replacement = tmp.path().join("flows.lock.replacement");
+    std::fs::write(&replacement, &epoch).unwrap();
+    std::fs::rename(&replacement, &flows_lock).unwrap();
+    // Reopen ledger2 against the replaced flows.lock so it passes same_file on flows.lock
+    // and tests root-directory flock exclusion directly.
+    let mut ledger2_reopened =
+        Ledger::open(&root, &HostId::new("mac").unwrap(), Options { lock_wait: Duration::from_millis(80) }).unwrap();
+    {
+        let global_res = ledger2_reopened.lock();
+        assert!(
+            matches!(global_res, Err(maestro_flow::FlowError::Busy { .. })),
+            "global Ledger::lock must block on shared root-dir flock even if flows.lock is replaced: got {global_res:?}"
+        );
+    }
+
+    // (b) Replace `locks/<id>.lock` on disk while `_guard` holds the per-instance lock.
+    // Another per-instance lock on the SAME instance MUST STILL be blocked by `instances/<id>/`!
+    let inst_lock_path = root.join("locks").join(format!("{}.lock", id.as_str()));
+    let _ = std::fs::remove_file(&inst_lock_path);
+    std::fs::write(&inst_lock_path, b"").unwrap();
+    let same_inst_res = ledger2.lock_instance(&id);
+    assert!(
+        matches!(same_inst_res, Err(maestro_flow::FlowError::Busy { .. })),
+        "second lock_instance must block on instances/<id>/ even if locks/<id>.lock is replaced: got {same_inst_res:?}"
+    );
 }

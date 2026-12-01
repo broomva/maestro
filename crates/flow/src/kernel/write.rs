@@ -639,7 +639,12 @@ pub(crate) fn live_claims(log: &Log, now: Timestamp) -> Result<Vec<Live>, Kernel
             iteration: r.iteration.clone(),
             seq: r.seq,
             lease_until: r.lease_until,
-            inputs: r.inputs.clone(),
+            inputs: r
+                .inputs
+                .iter()
+                .filter(|(k, _)| !is_internal_claim_key(k))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
         })
         .collect())
 }
@@ -859,13 +864,27 @@ pub fn claim_as(
     // Wire `Class::Subflow` directly into normal kernel `claim_as` (Spec §D1 Wave 0 D1 + Item #13 +
     // Round 5 Finding #2): hold full ancestor chain + `(instance, child)` atomically, re-verify
     // ancestor fence AND enabled/live-claim/retry state AFTER lock handoff before spawning child!
+    // Never spawn a second unfenced child after a parent lease expires: resume the existing
+    // in-flight child idempotently, and refuse new retry children until any prior failed or
+    // superseded child is quiesced.
     let mut subflow_child_meta: Option<String> = None;
     if matches!(&n.class, Class::Subflow { .. }) {
         let caller_owner = owner(session)?;
         let perf = who.clone().unwrap_or_else(|| performer(session));
-        let pre_claims = Claims::fold(&log)?;
-        let retry_attempt =
-            pre_claims.latest_of(&(node.to_string(), enabled.iteration.clone())).map_or(0, |p| p.attempt);
+        let pre_sf = super::subflow::fold_map_state(&log, node, &enabled.iteration);
+        if !pre_sf.failed_unquiesced.is_empty() || !pre_sf.superseded_unquiesced.is_empty() {
+            return Err(Refusal::ChildFenced {
+                child: instance.to_string(),
+                code: "quiescence_required",
+                detail: format!("standalone subflow {node:?} has an unquiesced prior child"),
+            }
+            .into());
+        }
+        let retry_attempt = if let Some(active) = pre_sf.in_flight.get("__subflow__") {
+            active.retry_attempt
+        } else {
+            pre_sf.failed_attempts.get("__subflow__").map_or(0, Vec::len) as u32
+        };
         let target_child =
             super::subflow::child_instance_id(instance, node, &enabled.iteration, 0, "__subflow__", retry_attempt)
                 .map_err(|e| Refusal::ChildFenced {
@@ -899,9 +918,23 @@ pub fn claim_as(
                     Refusal::AlreadyClaimed { node: node.to_string(), lease_until: p.lease_until.to_string() }.into()
                 );
             }
-            if p.attempt != retry_attempt {
-                return Err(Refusal::NotEnabled { node: node.to_string(), state: "waiting".to_string() }.into());
+        }
+        let post_sf = super::subflow::fold_map_state(&post_log, node, &enabled.iteration);
+        if !post_sf.failed_unquiesced.is_empty() || !post_sf.superseded_unquiesced.is_empty() {
+            return Err(Refusal::ChildFenced {
+                child: instance.to_string(),
+                code: "quiescence_required",
+                detail: format!("standalone subflow {node:?} has an unquiesced prior child"),
             }
+            .into());
+        }
+        let post_retry = if let Some(active) = post_sf.in_flight.get("__subflow__") {
+            active.retry_attempt
+        } else {
+            post_sf.failed_attempts.get("__subflow__").map_or(0, Vec::len) as u32
+        };
+        if post_retry != retry_attempt {
+            return Err(Refusal::NotEnabled { node: node.to_string(), state: "waiting".to_string() }.into());
         }
         let (cid, _epoch) = super::subflow::claim_subflow(
             &mut guard,

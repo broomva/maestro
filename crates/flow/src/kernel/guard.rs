@@ -150,9 +150,8 @@ pub(crate) fn judge(code: &str, input: &Value, timeout: Duration) -> Result<Judg
 }
 
 /// Evaluates a jq filter `code` over `input` and returns its bounded JSON output values (Spec §D1
-/// D3). Runs inside the sandboxed guard evaluator subprocess whenever `guard_entry()` is active,
-/// and falls back to bounded in-process `jq::eval_bounded` only when `guard_entry()` has not been
-/// registered (e.g. direct unit tests).
+/// D3). Always runs inside the sandboxed guard evaluator subprocess; refuses `guard_host_missing`
+/// when `guard_entry()` has not been registered so timeouts and output budgets are never bypassed.
 pub(crate) fn eval_json(code: &str, input: &Value, timeout: Duration) -> Result<Vec<Value>, Unfit> {
     jq::check(code).map_err(|detail| ("guard_invalid", cut(detail)))?;
     let bytes =
@@ -164,8 +163,10 @@ pub(crate) fn eval_json(code: &str, input: &Value, timeout: Duration) -> Result<
         ));
     }
     if !HOST.load(Ordering::SeqCst) {
-        return jq::eval_bounded(code, input, jq::MAX_JQ_OUTPUTS, jq::MAX_JQ_OUTPUT_BYTES)
-            .map_err(|detail| ("guard_error", cut(detail)));
+        return Err((
+            "guard_host_missing",
+            "the flow kernel cannot run a jq filter without guard_entry in main".to_string(),
+        ));
     }
     let own = own_deadline(timeout);
     let program =
@@ -181,7 +182,10 @@ pub(crate) fn eval_json(code: &str, input: &Value, timeout: Duration) -> Result<
         .env(GUARD_ENV, own.as_millis().to_string())
         .env(GUARD_MODE_ENV, "json")
         .stdin(Stdio::from(stdin));
-    let (ran, _) = exec::supervise(cmd, &Limits { timeout, max_output: GUARD_OUTPUT });
+    // Reserve bounded framing headroom (ANSWER prefix, "json ", array brackets, commas, newline)
+    // above `jq::MAX_JQ_OUTPUT_BYTES` so valid 64 KiB payloads are never truncated by the pipe cap.
+    const GUARD_JSON_OUTPUT: usize = jq::MAX_JQ_OUTPUT_BYTES + jq::MAX_JQ_OUTPUTS + 1024;
+    let (ran, _) = exec::supervise(cmd, &Limits { timeout, max_output: GUARD_JSON_OUTPUT });
     let stdout = match ran {
         Ran::Exited { code: Some(0), stdout, .. } => stdout,
         Ran::Exited { code: Some(DEADLINE_EXIT), .. } => {

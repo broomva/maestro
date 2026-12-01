@@ -30,6 +30,11 @@ pub const BLOB_INLINE_THRESHOLD: usize = 16 << 10;
 /// Maximum serialized size of a single content-addressed blob (16 MiB).
 pub const MAX_BLOB_BYTES: usize = 16 << 20;
 
+/// Maximum cumulative hydrated blob payload bytes across a single instance's log (64 MiB),
+/// matching `MAX_LOG_BYTES` so repeated references to large blobs cannot cause unbounded memory
+/// amplification on log load.
+pub const MAX_HYDRATED_LOG_BYTES: usize = 64 << 20;
+
 static BLOB_REFS_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Sets a process-local override for [`blob_refs_enabled`] without `unsafe` environment mutation
@@ -232,18 +237,52 @@ fn parse_item_input_field(field: &str) -> Option<usize> {
     inner.parse::<usize>().ok()
 }
 
+/// Returns the declared byte total of externalized blob references on `event`.
+pub(crate) fn event_blob_bytes(event: &Event) -> u64 {
+    if event.externalized_fields.is_empty() {
+        return 0;
+    }
+    let mut total = 0u64;
+    for field in &event.externalized_fields {
+        if field == "outputs" {
+            if let Some(outputs) = event.body.get("outputs")
+                && let Some(bref) = parse_blob_ref(outputs)
+            {
+                total = total.saturating_add(bref.bytes);
+            }
+        } else if let Some(idx) = parse_item_input_field(field)
+            && let Some(item) = event.body.get("items").and_then(Value::as_array).and_then(|a| a.get(idx))
+            && let Some(input) = item.get("input")
+            && let Some(bref) = parse_blob_ref(input)
+        {
+            total = total.saturating_add(bref.bytes);
+        }
+    }
+    total
+}
+
 /// Hydrates ONLY the exact fields listed in `event.externalized_fields`, failing closed on missing
-/// or corrupt blobs. Legacy, gate-off, and non-externalized literal user values pass through verbatim.
-pub(crate) fn hydrate_event(root: &Dir, event: &mut Event) -> Result<()> {
+/// or corrupt blobs or if cumulative hydrated payload bytes exceed [`MAX_HYDRATED_LOG_BYTES`].
+/// Legacy, gate-off, and non-externalized literal user values pass through verbatim.
+fn hydrate_event_bounded(root: &Dir, event: &mut Event, used: &mut usize) -> Result<()> {
     if event.externalized_fields.is_empty() {
         return Ok(());
     }
     for field in &event.externalized_fields {
         if field == "outputs" {
             if let Some(outputs) = event.body.get("outputs")
-                && parse_blob_ref(outputs).is_some()
+                && let Some(bref) = parse_blob_ref(outputs)
             {
+                let next = (*used as u64).saturating_add(bref.bytes);
+                if next > MAX_HYDRATED_LOG_BYTES as u64 {
+                    return Err(FlowError::TooLarge {
+                        what: "hydrated log",
+                        size: next,
+                        limit: MAX_HYDRATED_LOG_BYTES as u64,
+                    });
+                }
                 let hydrated = read_blob(root, outputs)?;
+                *used = next as usize;
                 if let Some(obj) = event.body.as_object_mut() {
                     obj.insert("outputs".to_string(), hydrated);
                 }
@@ -251,9 +290,18 @@ pub(crate) fn hydrate_event(root: &Dir, event: &mut Event) -> Result<()> {
         } else if let Some(idx) = parse_item_input_field(field)
             && let Some(item) = event.body.get_mut("items").and_then(Value::as_array_mut).and_then(|a| a.get_mut(idx))
             && let Some(input) = item.get("input")
-            && parse_blob_ref(input).is_some()
+            && let Some(bref) = parse_blob_ref(input)
         {
+            let next = (*used as u64).saturating_add(bref.bytes);
+            if next > MAX_HYDRATED_LOG_BYTES as u64 {
+                return Err(FlowError::TooLarge {
+                    what: "hydrated log",
+                    size: next,
+                    limit: MAX_HYDRATED_LOG_BYTES as u64,
+                });
+            }
             let hydrated = read_blob(root, input)?;
+            *used = next as usize;
             if let Some(obj) = item.as_object_mut() {
                 obj.insert("input".to_string(), hydrated);
             }
@@ -262,10 +310,12 @@ pub(crate) fn hydrate_event(root: &Dir, event: &mut Event) -> Result<()> {
     Ok(())
 }
 
-/// Hydrates every `$blob_ref` across all events in `log`.
+/// Hydrates every `$blob_ref` across all events in `log`, enforcing the cumulative
+/// [`MAX_HYDRATED_LOG_BYTES`] payload budget across the whole log.
 pub(crate) fn hydrate_log(root: &Dir, log: &mut Log) -> Result<()> {
+    let mut used = 0usize;
     for ev in &mut log.events {
-        hydrate_event(root, ev)?;
+        hydrate_event_bounded(root, ev, &mut used)?;
     }
     Ok(())
 }

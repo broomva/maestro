@@ -1910,9 +1910,11 @@ pub fn reap_expired_map_item(
     let seq = guard.log(parent).map_err(|e| SubflowError::Storage(e.to_string()))?.seq();
     guard.append(parent, seq, ev).map_err(|e| SubflowError::Storage(e.to_string()))?;
 
-    // Item #2: Auto-quiesce ONLY when zero open effects AND fail-closed verification across
-    // EVERY recorded worker_pgid and EVERY recorded worker_cgroup succeeds!
+    // Item #2 + bottom-up tree quiescence: Auto-quiesce ONLY when zero open effects, zero
+    // unquiesced grandchild subflows in `child_log`, AND fail-closed verification across EVERY
+    // recorded worker_pgid and EVERY recorded worker_cgroup succeeds!
     if !child_has_open_effect(&child_log)
+        && !child_has_unquiesced_descendant(&child_log)
         && let Ok(dead_pgids) = verify_all_child_workers_dead(&child_log)
     {
         let receipt = if dead_pgids.is_empty() {
@@ -1941,10 +1943,40 @@ pub fn reap_expired_map_item(
     Ok(true)
 }
 
+/// Returns `true` iff `child_log` started any nested grandchild subflow/map item that has neither
+/// completed (`SubflowCompleted`) nor been confirmed quiesced (`SubflowQuiesced`) in `child_log`.
+/// Enforces bottom-up tree quiescence so a parent never releases reservations while a grandchild
+/// still has live workers or unreconciled effects.
+pub(crate) fn child_has_unquiesced_descendant(child_log: &Log) -> bool {
+    let mut open_descendants: BTreeSet<String> = BTreeSet::new();
+    for ev in &child_log.events {
+        match ev.kind.as_str() {
+            SubflowStarted::KIND => {
+                if let Ok(s) = serde_json::from_value::<SubflowStarted>(ev.body.clone()) {
+                    open_descendants.insert(s.child_instance);
+                }
+            }
+            SubflowCompleted::KIND => {
+                if let Ok(c) = serde_json::from_value::<SubflowCompleted>(ev.body.clone()) {
+                    open_descendants.remove(&c.child_instance);
+                }
+            }
+            SubflowQuiesced::KIND => {
+                if let Ok(q) = serde_json::from_value::<SubflowQuiesced>(ev.body.clone()) {
+                    open_descendants.remove(&q.child_instance);
+                }
+            }
+            _ => {}
+        }
+    }
+    !open_descendants.is_empty()
+}
+
 /// Records `SubflowQuiesced` on a `Superseded` or `SubflowFailed` child, releasing its `write_set`
 /// and retry reservations.
 /// NEVER infers quiescence from wall-clock lease expiry, arbitrary strings, or unrelated paths/PIDs:
-/// verifies child-bound OS/FS proof (`verify_termination_receipt`) AND zero open `EffectStarted`!
+/// verifies child-bound OS/FS proof (`verify_termination_receipt`), zero open `EffectStarted`, AND
+/// zero unquiesced descendant subflows in `child_log`!
 #[allow(clippy::too_many_arguments)]
 pub fn quiesce_subflow(
     guard: &mut WriteGuard,
@@ -1961,6 +1993,11 @@ pub fn quiesce_subflow(
         return Err(SubflowError::NotOwner);
     }
     let child_log = guard.log(child).map_err(|e| SubflowError::Storage(e.to_string()))?;
+    if child_has_unquiesced_descendant(&child_log) {
+        return Err(SubflowError::QuiescenceRefused {
+            detail: format!("child {child} still has unquiesced descendant subflow(s); quiesce descendants first"),
+        });
+    }
     let child_started = pinned(&child_log).map_err(|e| SubflowError::Storage(e.to_string()))?;
     verify_termination_receipt(termination_receipt, &child_log, &child_started, false)?;
     if child_has_open_effect(&child_log) {

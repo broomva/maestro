@@ -110,7 +110,14 @@ fn empty_test_cgroup(cg: &std::path::Path) {
     std::fs::write(cg.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
 }
 
+/// Guard evaluator subprocess entry point for this integration test binary.
+#[test]
+fn guard_process_entry() {
+    maestro_flow::kernel::guard_entry();
+}
+
 fn verified_owner(id: &str) -> VerifiedSession {
+    maestro_flow::kernel::guard_entry();
     let s: SessionRef = format!("t3:local/{id}").parse().unwrap();
     let live_pgid = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
     let cg_root = std::env::temp_dir().join(format!("maestro-ir-v10-cg-{}", std::process::id()));
