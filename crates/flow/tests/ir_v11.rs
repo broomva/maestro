@@ -23,7 +23,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use tempfile::TempDir;
 
+/// Guard evaluator subprocess entry point for this integration test binary.
+#[test]
+fn guard_process_entry() {
+    maestro_flow::kernel::guard_entry();
+}
+
 fn make_ledger() -> (TempDir, Ledger) {
+    maestro_flow::kernel::guard_entry();
     let dir = TempDir::new().unwrap();
     let host = HostId::new("local").unwrap();
     let ledger = Ledger::open(&dir.path().join("flows"), &host, Options::default()).unwrap();
@@ -1787,9 +1794,8 @@ nodes:
 
     // 1. Even BEFORE recovery runs, stop::open MUST hold refuses_stop == true on parent fi!
     let reader = Reader::new(&tmp.path().join("flows"), Options::default()).unwrap();
-    let pre =
-        stop::open(&reader.lock().unwrap(), &owner, maestro_flow::clock::now(), &|_, _| kernel::AnswerSeen::Open)
-            .unwrap();
+    let pre = stop::open(&reader.lock().unwrap(), &owner, maestro_flow::clock::now(), &|_, _| kernel::AnswerSeen::Open)
+        .unwrap();
     assert!(
         pre.instances.iter().any(|i| i.instance == fi.as_str() && i.refuses_stop()),
         "unrecovered dead-letter crash window must hold stop gate on parent fi"
@@ -1802,9 +1808,8 @@ nodes:
         log.events.iter().any(|e| e.kind == ItemDeadLettered::KIND),
         "maybe_settle_map_aggregate must recover missing ItemDeadLettered before emitting Completed"
     );
-    let mid =
-        stop::open(&reader.lock().unwrap(), &owner, maestro_flow::clock::now(), &|_, _| kernel::AnswerSeen::Open)
-            .unwrap();
+    let mid = stop::open(&reader.lock().unwrap(), &owner, maestro_flow::clock::now(), &|_, _| kernel::AnswerSeen::Open)
+        .unwrap();
     assert!(
         mid.instances.iter().any(|i| i.instance == fi.as_str() && i.refuses_stop()),
         "recovered dead-letter must keep stop gate open on parent fi"
