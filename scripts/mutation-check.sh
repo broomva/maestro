@@ -884,9 +884,8 @@ mutate $fl/operator.rs '            let _ = std::fs::remove_file(layout.archived
             return Ok(Recovered::FinishedGenesis'
 # Writes go through the held root's descriptor, never a path; the projection only while the
 # path still names that root.
-mutate $fl/ledger.rs '        let mut file = dir
-            .file(EVENTS, OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE)?
-            .ok_or_else(|| FlowError::UnknownInstance { instance: id.to_string() })?;' '        let mut file = OpenOptions::new()
+mutate $fl/ledger.rs '        let mut file =
+            dir.file(EVENTS, open_flags)?.ok_or_else(|| FlowError::UnknownInstance { instance: id.to_string() })?;' '        let mut file = OpenOptions::new()
             .append(true)
             .create(true)
             .open(self.ledger.layout.root.join(INSTANCES).join(id.as_str()).join(EVENTS))
