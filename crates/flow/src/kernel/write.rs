@@ -1248,9 +1248,16 @@ pub fn claim_as(
         }
     }
 
-    let log = guard.log(instance)?;
-    // Round 6 Finding #2: Always refresh wall clock post-handoff before computing lease/cancel!
-    let now = wall(&log)?;
+    let (log, now) = if matches!(&n.class, Class::Subflow { .. } | Class::Map { .. }) {
+        // Round 6 Finding #2: Refresh log & wall clock post-handoff before computing lease/cancel.
+        // Non-Subflow/non-Map nodes never drop `guard` or append prior events, so they keep the
+        // initial `wall(&log)?` reading intact (preserving the clock_behind guard).
+        let refreshed = guard.log(instance)?;
+        let refreshed_now = wall(&refreshed)?;
+        (refreshed, refreshed_now)
+    } else {
+        (log, now)
+    };
     let claims = Claims::fold(&log)?;
     let prior = claims.latest_of(&(node.to_string(), enabled.iteration.clone()));
     if map_claim_meta.is_none()
