@@ -1,0 +1,30 @@
+[package]
+name = "maestro-broker"
+description = "SQLite-WAL atomic quota and slot lease broker (maestro-brokerd) for Flow Kernel v11 Wave 3."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "maestro-brokerd"
+path = "src/bin/maestro-brokerd.rs"
+
+[dependencies]
+maestro-core.workspace = true
+maestro-flow.workspace = true
+anyhow.workspace = true
+axum = { workspace = true, features = ["json"] }
+clap.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -16,6 +16,7 @@ maestro-mcp = { path = "crates/mcp" }
 maestro-view = { path = "crates/view" }
 maestro-hosts = { path = "crates/hosts" }
 maestro-flow = { path = "crates/flow" }
+maestro-broker = { path = "crates/broker" }
 anyhow = "1"
 jiff = "0.2"
 clap = { version = "4.6", features = ["derive", "env"] }

@@ -202,6 +202,7 @@ pub enum Block {
     Loops(LoopsProps),
     Initiatives(InitiativesProps),
     Fleet(NoProps),
+    Sessions(NoProps),
     Decisions(DecisionsProps),
     Decision(AskProps),
     Today(NoProps),
@@ -287,6 +288,13 @@ const KINDS: &[Kind] = &[
         children: false,
         schema: schema_of::<NoProps>,
         parse: |v| props(v).map(Block::Fleet),
+    },
+    Kind {
+        name: "sessions",
+        description: "War-Room live swarm sessions, broker slot utilization, spend telemetry, and pause-swarm/drain-wave/kill-orphans status (fails closed with '?' when broker is unreachable).",
+        children: false,
+        schema: schema_of::<NoProps>,
+        parse: |v| props(v).map(Block::Sessions),
     },
     Kind {
         name: "decisions",
@@ -600,6 +608,7 @@ fn check(block: &Block) -> Result<(), String> {
         | Block::Snapshot(_)
         | Block::Initiatives(_)
         | Block::Fleet(_)
+        | Block::Sessions(_)
         | Block::Today(_)
         | Block::Health(_) => Ok(()),
         Block::Needs(p) => {

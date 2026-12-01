@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+maestro-broker.workspace = true
 maestro-core.workspace = true
 maestro-store.workspace = true
 jiff.workspace = true

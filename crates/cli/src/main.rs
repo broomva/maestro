@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::io::Read as _;
 use std::path::PathBuf;
 
+mod broker_cmd;
 mod port;
 // The build commit's parsing, which build.rs includes; compiled here only for its tests.
 #[cfg(test)]
@@ -256,6 +257,14 @@ enum Command {
     Agents {
         #[command(subcommand)]
         command: AgentsCommand,
+    },
+    /// Atomic quota & slot lease broker client (Wave 3, BRO-4286): talks to `maestro-brokerd` over UDS/TCP.
+    Broker {
+        /// Broker URL (`unix:///path/to/broker.sock` or `http://host:port`; defaults to `MAESTRO_BROKER_URL` or `~/.broomva/state/broker.sock`).
+        #[arg(long)]
+        url: Option<String>,
+        #[command(subcommand)]
+        command: broker_cmd::BrokerCommand,
     },
 }
 
@@ -770,6 +779,9 @@ fn main() -> std::process::ExitCode {
         }
         Command::Agents { command: AgentsCommand::Render { root, check } } => {
             return exit(render_agents(cli.json, root, *check));
+        }
+        Command::Broker { url, command } => {
+            return exit(broker_cmd::run(cli.json, url.as_deref(), command));
         }
         Command::Flow { command: FlowCommand::DriverSkill { definition, out, check } } => {
             return exit(driver_skill(cli.json, definition, out.as_deref(), *check));
