@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use maestro_broker::store::default_local_host;
 use maestro_broker::{SqliteLeaseBroker, serve_tcp, serve_unix};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -16,12 +17,24 @@ struct Args {
     /// Unix domain socket path to listen on (`none` to disable).
     #[arg(long, default_value = "~/.broomva/state/broker.sock")]
     socket: String,
-    /// Optional TCP bind address (e.g. `127.0.0.1:4190`).
+    /// Optional TCP bind address (loopback allowed without auth; non-loopback requires --auth-token).
     #[arg(long)]
     tcp: Option<SocketAddr>,
-    /// Seed default Phase A 20-slot pools (Mac 6 + NUC 2 + VPS 2 + gcp-1 5 + gcp-2 5, payg_api $0.00) if DB is empty.
-    #[arg(long, default_value_t = true)]
+    /// Bearer token required on HTTP routes when binding a TCP listener.
+    #[arg(long, env = "MAESTRO_BROKER_TOKEN")]
+    auth_token: Option<String>,
+    /// Logical host name for this broker instance (used to scope local PGID orphan reaping).
+    #[arg(long)]
+    host: Option<String>,
+    /// Seed default Phase A 20-slot pools if DB is empty (enabled by default; pass --no-seed-phase-a to disable).
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     seed_phase_a: bool,
+    /// Disable automatic Phase A 20-slot seeding when DB is empty.
+    #[arg(long = "no-seed-phase-a", conflicts_with = "seed_phase_a")]
+    no_seed_phase_a: bool,
+    /// Unlock Phase B `payg_api` pools (default: Phase A `$0.00` lock is startup-immutable).
+    #[arg(long = "allow-payg-phase-b", default_value_t = false)]
+    allow_payg_phase_b: bool,
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -37,8 +50,10 @@ fn expand_tilde(raw: &str) -> PathBuf {
 async fn main() -> Result<()> {
     let args = Args::parse();
     let db_path = expand_tilde(&args.db);
-    let broker = SqliteLeaseBroker::open(&db_path)?;
-    if args.seed_phase_a {
+    let phase_a_lock = !args.allow_payg_phase_b;
+    let host = args.host.unwrap_or_else(default_local_host);
+    let broker = SqliteLeaseBroker::open_with_options(&db_path, phase_a_lock, host)?;
+    if args.seed_phase_a && !args.no_seed_phase_a {
         broker.seed_phase_a_if_empty()?;
     }
 
@@ -56,8 +71,9 @@ async fn main() -> Result<()> {
             let b1 = broker.clone();
             let c1 = cancel.clone();
             let c2 = cancel.clone();
+            let tok = args.auth_token.clone();
             tokio::try_join!(async move { serve_unix(b1, sock, c1).await }, async move {
-                serve_tcp(broker, tcp, c2).await.map(|_| ())
+                serve_tcp(broker, tcp, tok, c2).await.map(|_| ())
             },)?;
         }
         (true, None) => {
@@ -65,7 +81,7 @@ async fn main() -> Result<()> {
             serve_unix(broker, sock, cancel).await?;
         }
         (false, Some(tcp)) => {
-            serve_tcp(broker, tcp, cancel).await?;
+            serve_tcp(broker, tcp, args.auth_token, cancel).await?;
         }
         (false, None) => {
             anyhow::bail!("at least one of --socket or --tcp must be enabled");

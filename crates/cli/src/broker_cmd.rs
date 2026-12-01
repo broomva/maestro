@@ -22,6 +22,8 @@ pub enum BrokerCommand {
         ttl_secs: u64,
         #[arg(long = "worker-pgid")]
         worker_pgid: Option<u32>,
+        #[arg(long = "worker-host")]
+        worker_host: Option<String>,
         #[arg(long = "est-cost-usd", default_value_t = 0.0)]
         est_cost_usd: f64,
     },
@@ -85,7 +87,16 @@ pub fn run(as_json: bool, url: Option<&str>, cmd: &BrokerCommand) -> Result<()> 
 
     let (method, path, body): (&str, &str, Option<Value>) = match cmd {
         BrokerCommand::Status => ("GET", "/v1/status", None),
-        BrokerCommand::Reserve { pool, min_tier, exclude_vendors, holder, ttl_secs, worker_pgid, est_cost_usd } => (
+        BrokerCommand::Reserve {
+            pool,
+            min_tier,
+            exclude_vendors,
+            holder,
+            ttl_secs,
+            worker_pgid,
+            worker_host,
+            est_cost_usd,
+        } => (
             "POST",
             "/v1/reserve",
             Some(json!({
@@ -95,6 +106,7 @@ pub fn run(as_json: bool, url: Option<&str>, cmd: &BrokerCommand) -> Result<()> 
                 "holder": holder,
                 "ttl_secs": ttl_secs,
                 "worker_pgid": worker_pgid,
+                "worker_host": worker_host,
                 "est_cost_usd": est_cost_usd,
             })),
         ),

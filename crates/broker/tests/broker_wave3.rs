@@ -30,6 +30,7 @@ fn t01_burst_100_concurrent_zero_overshoot_and_zero_payg_spend() {
                 holder: format!("worker-{i}"),
                 ttl_secs: 90,
                 worker_pgid: None,
+                worker_host: None,
                 est_cost_usd: 0.0,
             })
         }));
@@ -73,6 +74,7 @@ fn t02_simulated_subscription_lockout_zero_payg_leak() {
             holder: "worker-payg".into(),
             ttl_secs: 90,
             worker_pgid: None,
+            worker_host: None,
             est_cost_usd: 0.01,
         })
         .unwrap_err();
@@ -87,6 +89,7 @@ fn t02_simulated_subscription_lockout_zero_payg_leak() {
             holder: "worker-failover".into(),
             ttl_secs: 90,
             worker_pgid: None,
+            worker_host: None,
             est_cost_usd: 0.0,
         })
         .unwrap_err();
@@ -123,6 +126,7 @@ fn t03_429_aimd_decrease_cooldown_and_additive_recovery() {
             holder: "w-cd".into(),
             ttl_secs: 90,
             worker_pgid: None,
+            worker_host: None,
             est_cost_usd: 0.0,
         })
         .unwrap_err();
@@ -141,6 +145,7 @@ fn t03_429_aimd_decrease_cooldown_and_additive_recovery() {
                     holder: format!("w-{i}"),
                     ttl_secs: 90,
                     worker_pgid: None,
+                    worker_host: None,
                     est_cost_usd: 0.0,
                 })
                 .unwrap(),
@@ -154,6 +159,7 @@ fn t03_429_aimd_decrease_cooldown_and_additive_recovery() {
             holder: "w-over".into(),
             ttl_secs: 90,
             worker_pgid: None,
+            worker_host: None,
             est_cost_usd: 0.0,
         })
         .unwrap_err();
@@ -172,6 +178,7 @@ fn t03_429_aimd_decrease_cooldown_and_additive_recovery() {
                 holder: format!("w-{i}"),
                 ttl_secs: 90,
                 worker_pgid: None,
+                worker_host: None,
                 est_cost_usd: 0.0,
             })
             .unwrap();
@@ -206,6 +213,7 @@ fn t04_ttl_expiry_stale_lease_epoch_revocation_and_kill_orphans() {
             holder: "worker-1".into(),
             ttl_secs: 90,
             worker_pgid: None,
+            worker_host: None,
             est_cost_usd: 0.0,
         })
         .unwrap();
@@ -237,6 +245,7 @@ fn t04_ttl_expiry_stale_lease_epoch_revocation_and_kill_orphans() {
             holder: "worker-2".into(),
             ttl_secs: 90,
             worker_pgid: Some(999_999), // nonexistent dead PGID
+            worker_host: Some(broker.local_host().to_string()),
             est_cost_usd: 0.0,
         })
         .unwrap();
@@ -260,6 +269,7 @@ fn t05_vendor_normalized_tier_preserving_failover() {
             holder: "p20-reviewer".into(),
             ttl_secs: 90,
             worker_pgid: None,
+            worker_host: None,
             est_cost_usd: 0.0,
         })
         .unwrap();
@@ -280,6 +290,7 @@ fn t06_war_room_pause_swarm_drain_wave_and_resume() {
             holder: "w1".into(),
             ttl_secs: 90,
             worker_pgid: None,
+            worker_host: None,
             est_cost_usd: 0.0,
         })
         .unwrap();
@@ -293,6 +304,7 @@ fn t06_war_room_pause_swarm_drain_wave_and_resume() {
             holder: "w2".into(),
             ttl_secs: 90,
             worker_pgid: None,
+            worker_host: None,
             est_cost_usd: 0.0,
         }),
         Err(ExtendedBrokerError::SwarmPaused)
@@ -308,6 +320,7 @@ fn t06_war_room_pause_swarm_drain_wave_and_resume() {
             holder: "w3".into(),
             ttl_secs: 90,
             worker_pgid: None,
+            worker_host: None,
             est_cost_usd: 0.0,
         }),
         Err(ExtendedBrokerError::WaveDraining)
@@ -431,4 +444,205 @@ async fn t07_live_uds_http_daemon_roundtrip_and_restart_recovery() {
 
     cancel2.cancel();
     srv2.await.unwrap().unwrap();
+}
+
+#[test]
+fn t08_multi_connection_concurrent_burst_zero_overshoot() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("multi.db");
+    let seed = SqliteLeaseBroker::open(&db_path).unwrap();
+    seed.seed_phase_a_if_empty().unwrap();
+    drop(seed);
+
+    // 10 independent SQLite connections racing across 10 threads (100 total reserves)
+    let mut handles = Vec::new();
+    for t in 0..10 {
+        let p = db_path.clone();
+        handles.push(std::thread::spawn(move || {
+            let conn = SqliteLeaseBroker::open(&p).unwrap();
+            let mut ok = 0usize;
+            for j in 0..10 {
+                if conn
+                    .reserve_ext(ExtendedReserveRequest {
+                        pool: None,
+                        min_tier: Some("T1".into()),
+                        exclude_vendors: Vec::new(),
+                        holder: format!("mc-{t}-{j}"),
+                        ttl_secs: 90,
+                        worker_pgid: None,
+                        worker_host: None,
+                        est_cost_usd: 0.0,
+                    })
+                    .is_ok()
+                {
+                    ok += 1;
+                }
+            }
+            ok
+        }));
+    }
+    let total_granted: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    assert_eq!(total_granted, 20, "10 independent SQLite-WAL connections must grant exactly 20/20 with 0 overshoots");
+}
+
+#[test]
+fn t09_kill_orphans_preserves_remote_host_leases_and_reaps_local_dead_pgid() {
+    let tmp = TempDir::new().unwrap();
+    let broker = SqliteLeaseBroker::open_with_options(tmp.path().join("host.db"), true, "mac-main".into()).unwrap();
+    broker.seed_phase_a_if_empty().unwrap();
+
+    // Remote worker on NUC with a PGID nonexistent on mac-main MUST NOT be reaped!
+    let remote = broker
+        .reserve_ext(ExtendedReserveRequest {
+            pool: Some("nuc".into()),
+            min_tier: None,
+            exclude_vendors: Vec::new(),
+            holder: "nuc-worker".into(),
+            ttl_secs: 90,
+            worker_pgid: Some(999_998),
+            worker_host: Some("nuc-box".into()),
+            est_cost_usd: 0.0,
+        })
+        .unwrap();
+
+    // Local worker on mac-main with dead PGID MUST be reaped!
+    let local_dead = broker
+        .reserve_ext(ExtendedReserveRequest {
+            pool: Some("mac".into()),
+            min_tier: None,
+            exclude_vendors: Vec::new(),
+            holder: "mac-dead".into(),
+            ttl_secs: 90,
+            worker_pgid: Some(999_999),
+            worker_host: Some("mac-main".into()),
+            est_cost_usd: 0.0,
+        })
+        .unwrap();
+
+    let res = broker.kill_orphans().unwrap();
+    assert!(res.reaped_lease_ids.contains(&local_dead.lease_id), "dead local PGID must be reaped");
+    assert!(
+        !res.reaped_lease_ids.contains(&remote.lease_id),
+        "remote host worker must NEVER be reaped by local PGID probe"
+    );
+    assert!(broker.is_active(&remote.lease_id, remote.lease_epoch));
+    assert!(!broker.is_active(&local_dead.lease_id, local_dead.lease_epoch));
+}
+
+#[test]
+fn t10_phase_a_lock_rejects_runtime_pool_override_and_reclassification() {
+    let tmp = TempDir::new().unwrap();
+    let broker = SqliteLeaseBroker::open(tmp.path().join("phase_a.db")).unwrap();
+    broker.seed_phase_a_if_empty().unwrap();
+
+    // 1. Attempting to raise payg-overflow cap > $0.00 while phase_a_lock=true MUST fail closed!
+    let err_cap = broker
+        .upsert_pool(&PoolConfig {
+            pool: "payg-overflow".into(),
+            vendor: "anthropic".into(),
+            tier: "T3".into(),
+            billing_class: BillingClass::PaygApi,
+            cap: 16,
+            monthly_usd_cap: 50.0,
+        })
+        .unwrap_err();
+    assert!(matches!(err_cap, ExtendedBrokerError::BudgetExhausted { .. }), "got {err_cap:?}");
+
+    // 2. Attempting to reclassify payg-overflow -> subscription_or_included while phase_a_lock=true MUST fail closed!
+    let err_reclass = broker
+        .upsert_pool(&PoolConfig {
+            pool: "payg-overflow".into(),
+            vendor: "anthropic".into(),
+            tier: "T3".into(),
+            billing_class: BillingClass::SubscriptionOrIncluded,
+            cap: 16,
+            monthly_usd_cap: 0.0,
+        })
+        .unwrap_err();
+    assert!(matches!(err_reclass, ExtendedBrokerError::Invalid { .. }), "got {err_reclass:?}");
+}
+
+#[tokio::test]
+async fn t11_tcp_rejects_unauthenticated_non_loopback_and_uds_refuses_regular_file() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("net.db");
+    let broker = SqliteLeaseBroker::open(&db).unwrap();
+    let cancel = CancellationToken::new();
+
+    // 1. Non-loopback TCP without auth_token MUST be refused at startup
+    let non_loopback: std::net::SocketAddr = "0.0.0.0:0".parse().unwrap();
+    let err = maestro_broker::serve_tcp(broker.clone(), non_loopback, None, cancel.clone()).await.unwrap_err();
+    assert!(err.to_string().contains("auth-token"), "expected auth-token error, got {err}");
+
+    // 2. serve_unix MUST refuse to unlink a regular file (such as broker.db)
+    let err_uds = serve_unix(broker, db.clone(), cancel).await.unwrap_err();
+    assert!(err_uds.to_string().contains("non-socket"), "expected non-socket refusal, got {err_uds}");
+    assert!(db.exists(), "regular file must NEVER be deleted by serve_unix");
+}
+
+#[test]
+fn t12_aimd_once_per_window_inflight_budget_and_byte_safe_chunked_decoder() {
+    let tmp = TempDir::new().unwrap();
+    // Phase B broker (phase_a_lock = false) to verify in-flight est_cost_usd accounting
+    let broker = SqliteLeaseBroker::open_with_options(tmp.path().join("phase_b.db"), false, "local".into()).unwrap();
+    broker.set_now_ms(Some(5_000_000));
+    broker
+        .upsert_pool(&PoolConfig {
+            pool: "b-payg".into(),
+            vendor: "anthropic".into(),
+            tier: "T3".into(),
+            billing_class: BillingClass::PaygApi,
+            cap: 8,
+            monthly_usd_cap: 1.0,
+        })
+        .unwrap();
+
+    // Two concurrent $0.60 reservations: first succeeds, second MUST fail (in-flight $0.60 + $0.60 > $1.00)!
+    let _g1 = broker
+        .reserve_ext(ExtendedReserveRequest {
+            pool: Some("b-payg".into()),
+            min_tier: None,
+            exclude_vendors: Vec::new(),
+            holder: "w1".into(),
+            ttl_secs: 90,
+            worker_pgid: None,
+            worker_host: None,
+            est_cost_usd: 0.60,
+        })
+        .unwrap();
+    let err_over = broker
+        .reserve_ext(ExtendedReserveRequest {
+            pool: Some("b-payg".into()),
+            min_tier: None,
+            exclude_vendors: Vec::new(),
+            holder: "w2".into(),
+            ttl_secs: 90,
+            worker_pgid: None,
+            worker_host: None,
+            est_cost_usd: 0.60,
+        })
+        .unwrap_err();
+    assert!(matches!(err_over, ExtendedBrokerError::BudgetExhausted { .. }), "got {err_over:?}");
+
+    // Repeated 429s within the same cooldown window MUST only halve aimd_cap once (8 -> 4, NOT 8 -> 4 -> 2)!
+    let p1 = broker.record_429("b-payg", 60).unwrap();
+    assert_eq!(p1.aimd_cap, 4);
+    assert_eq!(p1.cooldown_remaining_ms, 60_000);
+    let p2 = broker.record_429("b-payg", 10).unwrap();
+    assert_eq!(p2.aimd_cap, 4, "in-window 429 must not compound-halve aimd_cap");
+    assert_eq!(p2.cooldown_remaining_ms, 60_000, "cooldown_remaining_ms must reflect stored MAX cooldown");
+
+    // Byte-safe chunked decoder handles ;ext AND multi-byte UTF-8 ("é" = 0xC3 0xA9) split across chunks!
+    let chunked = b"2;ext=1\r\n{\"a\":\"\xC3\r\n3\r\n\xA9\"}\r\n0\r\n\r\n";
+    let _ = chunked; // exact lengths below:
+    let part1 = b"{\"a\":\"\xC3"; // 7 bytes
+    let part2 = b"\xA9\"}"; // 3 bytes
+    let mut wire = Vec::new();
+    wire.extend_from_slice(b"7;ext=foo\r\n");
+    wire.extend_from_slice(part1);
+    wire.extend_from_slice(b"\r\n3\r\n");
+    wire.extend_from_slice(part2);
+    wire.extend_from_slice(b"\r\n0\r\n\r\n");
+    let decoded = maestro_broker::client::decode_chunked_bytes(&wire).unwrap();
+    assert_eq!(std::str::from_utf8(&decoded).unwrap(), "{\"a\":\"é\"}");
 }

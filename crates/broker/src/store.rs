@@ -13,6 +13,8 @@ use thiserror::Error;
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 90;
 /// Maximum allowed lease TTL in seconds.
 pub const MAX_LEASE_TTL_SECS: u64 = 3600;
+/// Hard serialized byte ceiling on `BrokerStatus` JSON (`<= 65,536 B`).
+pub const MAX_STATUS_JSON_BYTES: usize = 65_536;
 /// Number of consecutive clean releases (after cooldown expires) required to increment `aimd_cap`
 /// by +1 up to `base_cap`.
 const AIMD_RECOVERY_STREAK: u64 = 5;
@@ -68,6 +70,10 @@ pub struct ExtendedReserveRequest {
     pub ttl_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_pgid: Option<u32>,
+    /// Hostname on which `worker_pgid` lives. `kill_orphans` ONLY checks OS PGID liveness when
+    /// `worker_host == broker.local_host` so remote-host workers are never falsely reaped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_host: Option<String>,
     #[serde(default)]
     pub est_cost_usd: f64,
 }
@@ -109,6 +115,8 @@ pub struct ActiveLeaseSummary {
     pub expires_at_unix_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_pgid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_host: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +124,8 @@ pub struct BrokerStatus {
     pub ok: bool,
     pub paused: bool,
     pub draining: bool,
+    pub phase_a_lock: bool,
+    pub local_host: String,
     pub total_slots: usize,
     pub active_leases_count: usize,
     pub total_reaped: u64,
@@ -125,6 +135,8 @@ pub struct BrokerStatus {
     pub payg_api_usd: f64,
     pub pools: Vec<PoolStatus>,
     pub active_leases: Vec<ActiveLeaseSummary>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active_leases_truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,16 +275,43 @@ fn system_now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+pub fn default_local_host() -> String {
+    if let Ok(h) = std::env::var("MAESTRO_BROKER_HOST")
+        && !h.trim().is_empty()
+    {
+        return h.trim().to_string();
+    }
+    if let Ok(h) = std::env::var("HOSTNAME")
+        && !h.trim().is_empty()
+    {
+        return h.trim().to_string();
+    }
+    "local".to_string()
+}
+
 #[derive(Clone)]
 pub struct SqliteLeaseBroker {
     db_path: PathBuf,
+    phase_a_lock: bool,
+    local_host: String,
     conn: Arc<Mutex<Connection>>,
     now_override_ms: Arc<Mutex<Option<u64>>>,
 }
 
 impl SqliteLeaseBroker {
-    /// Opens or creates the SQLite-WAL broker database at `db_path`.
+    /// Opens or creates the SQLite-WAL broker database with `phase_a_lock = true` (immutable
+    /// `$0.00` `payg_api` lock) and default local hostname.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, ExtendedBrokerError> {
+        Self::open_with_options(db_path, true, default_local_host())
+    }
+
+    /// Opens or creates the SQLite-WAL broker database with explicit startup-only `phase_a_lock`
+    /// and `local_host` (used to scope local PGID reaping in `kill_orphans`).
+    pub fn open_with_options(
+        db_path: impl AsRef<Path>,
+        phase_a_lock: bool,
+        local_host: String,
+    ) -> Result<Self, ExtendedBrokerError> {
         let db_path = db_path.as_ref().to_path_buf();
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
@@ -302,10 +341,12 @@ impl SqliteLeaseBroker {
                  pool TEXT NOT NULL REFERENCES pools(pool),
                  holder TEXT NOT NULL,
                  worker_pgid INTEGER,
+                 worker_host TEXT,
                  lease_epoch INTEGER NOT NULL,
                  expires_at_ms INTEGER NOT NULL,
                  revoked INTEGER NOT NULL DEFAULT 0,
                  created_at_ms INTEGER NOT NULL,
+                 est_cost_usd REAL NOT NULL DEFAULT 0.0,
                  tokens_in INTEGER NOT NULL DEFAULT 0,
                  tokens_out INTEGER NOT NULL DEFAULT 0,
                  cost_usd REAL NOT NULL DEFAULT 0.0
@@ -331,11 +372,29 @@ impl SqliteLeaseBroker {
         )
         .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
 
-        Ok(Self { db_path, conn: Arc::new(Mutex::new(conn)), now_override_ms: Arc::new(Mutex::new(None)) })
+        // Idempotent schema migration for DBs created before worker_host / est_cost_usd columns existed.
+        let _ = conn.execute("ALTER TABLE leases ADD COLUMN worker_host TEXT", []);
+        let _ = conn.execute("ALTER TABLE leases ADD COLUMN est_cost_usd REAL NOT NULL DEFAULT 0.0", []);
+
+        Ok(Self {
+            db_path,
+            phase_a_lock,
+            local_host,
+            conn: Arc::new(Mutex::new(conn)),
+            now_override_ms: Arc::new(Mutex::new(None)),
+        })
     }
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    pub fn local_host(&self) -> &str {
+        &self.local_host
+    }
+
+    pub fn phase_a_lock(&self) -> bool {
+        self.phase_a_lock
     }
 
     /// Overrides the wall clock in tests for deterministic TTL / cooldown verification.
@@ -350,8 +409,11 @@ impl SqliteLeaseBroker {
     }
 
     /// Upserts a pool configuration atomically (preserves `spent_usd` if pool already exists).
+    /// When `phase_a_lock == true`, mechanically refuses raising any `payg_api` cap above `$0.00`
+    /// or reclassifying an existing `payg_api` pool to `subscription_or_included`.
     pub fn upsert_pool(&self, cfg: &PoolConfig) -> Result<(), ExtendedBrokerError> {
-        if cfg.pool.trim().is_empty() {
+        let pool_name = cfg.pool.trim();
+        if pool_name.is_empty() {
             return Err(ExtendedBrokerError::Invalid { detail: "pool name cannot be empty".into() });
         }
         if tier_rank(&cfg.tier).is_none() {
@@ -360,29 +422,54 @@ impl SqliteLeaseBroker {
         if !cfg.monthly_usd_cap.is_finite() || cfg.monthly_usd_cap < 0.0 {
             return Err(ExtendedBrokerError::Invalid { detail: "monthly_usd_cap must be finite >= 0".into() });
         }
+        if self.phase_a_lock && cfg.billing_class == BillingClass::PaygApi && cfg.monthly_usd_cap > 0.0 {
+            return Err(ExtendedBrokerError::BudgetExhausted {
+                pool: pool_name.to_string(),
+                billing_class: cfg.billing_class.as_str().to_string(),
+                spent: 0.0,
+                cap: 0.0,
+            });
+        }
         let vendor = canonical_vendor(&cfg.vendor);
-        let conn = self.conn.lock().map_err(|_| ExtendedBrokerError::Storage { detail: "mutex poisoned".into() })?;
-        conn.execute(
-            "INSERT INTO pools(pool, vendor, tier, billing_class, base_cap, aimd_cap, monthly_usd_cap)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)
-             ON CONFLICT(pool) DO UPDATE SET
-               vendor = excluded.vendor,
-               tier = excluded.tier,
-               billing_class = excluded.billing_class,
-               base_cap = excluded.base_cap,
-               aimd_cap = MIN(pools.aimd_cap, excluded.base_cap),
-               monthly_usd_cap = excluded.monthly_usd_cap",
-            params![
-                cfg.pool.trim(),
-                vendor,
-                cfg.tier.trim().to_ascii_uppercase(),
-                cfg.billing_class.as_str(),
-                cfg.cap as i64,
-                cfg.monthly_usd_cap,
-            ],
-        )
-        .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
-        Ok(())
+        let phase_a_lock = self.phase_a_lock;
+        self.with_immediate_tx(|conn, _now| {
+            let existing_billing: Option<String> = conn
+                .query_row("SELECT billing_class FROM pools WHERE pool = ?1", params![pool_name], |r| r.get(0))
+                .optional()
+                .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
+            if phase_a_lock
+                && let Some(prev_raw) = existing_billing
+                && BillingClass::parse(&prev_raw) != Some(cfg.billing_class)
+            {
+                return Err(ExtendedBrokerError::Invalid {
+                    detail: format!(
+                        "phase_a_lock forbids changing pool {pool_name:?} billing_class from {prev_raw:?} to {:?}",
+                        cfg.billing_class.as_str()
+                    ),
+                });
+            }
+            conn.execute(
+                "INSERT INTO pools(pool, vendor, tier, billing_class, base_cap, aimd_cap, monthly_usd_cap)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)
+                 ON CONFLICT(pool) DO UPDATE SET
+                   vendor = excluded.vendor,
+                   tier = excluded.tier,
+                   billing_class = excluded.billing_class,
+                   base_cap = excluded.base_cap,
+                   aimd_cap = MIN(pools.aimd_cap, excluded.base_cap),
+                   monthly_usd_cap = excluded.monthly_usd_cap",
+                params![
+                    pool_name,
+                    vendor,
+                    cfg.tier.trim().to_ascii_uppercase(),
+                    cfg.billing_class.as_str(),
+                    cfg.cap as i64,
+                    cfg.monthly_usd_cap,
+                ],
+            )
+            .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
+            Ok(())
+        })
     }
 
     /// Seeds the default Phase A 20-slot pool layout if no pools exist yet.
@@ -405,12 +492,16 @@ impl SqliteLeaseBroker {
         &self,
         f: impl FnOnce(&Connection, u64) -> Result<T, ExtendedBrokerError>,
     ) -> Result<T, ExtendedBrokerError> {
-        let now = self.now_ms();
         let conn = self.conn.lock().map_err(|_| ExtendedBrokerError::Storage { detail: "mutex poisoned".into() })?;
         conn.execute_batch("BEGIN IMMEDIATE").map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
+        // Read wall clock AFTER acquiring mutex + BEGIN IMMEDIATE so `now` is never stale after busy_timeout waits.
+        let now = self.now_ms();
         match f(&conn, now) {
             Ok(v) => {
-                conn.execute_batch("COMMIT").map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
+                if let Err(e) = conn.execute_batch("COMMIT") {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(ExtendedBrokerError::Storage { detail: e.to_string() });
+                }
                 Ok(v)
             }
             Err(e) => {
@@ -484,6 +575,7 @@ impl SqliteLeaseBroker {
     fn check_pool_admission(
         conn: &Connection,
         now: u64,
+        phase_a_lock: bool,
         pool_name: &str,
         est_cost_usd: f64,
     ) -> Result<(), ExtendedBrokerError> {
@@ -500,23 +592,36 @@ impl SqliteLeaseBroker {
             return Err(ExtendedBrokerError::UnknownPool { pool: pool_name.to_string() });
         };
 
-        // Mechanical Phase A $0.00 payg_api guarantee + USD breaker:
+        // Account for in-flight estimated spend alongside settled spend so concurrent Phase B
+        // reservations cannot overshoot `monthly_usd_cap`.
+        let inflight_est: f64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(est_cost_usd), 0.0) FROM leases WHERE pool = ?1 AND revoked = 0 AND expires_at_ms > ?2",
+                params![pool_name, now as i64],
+                |r| r.get(0),
+            )
+            .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
+        let projected_spend = spent_usd + inflight_est + est_cost_usd;
+
         let billing = BillingClass::parse(&billing_raw).unwrap_or(BillingClass::PaygApi);
         if billing == BillingClass::PaygApi {
-            // In Phase A monthly_usd_cap == 0.0 refuses ALL payg_api admission mechanically!
-            if monthly_usd_cap <= 0.0 || spent_usd + est_cost_usd > monthly_usd_cap {
+            if phase_a_lock
+                || monthly_usd_cap <= 0.0
+                || !projected_spend.is_finite()
+                || projected_spend > monthly_usd_cap
+            {
                 return Err(ExtendedBrokerError::BudgetExhausted {
                     pool: pool_name.to_string(),
                     billing_class: billing_raw,
-                    spent: spent_usd,
-                    cap: monthly_usd_cap,
+                    spent: spent_usd + inflight_est,
+                    cap: if phase_a_lock { 0.0 } else { monthly_usd_cap },
                 });
             }
-        } else if monthly_usd_cap > 0.0 && spent_usd + est_cost_usd > monthly_usd_cap {
+        } else if monthly_usd_cap > 0.0 && (!projected_spend.is_finite() || projected_spend > monthly_usd_cap) {
             return Err(ExtendedBrokerError::BudgetExhausted {
                 pool: pool_name.to_string(),
                 billing_class: billing_raw,
-                spent: spent_usd,
+                spent: spent_usd + inflight_est,
                 cap: monthly_usd_cap,
             });
         }
@@ -555,6 +660,8 @@ impl SqliteLeaseBroker {
             return Err(ExtendedBrokerError::Invalid { detail: "est_cost_usd must be finite >= 0".into() });
         }
         let ttl_secs = if req.ttl_secs == 0 { DEFAULT_LEASE_TTL_SECS } else { req.ttl_secs.min(MAX_LEASE_TTL_SECS) };
+        let phase_a_lock = self.phase_a_lock;
+        let worker_host = req.worker_host.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
 
         self.with_immediate_tx(|conn, now| {
             Self::reap_expired_in_tx(conn, now)?;
@@ -566,7 +673,7 @@ impl SqliteLeaseBroker {
             }
 
             let chosen_pool = if let Some(explicit) = req.pool.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Self::check_pool_admission(conn, now, explicit, req.est_cost_usd)?;
+                Self::check_pool_admission(conn, now, phase_a_lock, explicit, req.est_cost_usd)?;
                 explicit.to_string()
             } else {
                 let min_tier_str = req.min_tier.as_deref().unwrap_or("T1");
@@ -599,7 +706,7 @@ impl SqliteLeaseBroker {
                     if excluded.iter().any(|ex| ex == &v_norm) {
                         continue;
                     }
-                    if Self::check_pool_admission(conn, now, &pool_name, req.est_cost_usd).is_err() {
+                    if Self::check_pool_admission(conn, now, phase_a_lock, &pool_name, req.est_cost_usd).is_err() {
                         continue;
                     }
                     let active: i64 = conn
@@ -613,7 +720,6 @@ impl SqliteLeaseBroker {
                         if BillingClass::parse(&billing_raw) == Some(BillingClass::SubscriptionOrIncluded) { 0 } else { 1 };
                     let cap = usize::try_from(aimd_cap.max(1)).unwrap_or(1);
                     let active_u = usize::try_from(active.max(0)).unwrap_or(0);
-                    // Utilization permille so lower utilization wins deterministically.
                     let util_permille = (active_u * 1000) / cap;
                     let key = (billing_prio, util_permille, active_u, pool_name);
                     if best.as_ref().is_none_or(|b| key < *b) {
@@ -634,16 +740,18 @@ impl SqliteLeaseBroker {
             let lease_id = format!("ls_{next_id:08}");
             let expires_at_ms = now.saturating_add(ttl_secs.saturating_mul(1000));
             conn.execute(
-                "INSERT INTO leases(lease_id, pool, holder, worker_pgid, lease_epoch, expires_at_ms, revoked, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                "INSERT INTO leases(lease_id, pool, holder, worker_pgid, worker_host, lease_epoch, expires_at_ms, revoked, created_at_ms, est_cost_usd)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)",
                 params![
                     &lease_id,
                     &chosen_pool,
                     req.holder.trim(),
                     req.worker_pgid.map(i64::from),
+                    worker_host.as_deref(),
                     next_epoch as i64,
                     expires_at_ms as i64,
                     now as i64,
+                    req.est_cost_usd,
                 ],
             )
             .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
@@ -747,7 +855,6 @@ impl SqliteLeaseBroker {
             )
             .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
 
-            // Update pool spend + AIMD additive increase after cooldown has elapsed:
             let (base_cap, aimd_cap, clean_streak, cooldown_until_ms): (i64, i64, i64, i64) = conn
                 .query_row(
                     "SELECT base_cap, aimd_cap, clean_streak, cooldown_until_ms FROM pools WHERE pool = ?1",
@@ -775,28 +882,63 @@ impl SqliteLeaseBroker {
         })
     }
 
-    /// Records a 429 rate-limit feedback event: immediate multiplicative decrease on `aimd_cap`
-    /// and cooldown propagation across all callers in <1 ms!
+    /// Records a 429 rate-limit feedback event: multiplicative decrease on `aimd_cap` once per
+    /// cooldown window (so simultaneous in-flight 429s do not collapse the cap to 1) plus
+    /// immediate cooldown propagation in SQLite-WAL.
     pub fn record_429(&self, pool: &str, retry_after_secs: u64) -> Result<PoolStatus, ExtendedBrokerError> {
+        struct Pool429Row {
+            vendor: String,
+            tier: String,
+            billing_raw: String,
+            base_cap: i64,
+            aimd_cap: i64,
+            monthly_usd_cap: f64,
+            spent_usd: f64,
+            prev_cooldown: i64,
+        }
         let retry_ms = retry_after_secs.clamp(1, 3600).saturating_mul(1000);
         self.with_immediate_tx(|conn, now| {
-            let row: Option<(String, String, String, i64, i64, f64, f64)> = conn
+            let row: Option<Pool429Row> = conn
                 .query_row(
-                    "SELECT vendor, tier, billing_class, base_cap, aimd_cap, monthly_usd_cap, spent_usd
+                    "SELECT vendor, tier, billing_class, base_cap, aimd_cap, monthly_usd_cap, spent_usd, cooldown_until_ms
                      FROM pools WHERE pool = ?1",
                     params![pool],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                    |r| {
+                        Ok(Pool429Row {
+                            vendor: r.get(0)?,
+                            tier: r.get(1)?,
+                            billing_raw: r.get(2)?,
+                            base_cap: r.get(3)?,
+                            aimd_cap: r.get(4)?,
+                            monthly_usd_cap: r.get(5)?,
+                            spent_usd: r.get(6)?,
+                            prev_cooldown: r.get(7)?,
+                        })
+                    },
                 )
                 .optional()
                 .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
-            let Some((vendor, tier, billing_raw, base_cap, aimd_cap, monthly_usd_cap, spent_usd)) = row else {
+            let Some(Pool429Row {
+                vendor,
+                tier,
+                billing_raw,
+                base_cap,
+                aimd_cap,
+                monthly_usd_cap,
+                spent_usd,
+                prev_cooldown,
+            }) = row
+            else {
                 return Err(ExtendedBrokerError::UnknownPool { pool: pool.to_string() });
             };
-            let next_aimd = (aimd_cap / 2).max(1).min(base_cap);
-            let cooldown_until = now.saturating_add(retry_ms);
+            // Standard AIMD: halve aimd_cap only once per cooldown window.
+            let next_aimd =
+                if prev_cooldown <= now as i64 { (aimd_cap / 2).max(1).min(base_cap) } else { aimd_cap.min(base_cap) };
+            let requested_until = now.saturating_add(retry_ms);
+            let effective_until = requested_until.max(prev_cooldown.max(0) as u64);
             conn.execute(
-                "UPDATE pools SET aimd_cap = ?1, clean_streak = 0, cooldown_until_ms = MAX(cooldown_until_ms, ?2) WHERE pool = ?3",
-                params![next_aimd, cooldown_until as i64, pool],
+                "UPDATE pools SET aimd_cap = ?1, clean_streak = 0, cooldown_until_ms = ?2 WHERE pool = ?3",
+                params![next_aimd, effective_until as i64, pool],
             )
             .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
             Self::record_audit(conn, now, "feedback_429", Some(pool), None, &format!("retry_after={retry_after_secs}s"))?;
@@ -816,7 +958,7 @@ impl SqliteLeaseBroker {
                 base_cap: base_cap.max(0) as usize,
                 aimd_cap: next_aimd.max(0) as usize,
                 active_leases: active.max(0) as usize,
-                cooldown_remaining_ms: retry_ms,
+                cooldown_remaining_ms: effective_until.saturating_sub(now),
                 monthly_usd_cap,
                 spent_usd,
             })
@@ -845,19 +987,23 @@ impl SqliteLeaseBroker {
         })
     }
 
-    /// Reaps all expired leases (and optionally any active lease whose recorded `worker_pgid` is
-    /// dead on this host), marking them revoked so stale workers are rejected cleanly.
+    /// Reaps all expired leases and any active lease on THIS host (`worker_host == local_host`)
+    /// whose OS process group is provably dead (`ESRCH` via `rustix::process::test_kill_process_group`).
+    /// Remote-host leases (where `worker_host` differs from `local_host` or is absent) are NEVER
+    /// probed against the local kernel and are reclaimed solely via TTL expiry.
     pub fn kill_orphans(&self) -> Result<KillOrphansResult, ExtendedBrokerError> {
+        let local_host = self.local_host.clone();
         self.with_immediate_tx(|conn, now| {
             let mut reaped = Self::reap_expired_in_tx(conn, now)?;
 
-            // Also check active leases with a recorded worker_pgid: if the OS process group is
-            // provably dead (`ESRCH`), revoke immediately!
             let mut stmt = conn
-                .prepare("SELECT lease_id, worker_pgid FROM leases WHERE revoked = 0 AND worker_pgid IS NOT NULL")
+                .prepare(
+                    "SELECT lease_id, worker_pgid FROM leases
+                     WHERE revoked = 0 AND worker_pgid IS NOT NULL AND worker_host = ?1",
+                )
                 .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
-            let live_candidates: Vec<(String, u32)> = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            let local_candidates: Vec<(String, u32)> = stmt
+                .query_map(params![&local_host], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
                 .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?
                 .filter_map(Result::ok)
                 .filter_map(|(id, p)| u32::try_from(p).ok().filter(|&pg| pg > 1).map(|pg| (id, pg)))
@@ -865,8 +1011,8 @@ impl SqliteLeaseBroker {
             drop(stmt);
 
             let mut dead_ids = Vec::new();
-            for (id, pgid) in live_candidates {
-                if is_pgid_dead(pgid) {
+            for (id, pgid) in local_candidates {
+                if is_local_pgid_dead(pgid) {
                     conn.execute("UPDATE leases SET revoked = 1 WHERE lease_id = ?1", params![&id])
                         .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
                     dead_ids.push((id, Some(pgid)));
@@ -886,6 +1032,8 @@ impl SqliteLeaseBroker {
     }
 
     pub fn status(&self) -> Result<BrokerStatus, ExtendedBrokerError> {
+        let phase_a_lock = self.phase_a_lock;
+        let local_host = self.local_host.clone();
         self.with_immediate_tx(|conn, now| {
             Self::reap_expired_in_tx(conn, now)?;
             let paused = Self::get_state_u64(conn, "paused")? != 0;
@@ -948,10 +1096,18 @@ impl SqliteLeaseBroker {
                     aimd_cap: aimd_cap.max(0) as usize,
                     active_leases: active.max(0) as usize,
                     cooldown_remaining_ms: (cooldown_until_ms.max(0) as u64).saturating_sub(now),
-                    monthly_usd_cap,
+                    monthly_usd_cap: if phase_a_lock && billing == BillingClass::PaygApi { 0.0 } else { monthly_usd_cap },
                     spent_usd,
                 });
             }
+
+            let active_total: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM leases WHERE revoked = 0 AND expires_at_ms > ?1",
+                    params![now as i64],
+                    |r| r.get(0),
+                )
+                .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
 
             let (total_tokens_in, total_tokens_out): (i64, i64) = conn
                 .query_row(
@@ -963,7 +1119,7 @@ impl SqliteLeaseBroker {
 
             let mut lstmt = conn
                 .prepare(
-                    "SELECT lease_id, pool, holder, lease_epoch, expires_at_ms, worker_pgid
+                    "SELECT lease_id, pool, holder, lease_epoch, expires_at_ms, worker_pgid, worker_host
                      FROM leases WHERE revoked = 0 AND expires_at_ms > ?1
                      ORDER BY created_at_ms ASC LIMIT 128",
                 )
@@ -978,6 +1134,7 @@ impl SqliteLeaseBroker {
                         lease_epoch: r.get::<_, i64>(3)?.max(0) as u64,
                         expires_at_unix_ms: r.get::<_, i64>(4)?.max(0) as u64,
                         worker_pgid: pg.and_then(|p| u32::try_from(p).ok()),
+                        worker_host: r.get(6)?,
                     })
                 })
                 .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?
@@ -985,12 +1142,14 @@ impl SqliteLeaseBroker {
                 .map_err(|e| ExtendedBrokerError::Storage { detail: e.to_string() })?;
             drop(lstmt);
 
-            Ok(BrokerStatus {
+            let mut st = BrokerStatus {
                 ok: true,
                 paused,
                 draining,
+                phase_a_lock,
+                local_host,
                 total_slots,
-                active_leases_count: active_leases.len(),
+                active_leases_count: active_total.max(0) as usize,
                 total_reaped,
                 total_tokens_in: total_tokens_in.max(0) as u64,
                 total_tokens_out: total_tokens_out.max(0) as u64,
@@ -998,7 +1157,17 @@ impl SqliteLeaseBroker {
                 payg_api_usd,
                 pools,
                 active_leases,
-            })
+                active_leases_truncated: (active_total.max(0) as usize) > 128,
+            };
+
+            // Enforce hard <= 65,536 B serialized JSON ceiling mechanically.
+            while serde_json::to_vec(&st).map_or(0, |b| b.len()) > MAX_STATUS_JSON_BYTES && !st.active_leases.is_empty()
+            {
+                let next_len = st.active_leases.len() / 2;
+                st.active_leases.truncate(next_len);
+                st.active_leases_truncated = true;
+            }
+            Ok(st)
         })
     }
 }
@@ -1012,6 +1181,7 @@ impl LeaseBroker for SqliteLeaseBroker {
             holder: req.holder,
             ttl_secs: req.ttl_secs,
             worker_pgid: None,
+            worker_host: None,
             est_cost_usd: 0.0,
         })
         .map_err(ExtendedBrokerError::into_broker_error)
@@ -1027,10 +1197,10 @@ impl LeaseBroker for SqliteLeaseBroker {
     }
 
     fn is_active(&self, lease_id: &str, lease_epoch: u64) -> bool {
-        let now = self.now_ms();
         let Ok(conn) = self.conn.lock() else {
             return false;
         };
+        let now = self.now_ms();
         let row: Option<(i64, i64, i64)> = conn
             .query_row(
                 "SELECT lease_epoch, expires_at_ms, revoked FROM leases WHERE lease_id = ?1",
@@ -1044,19 +1214,17 @@ impl LeaseBroker for SqliteLeaseBroker {
     }
 }
 
-/// Fail-closed check whether OS process group `pgid` has completely exited (uses `/bin/kill -0`
-/// without `unsafe_code` since `[workspace.lints.rust] unsafe_code = "forbid"`).
-fn is_pgid_dead(pgid: u32) -> bool {
+/// Safe, locale-independent, zero-subprocess OS check whether local process group `pgid` has
+/// completely exited (`ESRCH`). Never returns `true` for `pgid <= 1` or on `EPERM` (fail-closed).
+fn is_local_pgid_dead(pgid: u32) -> bool {
     if pgid <= 1 {
         return false;
     }
-    let out = std::process::Command::new("/bin/kill").arg("-0").arg(format!("-{pgid}")).output();
-    match out {
-        Ok(o) if o.status.success() => false,
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
-            err.contains("no such process")
-        }
-        Err(_) => false,
-    }
+    let Ok(raw) = i32::try_from(pgid) else {
+        return false;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+        return false;
+    };
+    matches!(rustix::process::test_kill_process_group(pid), Err(rustix::io::Errno::SRCH))
 }

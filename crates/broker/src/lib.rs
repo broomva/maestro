@@ -2,15 +2,15 @@
 //! Kernel v11 Wave 3 (Spec §5 / §7 Wave 3, `BRO-4286`).
 //!
 //! Guarantees:
-//! - Zero overshoot under concurrent burst reserve calls (`BEGIN IMMEDIATE` SQLite-WAL transactions).
+//! - Zero overshoot across concurrent burst reserve calls (`BEGIN IMMEDIATE` SQLite-WAL transactions).
 //! - 90 s default TTL + monotonic `lease_epoch` revocation so stale/zombie workers are rejected.
-//! - Sub-minute 429 AIMD feedback (multiplicative decrease + cooldown, additive recovery on clean
-//!   releases) propagated immediately across all callers.
-//! - Phase A `$0.00` incremental API spend lock: `payg_api` pools default to `monthly_usd_cap = 0.0`
-//!   and are mechanically refused on admission even under total subscription lockout.
+//! - Host-scoped orphan PGID reaping (never probes remote-host PGIDs on the broker host).
+//! - Sub-minute 429 AIMD feedback (once-per-cooldown-window multiplicative decrease, additive recovery).
+//! - Startup-immutable Phase A `$0.00` `payg_api` lock (`phase_a_lock = true` rejects both admission
+//!   and runtime upserts attempting to lift or reclassify `payg_api` pools).
 //! - Vendor-normalized tier-preserving failover (`vendor_of` + `T0..T3` rank).
-//! - War-Room controls: `pause-swarm`, `resume-swarm`, `drain-wave`, `kill-orphans`, and bounded
-//!   status telemetry (`<= 65,536 B`).
+//! - War-Room controls (`pause-swarm`, `resume-swarm`, `drain-wave`, `kill-orphans`) and status
+//!   JSON strictly bounded to `<= 65,536 B`.
 
 pub mod client;
 pub mod server;
