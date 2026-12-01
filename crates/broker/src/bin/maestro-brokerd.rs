@@ -27,10 +27,10 @@ struct Args {
     #[arg(long)]
     host: Option<String>,
     /// Seed default Phase A 20-slot pools if DB is empty (enabled by default; pass --no-seed-phase-a to disable).
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(long = "seed-phase-a", default_value_t = false)]
     seed_phase_a: bool,
     /// Disable automatic Phase A 20-slot seeding when DB is empty.
-    #[arg(long = "no-seed-phase-a", conflicts_with = "seed_phase_a")]
+    #[arg(long = "no-seed-phase-a", conflicts_with = "seed_phase_a", default_value_t = false)]
     no_seed_phase_a: bool,
     /// Unlock Phase B `payg_api` pools (default: Phase A `$0.00` lock is startup-immutable).
     #[arg(long = "allow-payg-phase-b", default_value_t = false)]
@@ -53,7 +53,8 @@ async fn main() -> Result<()> {
     let phase_a_lock = !args.allow_payg_phase_b;
     let host = args.host.unwrap_or_else(default_local_host);
     let broker = SqliteLeaseBroker::open_with_options(&db_path, phase_a_lock, host)?;
-    if args.seed_phase_a && !args.no_seed_phase_a {
+    let _ = args.seed_phase_a;
+    if !args.no_seed_phase_a {
         broker.seed_phase_a_if_empty()?;
     }
 
