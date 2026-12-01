@@ -40,7 +40,7 @@ run_tests() { timeout "$limit" cargo test -q --workspace --locked; }
 # dependent build. That verdict holds only while every dependent is listed here: the run refuses
 # to start when the workspace has a dependent this list lacks, or the list names a package that
 # is no longer one.
-flow_dependents="maestro-mcp maestro"
+flow_dependents="maestro-broker maestro-mcp maestro"
 run_flow_tests() {
   local deps="" d
   for d in $flow_dependents; do deps+=" -p $d"; done
