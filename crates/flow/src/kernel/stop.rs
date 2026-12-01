@@ -365,7 +365,7 @@ pub fn open(
 ) -> Result<Open, KernelError> {
     let me = owner(session)?;
     let mut out = Open { session: session.session().to_string(), instances: Vec::new(), unread: Vec::new() };
-    for id in guard.instances()? {
+    for id in guard.open_candidates(None)? {
         let judged = || -> Result<Option<Assessment>, KernelError> {
             let log = guard.log(&id)?;
             let started = pinned(&log)?;

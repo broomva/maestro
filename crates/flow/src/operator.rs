@@ -323,9 +323,14 @@ pub(crate) fn retire_held(guard: &WriteGuard, id: &InstanceId) -> Result<CacheWr
     }
     let retired =
         root.dir(RETIRED)?.ok_or_else(|| FlowError::LedgerDamaged { detail: "retired/ is missing".into() })?;
+    if let Some(dir) = instances.dir(id.as_str())? {
+        let _ = dir.unlink(layout::SNAPSHOT);
+    }
     instances.rename(id.as_str(), &retired, id.as_str())?;
+    crate::ledger::invalidate_cached_log(id);
     retired.sync();
     instances.sync();
+    let _ = crate::open_index::upsert_entry(root, id, None, None, true, true, std::time::Duration::from_secs(5));
     Ok(guard.sync_projection())
 }
 
@@ -336,13 +341,16 @@ pub fn truncate_torn_tail(ledger: &mut Ledger, id: &InstanceId) -> Result<u64> {
     let root = guard.root();
     refuse_retired(root, id)?;
     let unknown = || FlowError::UnknownInstance { instance: id.to_string() };
-    let dir = instances(root)?.dir(id.as_str())?.ok_or_else(unknown)?;
+    let inst_root = instances(root)?;
+    let dir = inst_root.dir(id.as_str())?.ok_or_else(unknown)?;
     let bytes = dir.read(EVENTS, crate::log::MAX_LOG)?.ok_or_else(unknown)?;
     match log::verify_prefix(id, &bytes) {
         Ok(_) => Err(refused(format!("Instance {id}'s log verifies to its end, so nothing was truncated."))),
         Err((FlowError::TornTail { .. }, prefix)) => {
             let file = dir.file(EVENTS, OFlags::WRONLY)?.ok_or_else(unknown)?;
             file.set_len(prefix.len).and_then(|()| file.sync_all()).map_err(FlowError::io(dir.path.join(EVENTS)))?;
+            let _ = dir.unlink(layout::SNAPSHOT);
+            crate::ledger::invalidate_cached_log(id);
             let _ = guard.sync_projection();
             Ok(bytes.len() as u64 - prefix.len)
         }

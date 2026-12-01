@@ -10,10 +10,19 @@ pub(crate) const HOST_FILE: &str = "HOST";
 pub(crate) const EPOCH_FILE: &str = "EPOCH";
 pub(crate) const INSTANCES: &str = "instances";
 pub(crate) const RETIRED: &str = "retired";
+pub(crate) const BLOBS: &str = "blobs";
+pub(crate) const LOCKS: &str = "locks";
 pub(crate) const EVENTS: &str = "events.jsonl";
+pub(crate) const SNAPSHOT: &str = "snap.json";
 pub(crate) const PROJECTION: &str = "projection.sqlite";
+pub(crate) const INDEX_LOCK: &str = "index.lock";
+pub(crate) const OPEN_INDEX: &str = "open_index.json";
 /// The stop gate's refusal counts, one file per session (`kernel::stop`).
 pub(crate) const STOP_GATE: &str = "stop-gate";
+
+pub(crate) fn instance_lock_name(id: &crate::ids::InstanceId) -> String {
+    format!("{}.lock", id.as_str())
+}
 
 /// The paths of one flows root.
 #[derive(Debug, Clone)]

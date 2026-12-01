@@ -343,7 +343,9 @@ pub fn start(
     flow: &CompiledFlow,
     params: Value,
 ) -> Result<Begun, KernelError> {
-    let owner = Some(write::owner(session)?);
+    let owner = write::owner(session)?;
+    let owner_session = Some(owner.session.to_string());
+    let owner_marker = Some(owner.marker_sha256.clone());
     check_params(flow.ir(), &params)?;
     let instance = InstanceId::new(format!("fi_{}", random_epoch()?))?;
     let started = Started {
@@ -351,12 +353,12 @@ pub fn start(
         ir_hash: flow.hash().to_string(),
         ir: flow.ir().clone(),
         params,
-        owner,
+        owner: Some(owner),
         parent_ref: None,
         audit: session.audit().cloned(),
     };
     let event = started.to_event()?;
-    let appended = ledger.lock()?.append(&instance, 0, event)?;
+    let appended = ledger.start_instance(&instance, event, owner_session, owner_marker)?;
     Ok(Begun { instance, appended })
 }
 
@@ -990,7 +992,9 @@ impl<'a> Fold<'a> {
                     let claims = self.attempts.entry((id, i)).or_default();
                     if claims.last().is_none_or(|last| c.attempt > last.attempt) {
                         let lease_until = stamp(&c.lease_until)?;
-                        claims.push(Attempt { attempt: c.attempt, lease_until, inputs: c.inputs, spent: false });
+                        let clean_inputs =
+                            c.inputs.into_iter().filter(|(k, _)| !super::write::is_internal_claim_key(k)).collect();
+                        claims.push(Attempt { attempt: c.attempt, lease_until, inputs: clean_inputs, spent: false });
                     }
                 }
                 return Ok(Ok(Change::Inert));
@@ -1761,7 +1765,14 @@ mod tests {
     use crate::kernel::compile;
 
     fn event(seq: u64, kind: &str, body: Value) -> Event {
-        Event { seq, prev_event: None, at: "2026-11-08T00:00:00Z".into(), kind: kind.into(), body }
+        Event {
+            seq,
+            prev_event: None,
+            at: "2026-11-08T00:00:00Z".into(),
+            kind: kind.into(),
+            body,
+            externalized_fields: Vec::new(),
+        }
     }
 
     #[test]

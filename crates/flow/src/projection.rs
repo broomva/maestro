@@ -98,6 +98,7 @@ fn open_rw(root: &Dir, layout: &Layout, root_id: FileId) -> Result<Connection> {
     pause!("projection_open");
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(db_path(layout)?, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     if lock::root_id(&layout.root)? != root_id {
         return Err(FlowError::Projection(
             "the root's path no longer names this ledger, so the cache was not written".into(),
@@ -110,7 +111,10 @@ fn open_ro(layout: &Layout) -> Result<Option<Connection>> {
     let path = db_path(layout)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     match Connection::open_with_flags(&path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW) {
-        Ok(conn) => Ok(Some(conn)),
+        Ok(conn) => {
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+            Ok(Some(conn))
+        }
         Err(_) if std::fs::symlink_metadata(&path).is_err() => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -166,6 +170,28 @@ fn rebuild_with(conn: &mut Connection, root: &Dir, epoch: &str) -> Result<()> {
 pub(crate) fn sync(root: &Dir, layout: &Layout, epoch: &str, root_id: FileId) -> Result<()> {
     let mut conn = open_rw(root, layout, root_id)?;
     if current(&conn, epoch)? { sync_with(&mut conn, root) } else { rebuild_with(&mut conn, root, epoch) }
+}
+
+/// Brings a single instance's row up to date in the projection without scanning other instances
+/// (Wave 0 D9 + Round 6 Finding #4). Falls back to full rebuild only when the cache does not yet
+/// match `epoch`.
+pub(crate) fn sync_one(
+    root: &Dir,
+    layout: &Layout,
+    epoch: &str,
+    root_id: FileId,
+    id: &InstanceId,
+    summary: InstanceSummary,
+) -> Result<()> {
+    let mut conn = open_rw(root, layout, root_id)?;
+    if !current(&conn, epoch)? {
+        return rebuild_with(&mut conn, root, epoch);
+    }
+    let row = Row { state: "ok".to_string(), summary, stat: stat_key(root, id) };
+    let tx = conn.transaction()?;
+    write_row(&tx, &row)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn sync_with(conn: &mut Connection, root: &Dir) -> Result<()> {

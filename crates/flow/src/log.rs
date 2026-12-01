@@ -79,6 +79,12 @@ pub struct Event {
     pub at: String,
     pub kind: String,
     pub body: serde_json::Value,
+    /// Exact field pointers inside `body` (`"outputs"` or `"items[<i>].input"`) that the kernel
+    /// itself externalized to `blobs/<sha256>.json` under `MAESTRO_BLOB_REFS=1`. Omitted when
+    /// empty so legacy v10 and gate-off events serialize bit-for-bit identically, and mixed
+    /// `MapExpanded` events only hydrate fields actually externalized by the kernel (Item #11).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub externalized_fields: Vec<String>,
 }
 
 /// An event to append: the storage layer adds `seq`, `prev_event` and `at`.
@@ -157,6 +163,62 @@ pub fn verify(instance: &InstanceId, bytes: &[u8]) -> Result<Log> {
     verify_prefix(instance, bytes).map_err(|(e, _)| e)
 }
 
+/// Verifies a newly appended tail slice starting right after `(base_seq, base_hash)` (Wave 0 D10).
+/// Returns `(delta_events, new_last_hash)` on success, or an error if the tail is torn or broken.
+pub(crate) fn verify_delta(
+    instance: &InstanceId,
+    delta_bytes: &[u8],
+    base_seq: u64,
+    base_hash: Option<&str>,
+) -> Result<(Vec<Event>, Option<String>)> {
+    let mut events = Vec::new();
+    let mut last_hash = base_hash.map(str::to_string);
+    let mut offset = 0usize;
+    while offset < delta_bytes.len() {
+        let rest = &delta_bytes[offset..];
+        let cur_seq = base_seq + events.len() as u64;
+        if cur_seq >= MAX_EVENTS {
+            return Err(FlowError::TooManyEvents { limit: MAX_EVENTS });
+        }
+        let Some(end) = rest.iter().position(|b| *b == b'\n') else {
+            return Err(FlowError::TornTail {
+                instance: instance.to_string(),
+                verified_seq: cur_seq,
+                detail: "the last line has no newline".to_string(),
+            });
+        };
+        let line_len = (end + 1) as u64;
+        if line_len > MAX_LINE {
+            return Err(FlowError::TooLarge { what: "event line", size: line_len, limit: MAX_LINE });
+        }
+        let line = &rest[..end];
+        let expected_seq = cur_seq + 1;
+        let event: Event = serde_json::from_slice(line).map_err(|e| FlowError::ChainBroken {
+            instance: instance.to_string(),
+            line: expected_seq,
+            detail: format!("not valid JSON ({e})"),
+        })?;
+        if event.seq != expected_seq {
+            return Err(FlowError::ChainBroken {
+                instance: instance.to_string(),
+                line: expected_seq,
+                detail: format!("expected seq {expected_seq}, got {}", event.seq),
+            });
+        }
+        if event.prev_event != last_hash {
+            return Err(FlowError::ChainBroken {
+                instance: instance.to_string(),
+                line: expected_seq,
+                detail: format!("prev_event {:?} does not match {:?}", event.prev_event, last_hash),
+            });
+        }
+        last_hash = Some(line_hash(line));
+        events.push(event);
+        offset += end + 1;
+    }
+    Ok((events, last_hash))
+}
+
 /// As [`verify`], with the verified prefix on failure.
 ///
 /// Every line is written whole, newline included, in one write, so a crash can only leave a last
@@ -207,21 +269,28 @@ fn check_line(line: &[u8], want_seq: u64, want_prev: Option<&str>) -> Result<Eve
     Ok(event)
 }
 
-/// The line to append after `log`, newline included.
-pub(crate) fn next_line(log: &Log, event: &NewEvent) -> Result<(Event, Vec<u8>)> {
+/// The line to append after `(seq, last_hash)`, recording the exact fields whose payloads were
+/// externalized into content-addressed blob storage.
+pub(crate) fn next_line_with_blobs(
+    seq: u64,
+    last_hash: Option<&str>,
+    event: &NewEvent,
+    externalized_fields: Vec<String>,
+) -> Result<(Event, Vec<u8>)> {
     let stored = Event {
-        seq: log.seq() + 1,
-        prev_event: log.last_hash.clone(),
+        seq: seq + 1,
+        prev_event: last_hash.map(str::to_string),
         at: crate::clock::now().to_string(),
         kind: event.kind.clone(),
         body: event.body.clone(),
+        externalized_fields,
     };
     let mut line = serde_json::to_vec(&stored).map_err(|e| FlowError::Invalid {
         what: "Event body",
         value: e.to_string(),
         reason: "it does not serialize",
     })?;
-    line.push(b'\n');
+    line.push(0x0a);
     Ok((stored, line))
 }
 

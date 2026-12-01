@@ -66,6 +66,53 @@ pub(crate) fn root_id(root: &Path) -> Result<FileId> {
     }
 }
 
+/// Opens (or creates) `name` inside `dir` with `O_NOFOLLOW` and acquires an OS `flock`
+/// (exclusive or shared), waiting up to `wait` (Wave 0 D9/D12). Re-verifies that `dir/name`
+/// still points to the locked inode after acquisition so lock-file replacement cannot split
+/// exclusion.
+pub(crate) fn acquire_named(dir: &Dir, name: &str, exclusive: bool, wait: Duration) -> Result<File> {
+    use rustix::fs::OFlags;
+    let path = dir.path.join(name);
+    let flags = OFlags::RDWR | OFlags::CREATE;
+    let file = dir.file(name, flags)?.ok_or_else(|| FlowError::Io {
+        path: path.clone(),
+        source: std::io::Error::other("failed to open lock file"),
+    })?;
+    let mode = if exclusive { Mode::Exclusive } else { Mode::Shared };
+    take(&file, mode, wait, &path)?;
+    if !same_file(&file, &path)? {
+        let _ = file.unlock();
+        return Err(FlowError::LockLost {
+            lock: path,
+            detail: "the lock file was deleted or replaced while acquiring it".into(),
+        });
+    }
+    Ok(file)
+}
+
+/// If subdirectory `name` exists inside `parent`, opens it (`O_NOFOLLOW`) and acquires an
+/// exclusive OS `flock` on the directory inode itself, then re-verifies that `parent/name` still
+/// resolves to the locked directory inode. Because a non-empty instance directory cannot be
+/// unlinked, locking it prevents lock splitting even if `locks/<id>.lock` is replaced.
+pub(crate) fn lock_dir_exclusive(parent: &Dir, name: &str, wait: Duration) -> Result<Option<Dir>> {
+    let Some(dir) = parent.dir(name)? else {
+        return Ok(None);
+    };
+    take(&dir.fd, Mode::Exclusive, wait, &dir.path)?;
+    let still_same = match parent.dir(name)? {
+        Some(now) => now.id()? == dir.id()?,
+        None => false,
+    };
+    if !still_same {
+        let _ = dir.fd.unlock();
+        return Err(FlowError::LockLost {
+            lock: dir.path.clone(),
+            detail: "the instance directory was moved or replaced while acquiring its lock".into(),
+        });
+    }
+    Ok(Some(dir))
+}
+
 /// Opens and locks the root directory itself, so writers exclude each other even when the lock
 /// file was replaced, and checks the directory it holds is the root `expected` (when given). The
 /// returned descriptor is how every write reaches the root: a path swapped later cannot redirect

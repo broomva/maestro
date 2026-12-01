@@ -844,7 +844,7 @@ fl=crates/flow/src
 mutate $fl/lock.rs 'Mode::Exclusive => file.try_lock(),' 'Mode::Exclusive => file.try_lock_shared(),'
 mutate $fl/lock.rs 'Mode::Shared => file.try_lock_shared(),' 'Mode::Shared => Ok(()),'
 mutate $fl/ledger.rs 'let _ = self.ledger.lock_file.unlock();' 'let _ = &self.ledger;'
-mutate $fl/ledger.rs 'if expected_seq != log.seq() {' 'if false {'
+mutate $fl/ledger.rs 'if expected_seq != meta.seq {' 'if false {'
 # The root directory's own lock, held by every writer and by archive, and checked to be the
 # directory the writer opened.
 mutate $fl/lock.rs '    take(&dir.fd, mode, wait, root)?;' ''
@@ -884,9 +884,8 @@ mutate $fl/operator.rs '            let _ = std::fs::remove_file(layout.archived
             return Ok(Recovered::FinishedGenesis'
 # Writes go through the held root's descriptor, never a path; the projection only while the
 # path still names that root.
-mutate $fl/ledger.rs '        let mut file = dir
-            .file(EVENTS, OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE)?
-            .ok_or_else(|| FlowError::UnknownInstance { instance: id.to_string() })?;' '        let mut file = OpenOptions::new()
+mutate $fl/ledger.rs '        let mut file =
+            dir.file(EVENTS, open_flags)?.ok_or_else(|| FlowError::UnknownInstance { instance: id.to_string() })?;' '        let mut file = OpenOptions::new()
             .append(true)
             .create(true)
             .open(self.ledger.layout.root.join(INSTANCES).join(id.as_str()).join(EVENTS))
@@ -1028,7 +1027,7 @@ mutate $fl/ledger.rs '    if layout::exists(&layout.archived_marker())? {
 mutate $fl/ledger.rs 'Some(retired) if retired.exists(id.as_str())? =>' 'Some(retired) if false && retired.exists(id.as_str())? =>'
 mutate $fl/operator.rs '    if !instances.is_dir(id.as_str())? {' '    if false {'
 # Item 8: the chain, torn tail (no newline only) against broken chain, reads write nothing, the projection.
-mutate $fl/log.rs 'prev_event: log.last_hash.clone(),' 'prev_event: None,'
+mutate $fl/log.rs 'prev_event: last_hash.map(str::to_string),' 'prev_event: None,'
 mutate $fl/log.rs 'if event.prev_event.as_deref() != want_prev {' 'if false {'
 mutate $fl/log.rs 'if event.seq != want_seq {' 'if false {'
 mutate $fl/log.rs '(FlowError::ChainBroken { instance: instance.to_string(), line: prefix.seq + 1, detail }, prefix.clone())' '(FlowError::TornTail { instance: instance.to_string(), verified_seq: prefix.seq, detail }, prefix.clone())'
@@ -1053,13 +1052,25 @@ mutate $fl/operator.rs '        if let Err(e) = std::fs::rename(&layout.root, de
             let _ = std::fs::remove_file(&marker);' '        if let Err(e) = std::fs::rename(&layout.root, dest.join(layout.name())) {'
 # Flow storage bounds (BRO-3633 PR 3b1): an event line, a log and an event count over their bounds
 # are refused at append, and when an existing log is read or verified.
-mutate $fl/log.rs '    if line_len > MAX_LINE {' '    if line_len >= MAX_LINE {'
-mutate $fl/log.rs '    if line_len > MAX_LINE {' '    if false {'
+mutate $fl/log.rs '    if line_len > MAX_LINE {
+        return Err(FlowError::TooLarge { what: "event line", size: line_len, limit: MAX_LINE });
+    }
+    let total' '    if line_len >= MAX_LINE {
+        return Err(FlowError::TooLarge { what: "event line", size: line_len, limit: MAX_LINE });
+    }
+    let total'
+mutate $fl/log.rs '    if line_len > MAX_LINE {
+        return Err(FlowError::TooLarge { what: "event line", size: line_len, limit: MAX_LINE });
+    }
+    let total' '    if false {
+        return Err(FlowError::TooLarge { what: "event line", size: line_len, limit: MAX_LINE });
+    }
+    let total'
 mutate $fl/log.rs '    if total > MAX_LOG {' '    if total >= MAX_LOG {'
 mutate $fl/log.rs '    if total > MAX_LOG {' '    if false {'
 mutate $fl/log.rs '    if events >= MAX_EVENTS {' '    if events > MAX_EVENTS {'
 mutate $fl/log.rs '    if events >= MAX_EVENTS {' '    if false {'
-mutate $fl/ledger.rs '        log::fits(line.len() as u64, existing_len, log.seq())?;' ''
+mutate $fl/ledger.rs '        log::fits(line.len() as u64, existing_len, meta.seq)?;' ''
 mutate $fl/at.rs '        if bytes.len() as u64 > limit {' '        if bytes.len() as u64 >= limit {'
 mutate $fl/at.rs '        if bytes.len() as u64 > limit {' '        if false {'
 mutate $fl/log.rs '    if lines > MAX_EVENTS {' '    if lines >= MAX_EVENTS {'
@@ -1303,7 +1314,27 @@ mutate $fk/replay.rs '            seq: log.seq(),
 # Ownership: a marker (non-empty) to write anything, start included; only the owner's session
 # and marker together; an instance with no recorded owner takes no write.
 mutate $fk/write.rs '    let marker = session.owner_marker().filter(|m| !m.is_empty()).ok_or(Refusal::NoOwnerMarker)?;' '    let marker = session.owner_marker().ok_or(Refusal::NoOwnerMarker)?;'
-mutate $fk/replay.rs '    let owner = Some(write::owner(session)?);' '    let owner = write::owner(session).ok();'
+mutate $fk/replay.rs '    let owner = write::owner(session)?;
+    let owner_session = Some(owner.session.to_string());
+    let owner_marker = Some(owner.marker_sha256.clone());
+    check_params(flow.ir(), &params)?;
+    let instance = InstanceId::new(format!("fi_{}", random_epoch()?))?;
+    let started = Started {
+        flow: flow.name(),
+        ir_hash: flow.hash().to_string(),
+        ir: flow.ir().clone(),
+        params,
+        owner: Some(owner),' '    let owner = write::owner(session).ok();
+    let owner_session = owner.as_ref().map(|o| o.session.to_string());
+    let owner_marker = owner.as_ref().map(|o| o.marker_sha256.clone());
+    check_params(flow.ir(), &params)?;
+    let instance = InstanceId::new(format!("fi_{}", random_epoch()?))?;
+    let started = Started {
+        flow: flow.name(),
+        ir_hash: flow.hash().to_string(),
+        ir: flow.ir().clone(),
+        params,
+        owner,'
 mutate $fk/write.rs '    let Some(owner) = &owners.owner else {' '    let Some(owner) = owners.owner.as_ref().or(Some(&me)) else {'
 mutate $fk/write.rs '    if !same_owner(owner, &me) {' '    if false {'
 mutate $fk/write.rs '    stored.marker_sha256 == me.marker_sha256 && stored.session.canonical(host) == me.session.canonical(host)' '    stored.marker_sha256 == me.marker_sha256'
@@ -1337,8 +1368,10 @@ mutate $fk/write.rs '    let now = wall(&log)?;
     let Some(n) = started.ir.nodes.get(node) else {'
 mutate $fk/write.rs '    let now = wall(&log)?;
     let held = hold(log, session, &instance, &sha, now)?;
+    check_child_fence_in_guard(&guard, &held.log, &held.started, session, held.rec.owner_epoch, false)?;
     let lease_until' '    let now = wall(&log)? + SignedDuration::from_secs(30);
     let held = hold(log, session, &instance, &sha, now)?;
+    check_child_fence_in_guard(&guard, &held.log, &held.started, session, held.rec.owner_epoch, false)?;
     let lease_until'
 mutate $fk/write.rs '    let now = wall(&log)?;
     let mut held = name(hold(log, session, &instance, &sha, now)?);
@@ -1364,7 +1397,7 @@ mutate $fk/write.rs '    let ran_at = clock::now();
     pause!("command_ran");
 
     // Everything again, under the lock, against the log as it is now and the clock read again.
-    let mut guard = ledger.lock()?;
+    let mut guard = lock_instance_or_parent(ledger, &instance)?;
     let log = guard.log(&instance)?;
     let after = wall(&log)?;' '    let ran_at = clock::now();
     let began = std::time::Instant::now();
@@ -1382,7 +1415,7 @@ mutate $fk/write.rs '    let ran_at = clock::now();
     pause!("command_ran");
 
     // Everything again, under the lock, against the log as it is now and the clock read again.
-    let mut guard = ledger.lock()?;
+    let mut guard = lock_instance_or_parent(ledger, &instance)?;
     let log = guard.log(&instance)?;
     let after = ran_at + SignedDuration::try_from(began.elapsed()).unwrap_or(SignedDuration::ZERO);'
 # A wall clock that stepped back below the instance's last event is refused, in claim, in every
@@ -1393,8 +1426,10 @@ mutate $fk/write.rs '    let now = wall(&log)?;
     let Some(n) = started.ir.nodes.get(node) else {'
 mutate $fk/write.rs '    let now = wall(&log)?;
     let held = hold(log, session, &instance, &sha, now)?;
+    check_child_fence_in_guard(&guard, &held.log, &held.started, session, held.rec.owner_epoch, false)?;
     let lease_until' '    let now = clock::now();
     let held = hold(log, session, &instance, &sha, now)?;
+    check_child_fence_in_guard(&guard, &held.log, &held.started, session, held.rec.owner_epoch, false)?;
     let lease_until'
 mutate $fk/write.rs '    let now = wall(&log)?;
     let mut held = name(hold(log, session, &instance, &sha, now)?);
@@ -1406,10 +1441,15 @@ mutate $fk/write.rs '    let after = wall(&log)?;' '    let after = clock::now()
 # one live claim per node, attempts counted per node and iteration with checked arithmetic.
 mutate $fk/write.rs '    if matches!(n.class, Class::Human { .. }) {' '    if false {'
 mutate $fk/write.rs '    let Some(enabled) = next.enabled.iter().find(|e| e.node == node) else {' '    let Some(enabled) = next.enabled.iter().find(|e| e.node == node).or(next.enabled.first()) else {'
-mutate $fk/write.rs '        && !p.spent
-        && now < p.lease_until' '        && now < p.lease_until'
-mutate $fk/write.rs '        && now < p.lease_until' '        && now <= p.lease_until'
-mutate $fk/write.rs '        && p.inputs == enabled.inputs' ''
+mutate $fk/write.rs '            p.inputs.iter().filter(|(k, _)| !is_internal_claim_key(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        if !p.spent && now < p.lease_until && prior_inputs_clean == enabled.inputs {' '            p.inputs.iter().filter(|(k, _)| !is_internal_claim_key(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        if now < p.lease_until && prior_inputs_clean == enabled.inputs {'
+mutate $fk/write.rs '            p.inputs.iter().filter(|(k, _)| !is_internal_claim_key(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        if !p.spent && now < p.lease_until && prior_inputs_clean == enabled.inputs {' '            p.inputs.iter().filter(|(k, _)| !is_internal_claim_key(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        if !p.spent && now <= p.lease_until && prior_inputs_clean == enabled.inputs {'
+mutate $fk/write.rs '            p.inputs.iter().filter(|(k, _)| !is_internal_claim_key(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        if !p.spent && now < p.lease_until && prior_inputs_clean == enabled.inputs {' '            p.inputs.iter().filter(|(k, _)| !is_internal_claim_key(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        if !p.spent && now < p.lease_until {'
 mutate $fk/write.rs '    let last = prior.map_or(0, |p| p.attempt);' '    let last: u32 = 0;'
 mutate $fk/write.rs '    let attempt = last.checked_add(1).ok_or_else(' '    let attempt = Some(last.wrapping_add(1)).ok_or_else('
 mutate $fk/write.rs '                    if c.attempt <= last {' '                    if false {'
@@ -1419,29 +1459,36 @@ mutate $fk/write.rs '    secs(node.class.wait().map_or(DEFAULT_LEASE_SECS, |w| w
 mutate $fk/write.rs '    secs(node.class.wait().map_or(DEFAULT_LEASE_SECS, |w| w.heartbeat).min(MAX_LEASE_SECS))' '    secs(DEFAULT_LEASE_SECS)'
 mutate $fk/write.rs '    now.checked_add(lease).map_err(|_| Refusal::ClockOutOfRange)' '    Ok(now.checked_add(lease).unwrap_or(now))'
 mutate $fk/write.rs '                        rec.lease_until = lease_until;' ''
-mutate $fk/write.rs '                    if let Some(rec) = claims.latest_mut(&(h.node, h.iteration))
-                        && rec.attempt == h.attempt' '                    if let Some(rec) = claims.latest_mut(&(h.node, h.iteration))'
+mutate $fk/write.rs '                    if let Some(sha) = claims.by_attempt.get(&(h.node, h.iteration, h.attempt)).cloned()' '                    if let Some(sha) = claims.latest.get(&(h.node, h.iteration)).cloned()'
 # Tokens: bounded; a spent token is refused; a lease ends at its time, or when a later claim
 # took the node; the claim's iteration must be current (not moved on, not exhausted) and its
 # inputs unchanged; a receipt of the claim's attempt spends it.
 mutate $fk/write.rs '    if token.len() > MAX_TOKEN {' '    if token.len() >= MAX_TOKEN {'
 mutate $fk/write.rs '    if token.len() > MAX_TOKEN {' '    if false {'
 mutate $fk/write.rs '    if rec.spent {' '    if false {'
-mutate $fk/write.rs '                    if let Some(rec) = claims.latest_mut(&key)
-                        && rec.attempt == c.attempt
+mutate $fk/write.rs '                Completed::KIND => {
+                    let c: Completed = parse(log, e.seq, &e.kind, &e.body)?;
+                    if let Some(sha) = claims.by_attempt.get(&(c.node, c.iteration, c.attempt)).cloned()
+                        && let Some(rec) = claims.recs.get_mut(&sha)
                     {
-                        rec.spent = true;' '                    if let Some(rec) = claims.latest_mut(&key)
-                        && rec.attempt == c.attempt
+                        rec.spent = true;' '                Completed::KIND => {
+                    let c: Completed = parse(log, e.seq, &e.kind, &e.body)?;
+                    if let Some(sha) = claims.by_attempt.get(&(c.node, c.iteration, c.attempt)).cloned()
+                        && let Some(rec) = claims.recs.get_mut(&sha)
                     {'
-mutate $fk/write.rs '                    if let Some(rec) = claims.latest_mut(&(c.node, c.iteration))
-                        && rec.attempt == c.attempt
+mutate $fk/write.rs '                Chosen::KIND => {
+                    let c: Chosen = parse(log, e.seq, &e.kind, &e.body)?;
+                    if let Some(sha) = claims.by_attempt.get(&(c.node, c.iteration, c.attempt)).cloned()
+                        && let Some(rec) = claims.recs.get_mut(&sha)
                     {
-                        rec.spent = true;' '                    if let Some(rec) = claims.latest_mut(&(c.node, c.iteration))
-                        && rec.attempt == c.attempt
+                        rec.spent = true;' '                Chosen::KIND => {
+                    let c: Chosen = parse(log, e.seq, &e.kind, &e.body)?;
+                    if let Some(sha) = claims.by_attempt.get(&(c.node, c.iteration, c.attempt)).cloned()
+                        && let Some(rec) = claims.recs.get_mut(&sha)
                     {'
-mutate $fk/write.rs '    if (!is_map_node && latest != Some(sha)) || now >= rec.lease_until {' '    if now >= rec.lease_until {'
-mutate $fk/write.rs '    if (!is_map_node && latest != Some(sha)) || now >= rec.lease_until {' '    if (!is_map_node && latest != Some(sha)) || now > rec.lease_until {'
-mutate $fk/write.rs '    if (!is_map_node && latest != Some(sha)) || now >= rec.lease_until {' '    if !is_map_node && latest != Some(sha) {'
+mutate $fk/write.rs '    if !is_latest_token || now >= rec.lease_until {' '    if now >= rec.lease_until {'
+mutate $fk/write.rs '    if !is_latest_token || now >= rec.lease_until {' '    if !is_latest_token || now > rec.lease_until {'
+mutate $fk/write.rs '    if !is_latest_token || now >= rec.lease_until {' '    if !is_latest_token {'
 mutate $fk/write.rs '    if *iteration != rec.iteration || state == Some(State::Exhausted) {' '    if state == Some(State::Exhausted) {'
 mutate $fk/write.rs '    if *iteration != rec.iteration || state == Some(State::Exhausted) {' '    if *iteration != rec.iteration {'
 mutate $fk/write.rs '    if *inputs != rec_inputs_clean {' '    if false {'
@@ -1507,11 +1554,18 @@ mutate $fk/replay.rs '                        ran.map_or(at, |ran| ran.min(at))'
 # environment, a timeout told from an error, a strict boolean verdict on its own line, an input
 # file unlinked before it is written, a refusal detail cut to its bound.
 fg=crates/flow/src/kernel/guard.rs
-mutate $fg '    jq::check(code).map_err(|detail| ("guard_invalid", cut(detail)))?;' ''
+mutate $fg '    jq::check(code).map_err(|detail| ("guard_invalid", cut(detail)))?;
+    let bytes =
+        serde_json::to_vec(input).map_err(|e| ("guard_error", format!("the input does not serialize ({e})")))?;
+    let holds' '    let bytes =
+        serde_json::to_vec(input).map_err(|e| ("guard_error", format!("the input does not serialize ({e})")))?;
+    let holds'
 mutate $fg '    if input.len() > MAX_GUARD_INPUT {' '    if input.len() >= MAX_GUARD_INPUT {'
 mutate $fg '    if input.len() > MAX_GUARD_INPUT {' '    if false {'
 mutate $fg 'cmd.args(ENTRY_ARGS).env_clear().env(' 'cmd.args(ENTRY_ARGS).env('
-mutate $fg '        Ran::Failed { code: "verify_timeout", .. } => {' '        Ran::Failed { code: "never", .. } => {'
+mutate $fg '        Ran::Failed { code: "verify_timeout", .. } => {
+            Err(("guard_timeout", format!("the guard ran past {} ms", timeout.as_millis())))' '        Ran::Failed { code: "never", .. } => {
+            Err(("guard_timeout", format!("the guard ran past {} ms", timeout.as_millis())))'
 mutate $fg '        Some("false") => Ok(false),' '        Some("false") => Ok(true),'
 mutate $fg '                std::fs::remove_file(&path)?;' ''
 mutate $fg '    if detail.len() > MAX_DETAIL {' '    if false {'
@@ -1521,11 +1575,13 @@ mutate $fg '    std::thread::spawn(move || {
         std::thread::sleep(own);
         std::process::exit(DEADLINE_EXIT);
     });' ''
-mutate $fg '        Ran::Exited { code: Some(DEADLINE_EXIT), .. } => {' '        Ran::Exited { code: Some(-999), .. } => {'
-mutate $fg 'env(GUARD_ENV, own.as_millis().to_string())' 'env(GUARD_ENV, "1")'
+mutate $fg '        Ran::Exited { code: Some(DEADLINE_EXIT), .. } => {
+            Err(("guard_timeout", format!("the guard ran past the evaluator'\''s own {} ms", own.as_millis())))' '        Ran::Exited { code: Some(-999), .. } => {
+            Err(("guard_timeout", format!("the guard ran past the evaluator'\''s own {} ms", own.as_millis())))'
+mutate $fg '.env_clear().env(GUARD_ENV, own.as_millis().to_string())' '.env_clear().env(GUARD_ENV, "1")'
 mutate $fg '    let _ = writeln!(out, "\n{ANSWER}{answer}");' '    let _ = writeln!(out, "{ANSWER}{answer}");'
 mutate $fk/jq.rs '            Some(Ok(Val::Bool(holds))) => Ok(holds),' '            Some(Ok(Val::Bool(_))) => Ok(true),'
-mutate $fk/jq.rs '            Some(Ok(_)) => Err("its first output is not true or false".to_string()),' '            Some(Ok(_)) => Ok(true),'
+mutate $fk/jq.rs '                        Err("its first output is not true or false".to_string())' '                        Ok(true)'
 # What a guard reads: the receipts a node consumes (a needed repeat through its body at the
 # iteration judged), an until only its settled body; EffectStarted is a kernel event.
 mutate $fk/replay.rs '        out.seq = Some(r.seq);' ''
@@ -1561,16 +1617,20 @@ mutate $fk/write.rs '    if !holds {
         return reject('
 mutate $fk/write.rs '        guard_digest: Some(digest.clone()),' '        guard_digest: None,'
 mutate $fk/write.rs '    let verdicts = settled(ledger, session, &instance);
+    maybe_mark_terminal_in_open_index(ledger, &instance);
     Ok(Choosing::Chosen' '    let verdicts = Vec::new();
+    maybe_mark_terminal_in_open_index(ledger, &instance);
     Ok(Choosing::Chosen'
 # Until verdicts: written after a receipt, and by a claim first (a crash left one unwritten),
 # only by the owner, at a clock not behind the log once the until ran, only while
 # the repeat awaits it at that iteration over the input it judged, with that input's digest.
 mutate $fk/write.rs '    let verdicts = settle(ledger, session, instance)?;
-    let mut guard = ledger.lock()?;' '    let verdicts: Vec<Verdict> = Vec::new();
-    let mut guard = ledger.lock()?;'
+    let mut guard = lock_instance_or_parent(ledger, instance)?;' '    let verdicts: Vec<Verdict> = Vec::new();
+    let mut guard = lock_instance_or_parent(ledger, instance)?;'
 mutate $fk/write.rs '    let verdicts = settled(ledger, session, &instance);
+    maybe_mark_terminal_in_open_index(ledger, &instance);
     Ok(Completion::Completed' '    let verdicts = Vec::new();
+    maybe_mark_terminal_in_open_index(ledger, &instance);
     Ok(Completion::Completed'
 mutate $fk/write.rs '        check_owner(&log, &started, instance, session)?;
         (started, pending)' '        (started, pending)'
@@ -1622,14 +1682,16 @@ mutate $fk/write.rs '    let lease_until = capped(until(now, lease(held.node()?)
 mutate $fk/write.rs '    cancel_at.map_or(lease_until, |at| lease_until.min(at))' '    cancel_at.map_or(lease_until, |_| lease_until)'
 mutate $fk/write.rs '        cancel_at: cancel_at.map(|at| at.to_string()),' '        cancel_at: None,'
 mutate $fk/write.rs '                    let cancel_at = c.cancel_at.as_deref().map(|at| stamp(log, e.seq, at)).transpose()?;' '                    let cancel_at: Option<Timestamp> = None;'
-mutate $fk/write.rs 'rec.cancel_at.filter(|at| (is_map_node || latest == Some(sha)) && now >= *at)' 'rec.cancel_at.filter(|_| false)'
-mutate $fk/write.rs 'rec.cancel_at.filter(|at| (is_map_node || latest == Some(sha)) && now >= *at)' 'rec.cancel_at.filter(|at| (is_map_node || latest == Some(sha)) && now > *at)'
-mutate $fk/write.rs 'rec.cancel_at.filter(|at| (is_map_node || latest == Some(sha)) && now >= *at)' 'rec.cancel_at.filter(|at| now >= *at)'
+mutate $fk/write.rs 'rec.cancel_at.filter(|at| is_latest_token && now >= *at)' 'rec.cancel_at.filter(|_| false)'
+mutate $fk/write.rs 'rec.cancel_at.filter(|at| is_latest_token && now >= *at)' 'rec.cancel_at.filter(|at| is_latest_token && now > *at)'
+mutate $fk/write.rs 'rec.cancel_at.filter(|at| is_latest_token && now >= *at)' 'rec.cancel_at.filter(|at| now >= *at)'
 # P20 round 1 (maestro#28). The guard host: a process that never called guard_entry evaluates
 # nothing; guard_entry registers it; the variable alone does not make a binary the evaluator; an
 # evaluator that crashes or exits non-zero is an error, never a verdict; the writers' default
 # timeout and the child's default grace are bounded.
-mutate $fg '    if !HOST.load(Ordering::SeqCst) {' '    if false {'
+mutate $fg '    if !HOST.load(Ordering::SeqCst) {
+        let detail = "this process never called kernel::guard_entry' '    if false {
+        let detail = "this process never called kernel::guard_entry'
 mutate $fg '        HOST.store(true, Ordering::SeqCst);' ''
 mutate $fg 'std::env::var_os(GUARD_ENV).filter(|_| evaluator) else {' 'std::env::var_os(GUARD_ENV) else {'
 mutate $fg '        Ran::Exited { code: None, .. } => Err(("guard_error", "the evaluator crashed".to_string())),' '        Ran::Exited { code: None, .. } => Ok(true),'
@@ -2362,7 +2424,7 @@ mutate $ky 's=$(git show "$1:scripts/kernel-ready.py") && exec python3 -I -c "$s
 kp=scripts/kernel-ready.py
 mutate $kp '    if commit != head:' '    if False:'
 mutate $kp '    missing = [n for n in expected if n not in names]' '    missing = []'
-mutate $kp 'NO_MCP_TWIN = {"help", "driver-skill", "stop-gate"}' 'NO_MCP_TWIN = {"help", "driver-skill", "stop-gate", "spine"}'
+mutate $kp 'NO_MCP_TWIN = {"help", "driver-skill", "stop-gate", "repack", "inline-blobs"}' 'NO_MCP_TWIN = {"help", "driver-skill", "stop-gate", "repack", "inline-blobs", "spine"}'
 mutate $kp '        if out.returncode != 0 or report.get("wired") is not True:' '        if False:'
 mutate $kp '    if not gates:' '    if False:'
 mutate $kp 'h.get("enabled") is not True or ' ''

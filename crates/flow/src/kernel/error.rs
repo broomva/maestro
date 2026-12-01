@@ -41,6 +41,9 @@ pub enum CompileError {
     /// (`crate::agents`), so nothing could launch the node.
     #[error("Node {node}'s performer is agent:{agent}, which has no source agents/{agent}.agent.yaml.")]
     UnknownAgent { node: String, agent: String },
+    /// A subflow `uses:` reference escaped the canonical flow root (e.g. via `..` or symlink).
+    #[error("Subflow reference {uses:?} resolves outside canonical root ({path}).")]
+    SubflowPathEscape { uses: String, path: String },
 }
 
 impl CompileError {
@@ -58,6 +61,7 @@ impl CompileError {
             CompileError::EffectWithoutReconcile { .. } => "effect_without_reconcile",
             CompileError::InvalidGuard { .. } => "invalid_guard",
             CompileError::UnknownAgent { .. } => "unknown_agent",
+            CompileError::SubflowPathEscape { .. } => "subflow_path_escape",
         }
     }
 

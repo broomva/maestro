@@ -130,12 +130,24 @@ pub fn compile(yaml: &str) -> Result<CompiledFlow, CompileError> {
 
 pub fn compile_with_path(yaml: &str, path: Option<&std::path::Path>) -> Result<CompiledFlow, CompileError> {
     let mut visiting = BTreeSet::new();
-    compile_inner(yaml, path, 0, &mut visiting)
+    let root_fd = match path.and_then(|p| p.parent()) {
+        Some(parent_dir) => {
+            let canonical_root = std::fs::canonicalize(parent_dir).map_err(|e| {
+                CompileError::invalid(format!("failed to canonicalize flow root {}: {e}", parent_dir.display()))
+            })?;
+            Some(crate::at::Dir::open_root(&canonical_root).map_err(|e| {
+                CompileError::invalid(format!("failed to open flow root {}: {e}", canonical_root.display()))
+            })?)
+        }
+        None => None,
+    };
+    compile_inner(yaml, path, root_fd.as_ref(), 0, &mut visiting)
 }
 
 fn compile_inner(
     yaml: &str,
     path: Option<&std::path::Path>,
+    dir_fd: Option<&crate::at::Dir>,
     depth: u32,
     visiting: &mut BTreeSet<String>,
 ) -> Result<CompiledFlow, CompileError> {
@@ -153,42 +165,83 @@ fn compile_inner(
     if !visiting.insert(flow_key.clone()) {
         return Err(CompileError::UnboundedLoop { detail: format!("cyclic subflow reference through {flow_key}") });
     }
-    let result = compile_def(def, path, depth, visiting);
+    let result = compile_def(def, path, dir_fd, depth, visiting);
     visiting.remove(&flow_key);
     result
 }
 
+/// Resolves a pinned subflow relative to the ALREADY-OPEN `dir_fd` descriptor (`O_NOFOLLOW` on
+/// every path component), returning both the YAML source and an open descriptor for its directory
+/// so nested recursive subflows never re-canonicalize a pathname (Item #12).
 fn resolve_subflow_source(
     uses: &str,
     inline: &BTreeMap<String, String>,
     parent_path: Option<&std::path::Path>,
-) -> Result<(String, Option<std::path::PathBuf>), CompileError> {
+    dir_fd: Option<&crate::at::Dir>,
+) -> Result<(String, Option<std::path::PathBuf>, Option<crate::at::Dir>), CompileError> {
+    if uses.contains("..") || uses.contains('/') || uses.contains('\\') {
+        return Err(CompileError::SubflowPathEscape { uses: uses.to_string(), path: uses.to_string() });
+    }
     if let Some(src) = inline.get(uses) {
-        return Ok((src.clone(), parent_path.map(std::path::Path::to_path_buf)));
+        return Ok((src.clone(), parent_path.map(std::path::Path::to_path_buf), None));
     }
     let Some((name, _ver)) = ir::parse_pinned_uses(uses) else {
         return Err(CompileError::invalid(format!(
             "subflow reference {uses:?} must be version-pinned as <flow>@<version>"
         )));
     };
-    let Some(parent_dir) = parent_path.and_then(|p| p.parent()) else {
+    let Some(root_fd) = dir_fd else {
         return Err(CompileError::UnknownReference { from: "subflow uses".into(), name: uses.to_string() });
     };
-    let candidates =
-        [parent_dir.join(format!("{name}.yaml")), parent_dir.join("subflows").join(format!("{name}.yaml"))];
-    for cand in candidates {
-        if cand.is_file() {
-            let text = std::fs::read_to_string(&cand)
-                .map_err(|e| CompileError::invalid(format!("failed to read subflow {}: {e}", cand.display())))?;
-            return Ok((text, Some(cand)));
+    let filename = format!("{name}.yaml");
+
+    // Candidate 1: `<dir_fd>/<name>.yaml` via openat(..., O_NOFOLLOW).
+    match root_fd.read_as(&filename, MAX_SOURCE as u64, "subflow") {
+        Ok(Some(bytes)) => {
+            let text = String::from_utf8(bytes)
+                .map_err(|e| CompileError::invalid(format!("subflow {filename} is not valid UTF-8: {e}")))?;
+            return Ok((text, Some(root_fd.path.join(&filename)), None));
         }
+        Ok(None) => {}
+        Err(crate::error::FlowError::Symlink { path }) => {
+            return Err(CompileError::SubflowPathEscape { uses: uses.to_string(), path: path.display().to_string() });
+        }
+        Err(e) => return Err(CompileError::invalid(format!("failed to read subflow {filename}: {e}"))),
     }
+
+    // Candidate 2: `<dir_fd>/subflows/<name>.yaml` via openat("subflows", O_NOFOLLOW) -> openat(<name>.yaml, O_NOFOLLOW).
+    match root_fd.dir("subflows") {
+        Ok(Some(sub_fd)) => match sub_fd.read_as(&filename, MAX_SOURCE as u64, "subflow") {
+            Ok(Some(bytes)) => {
+                let text = String::from_utf8(bytes).map_err(|e| {
+                    CompileError::invalid(format!("subflow subflows/{filename} is not valid UTF-8: {e}"))
+                })?;
+                let child_path = sub_fd.path.join(&filename);
+                return Ok((text, Some(child_path), Some(sub_fd)));
+            }
+            Ok(None) => {}
+            Err(crate::error::FlowError::Symlink { path }) => {
+                return Err(CompileError::SubflowPathEscape {
+                    uses: uses.to_string(),
+                    path: path.display().to_string(),
+                });
+            }
+            Err(e) => return Err(CompileError::invalid(format!("failed to read subflow subflows/{filename}: {e}"))),
+        },
+        Ok(None) => {}
+        Err(crate::error::FlowError::Symlink { path }) => {
+            return Err(CompileError::SubflowPathEscape { uses: uses.to_string(), path: path.display().to_string() });
+        }
+        Err(e) => return Err(CompileError::invalid(format!("failed to open subflows/: {e}"))),
+    }
+
     Err(CompileError::UnknownReference { from: "subflow uses".into(), name: uses.to_string() })
 }
 
 fn compile_def(
     def: Definition,
     path: Option<&std::path::Path>,
+    dir_fd: Option<&crate::at::Dir>,
     depth: u32,
     visiting: &mut BTreeSet<String>,
 ) -> Result<CompiledFlow, CompileError> {
@@ -220,11 +273,19 @@ fn compile_def(
     let node_ids: BTreeSet<&str> = def.nodes.iter().map(|(id, _)| id.as_str()).collect();
     let forks: BTreeMap<&str, &[String]> = def.forks.iter().map(|(id, f)| (id.as_str(), f.all.as_slice())).collect();
     for (fid, f) in &def.forks {
+        if super::write::is_internal_claim_key(fid) {
+            return Err(CompileError::invalid(format!("fork id {fid:?} is reserved for internal kernel metadata")));
+        }
         if f.all.is_empty() {
             return Err(CompileError::invalid(format!("fork {fid} has no branches")));
         }
         if let Some(b) = f.all.iter().find(|b| !node_ids.contains(b.as_str())) {
             return Err(CompileError::UnknownReference { from: format!("fork {fid}"), name: b.clone() });
+        }
+    }
+    for (rid, _) in &def.repeats {
+        if super::write::is_internal_claim_key(rid) {
+            return Err(CompileError::invalid(format!("repeat id {rid:?} is reserved for internal kernel metadata")));
         }
     }
     let repeat_ids: BTreeSet<&str> = def.repeats.iter().map(|(id, _)| id.as_str()).collect();
@@ -243,6 +304,9 @@ fn compile_def(
     let mut subflows: BTreeMap<String, Ir> = BTreeMap::new();
     let mut nodes = BTreeMap::new();
     for (id, n) in def.nodes {
+        if super::write::is_internal_claim_key(&id) {
+            return Err(CompileError::invalid(format!("node id {id:?} is reserved for internal kernel metadata")));
+        }
         let allowed = CLASS_FIELDS.iter().find(|(c, _)| *c == n.class).map_or(&[][..], |(_, f)| *f);
         if let Some(field) = n.class_fields().into_iter().find(|f| !allowed.contains(f)) {
             return Err(CompileError::invalid(format!(
@@ -256,6 +320,9 @@ fn compile_def(
                 n.uses.as_ref().and_then(|v| v.as_str()).ok_or_else(|| {
                     CompileError::invalid(format!("node {id} requires a string uses: <flow>@<version>"))
                 })?;
+            if uses_str.contains("..") || uses_str.contains('/') || uses_str.contains('\\') {
+                return Err(CompileError::SubflowPathEscape { uses: uses_str.to_string(), path: uses_str.to_string() });
+            }
             let (name, ver) = ir::parse_pinned_uses(uses_str).ok_or_else(|| {
                 CompileError::invalid(format!(
                     "node {id} uses {uses_str:?}, which must be version-pinned as <flow>@<version>"
@@ -264,8 +331,9 @@ fn compile_def(
             if let Some(existing) = subflows.get(uses_str) {
                 subflow_ir_hash = ir::content_hash(existing)?;
             } else {
-                let (src, child_path) = resolve_subflow_source(uses_str, &inline_subflows, path)?;
-                let compiled_child = compile_inner(&src, child_path.as_deref(), depth + 1, visiting)?;
+                let (src, child_path, child_fd) = resolve_subflow_source(uses_str, &inline_subflows, path, dir_fd)?;
+                let next_fd = child_fd.as_ref().or(dir_fd);
+                let compiled_child = compile_inner(&src, child_path.as_deref(), next_fd, depth + 1, visiting)?;
                 if compiled_child.ir().flow != name || compiled_child.ir().version != ver {
                     return Err(CompileError::invalid(format!(
                         "node {id} pins {uses_str} but resolved subflow is {}@{}",

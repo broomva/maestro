@@ -641,9 +641,80 @@ pub fn performers_receipt_digest(outputs: &Value, value: Option<&str>, performer
     digest(&serde_json::json!({ "outputs": outputs, "value": value, "performers": performers }))
 }
 
-/// The `sha256:<hex>` digest of a JSON value.
+/// Canonicalizes a JSON value for cross-platform deterministic hashing (Wave 0 D3):
+/// - Object keys are recursively sorted in lexicographic order.
+/// - Negative zero floats (`-0.0`) are normalized to `0.0`.
+/// - Non-finite floats are rejected when validated through [`canonical_json_bytes`].
+pub fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Null | Value::Bool(_) | Value::String(_) => value.clone(),
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64()
+                && f == 0.0
+                && f.is_sign_negative()
+            {
+                return serde_json::Number::from_f64(0.0).map_or_else(|| value.clone(), Value::Number);
+            }
+            value.clone()
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<String, Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_json(v));
+            }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+    }
+}
+
+/// Serializes a JSON value into canonical UTF-8 bytes (sorted keys, `-0.0` normalized to `0.0`,
+/// finite floats enforced).
+pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, String> {
+    fn check_finite(v: &Value) -> Result<(), String> {
+        match v {
+            Value::Number(n) => {
+                if let Some(f) = n.as_f64()
+                    && !f.is_finite()
+                {
+                    return Err("non-finite floating-point value in canonical JSON".to_string());
+                }
+                Ok(())
+            }
+            Value::Array(items) => {
+                for item in items {
+                    check_finite(item)?;
+                }
+                Ok(())
+            }
+            Value::Object(map) => {
+                for val in map.values() {
+                    check_finite(val)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    check_finite(value)?;
+    let canon = canonicalize_json(value);
+    serde_json::to_vec(&canon).map_err(|e| format!("canonical JSON serialization failed: {e}"))
+}
+
+/// The canonical `sha256:<hex>` digest of a JSON value (sorted keys, finite floats, `-0.0` -> `0.0`).
+/// Used by v11 / `ExecutionGraph@1` canonical hashing without altering legacy v10 receipt identities.
+pub fn canonical_digest(value: &Value) -> String {
+    let bytes = canonical_json_bytes(value).unwrap_or_else(|_| canonicalize_json(value).to_string().into_bytes());
+    crate::log::line_hash(&bytes)
+}
+
+/// The legacy v10 `sha256:<hex>` digest of a JSON value (preserved verbatim so existing v10
+/// logs with `-0.0` keep identical receipt identities on replay).
 pub fn digest(value: &Value) -> String {
-    // serde_json's map keeps keys sorted (no `preserve_order`), so equal values hash alike.
     crate::log::line_hash(value.to_string().as_bytes())
 }
 

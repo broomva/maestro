@@ -26,6 +26,7 @@ impl L {
             at: "2026-11-08T00:00:00Z".into(),
             kind: "Started".into(),
             body: serde_json::to_value(&started).unwrap(),
+            externalized_fields: Vec::new(),
         };
         L { started, events: vec![ev] }
     }
@@ -42,7 +43,14 @@ impl L {
     }
     fn push(&mut self, kind: &str, body: Value) {
         let seq = self.events.len() as u64 + 1;
-        self.events.push(Event { seq, prev_event: None, at: "2026-11-08T00:00:00Z".into(), kind: kind.into(), body });
+        self.events.push(Event {
+            seq,
+            prev_event: None,
+            at: "2026-11-08T00:00:00Z".into(),
+            kind: kind.into(),
+            body,
+            externalized_fields: Vec::new(),
+        });
     }
     fn done(&mut self, node: &str, it: Value) {
         let iter: Iteration = serde_json::from_value(it.clone()).unwrap();

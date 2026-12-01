@@ -475,6 +475,28 @@ enum FlowCommand {
         #[arg(long, requires = "check_install")]
         settings: Option<PathBuf>,
     },
+    /// Repack flow logs (e.g. inline externalized `$blob` outputs for rollback safety).
+    Repack {
+        /// Replace verified `$blob` references in `events.jsonl` with inline JSON and recompute
+        /// the hash chain.
+        #[arg(long)]
+        inline_blobs: bool,
+        /// Verify every blob and line bound without modifying any files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Limit repack to one flow instance id (omit for all live instances).
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// Convert mixed `$blob_ref` flow logs back to legacy v10 inline JSON (Spec §D1 rollback tool).
+    InlineBlobs {
+        /// Limit to one flow instance id (omit for all live instances).
+        #[arg(long)]
+        instance: Option<String>,
+        /// Verify every blob and v10 line bound without modifying any files.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -710,6 +732,12 @@ fn main() -> std::process::ExitCode {
         Command::Flow { command: FlowCommand::DriverSkill { definition, out, check } } => {
             return exit(driver_skill(cli.json, definition, out.as_deref(), *check));
         }
+        Command::Flow { command: FlowCommand::Repack { inline_blobs, dry_run, instance } } => {
+            return exit(repack_flows(&cli, *inline_blobs, *dry_run, instance.as_deref()));
+        }
+        Command::Flow { command: FlowCommand::InlineBlobs { instance, dry_run } } => {
+            return exit(repack_flows(&cli, true, *dry_run, instance.as_deref()));
+        }
         Command::Flow {
             command: FlowCommand::StopGate { harness, session, cannot_block, alert_ledger, check_install, settings },
         } => {
@@ -880,6 +908,8 @@ fn flow(store: &Store, command: &FlowCommand) -> Result<()> {
             )
         }
         FlowCommand::DriverSkill { .. } => bail!("flow driver-skill is not a tool"),
+        FlowCommand::Repack { .. } => bail!("flow repack is not a tool"),
+        FlowCommand::InlineBlobs { .. } => bail!("flow inline-blobs is not a tool"),
         FlowCommand::StopGate { .. } => bail!("flow stop-gate is not a tool"),
         FlowCommand::Open { session } => (f::OPEN, json!({ "session": session.session })),
         FlowCommand::Next { instance } => (f::NEXT, json!({ "instance": instance })),
@@ -1513,6 +1543,49 @@ fn validate(store: &Store, file: &PathBuf) -> Result<()> {
         .status()
         .with_context(|| format!("running {}", script.display()))?;
     std::process::exit(status.code().unwrap_or(1));
+}
+
+fn repack_flows(cli: &Cli, inline_blobs: bool, dry_run: bool, instance: Option<&str>) -> Result<()> {
+    if !inline_blobs {
+        bail!("specify --inline-blobs to inline externalized $blob outputs back into events.jsonl");
+    }
+    let store = store(cli)?;
+    let flows_root = store.paths.workspace.join(".broomva").join("flows");
+    if std::fs::symlink_metadata(&flows_root).is_err() {
+        let report = maestro_flow::blobs::RepackReport {
+            ok: true,
+            dry_run,
+            instances_scanned: 0,
+            instances_repacked: 0,
+            blobs_inlined: 0,
+            instances: Vec::new(),
+        };
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("repack (dry_run={dry_run}): no flows ledger at {} (0 instances scanned)", flows_root.display());
+        }
+        return Ok(());
+    }
+    let host_name = std::env::var("MAESTRO_HOST")
+        .ok()
+        .or_else(|| std::fs::read_to_string(flows_root.join("HOST")).ok().map(|s| s.trim().to_string()))
+        .unwrap_or_else(|| "local".to_string());
+    let host = maestro_flow::HostId::new(host_name).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut ledger = maestro_flow::Ledger::open(&flows_root, &host, maestro_flow::Options::default())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let filter = instance.map(maestro_flow::InstanceId::new).transpose().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let report = maestro_flow::blobs::repack_inline_blobs(&mut ledger, filter.as_ref(), dry_run)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "repack (dry_run={}): scanned {} instance(s), repacked {}, inlined {} blob(s)",
+            report.dry_run, report.instances_scanned, report.instances_repacked, report.blobs_inlined
+        );
+    }
+    Ok(())
 }
 
 fn parse_amend_reason(value: &str) -> Result<String, String> {
