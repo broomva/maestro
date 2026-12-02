@@ -725,16 +725,16 @@ fn fleet(cx: &Ctx, id: &str) -> Markup {
 }
 
 fn sessions(id: &str) -> Markup {
-    let url = maestro_broker::client::default_broker_url();
+    let url = crate::broker_status::default_broker_url();
     render_sessions_for_url(id, &url)
 }
 
 /// Renders the War-Room `sessions` card for an explicit broker URL, failing closed with `?`
 /// (`data-state="unavailable"`) whenever the broker is unreachable or returns malformed data.
 pub fn render_sessions_for_url(id: &str, url: &str) -> Markup {
-    match maestro_broker::client::request_json(url, "GET", "/v1/status", None) {
+    match crate::broker_status::fetch_status(url) {
         Ok((200, val)) => {
-            let parsed: Result<maestro_broker::BrokerStatus, _> = serde_json::from_value(val);
+            let parsed: Result<crate::broker_status::BrokerStatusView, _> = serde_json::from_value(val);
             match parsed {
                 Ok(st) => {
                     let mode_badge = if st.paused {
