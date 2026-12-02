@@ -11,6 +11,7 @@ name = "maestro"
 path = "src/main.rs"
 
 [dependencies]
+maestro-broker.workspace = true
 maestro-core.workspace = true
 maestro-flow.workspace = true
 maestro-store.workspace = true

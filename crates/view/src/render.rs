@@ -319,6 +319,7 @@ fn node(cx: &Ctx, n: &Node) -> Markup {
         Block::Loops(p) => loops(cx, &n.id, p.id.as_deref(), p.drifting),
         Block::Initiatives(p) => initiatives(cx, &n.id, p.all),
         Block::Fleet(_) => fleet(cx, &n.id),
+        Block::Sessions(_) => sessions(&n.id),
         Block::Today(_) => crate::screens::today(cx, &n.id),
         Block::Health(_) => crate::screens::health(cx, &n.id),
         Block::Decisions(p) => crate::screens::inbox(cx, &n.id, p),
@@ -721,4 +722,91 @@ fn fleet(cx: &Ctx, id: &str) -> Markup {
         }
     };
     card(id, "fleet", "Fleet", section, section.data.as_ref().map(|_| list.len()), body)
+}
+
+fn sessions(id: &str) -> Markup {
+    let url = crate::broker_status::default_broker_url();
+    render_sessions_for_url(id, &url)
+}
+
+/// Renders the War-Room `sessions` card for an explicit broker URL, failing closed with `?`
+/// (`data-state="unavailable"`) whenever the broker is unreachable or returns malformed data.
+pub fn render_sessions_for_url(id: &str, url: &str) -> Markup {
+    match crate::broker_status::fetch_status(url) {
+        Ok((200, val)) => {
+            let parsed: Result<crate::broker_status::BrokerStatusView, _> = serde_json::from_value(val);
+            match parsed {
+                Ok(st) => {
+                    let mode_badge = if st.paused {
+                        "PAUSED"
+                    } else if st.draining {
+                        "DRAINING"
+                    } else {
+                        "ACTIVE"
+                    };
+                    html! {
+                        section class="mv-card" data-kind="sessions" data-block=(id) {
+                            header class="mv-card-head" {
+                                h2 class="mv-card-title" { "War-Room Sessions" }
+                                span class="mv-count" {
+                                    (st.active_leases_count) "/" (st.total_slots) " slots · " (mode_badge)
+                                }
+                            }
+                            div class="mv-row-meta bv-meta" {
+                                "payg_api $" (format!("{:.2}", st.payg_api_usd))
+                                " · sub $" (format!("{:.2}", st.subscription_usd))
+                                " · tokens " (st.total_tokens_in) "in/" (st.total_tokens_out) "out"
+                                " · reaped " (st.total_reaped)
+                                " · controls: pause-swarm | drain-wave | kill-orphans"
+                            }
+                            ul class="mv-list" {
+                                @for p in &st.pools {
+                                    li class="mv-row" data-pool=(p.pool) {
+                                        span class="mv-row-title" { (p.pool) " (" (p.vendor) " " (p.tier) ")" }
+                                        span class="mv-row-meta bv-meta" {
+                                            (p.active_leases) "/" (p.aimd_cap) " (base " (p.base_cap) ")"
+                                            @if p.cooldown_remaining_ms > 0 {
+                                                " · 429 cooldown " (p.cooldown_remaining_ms / 1000) "s"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            @if st.active_leases.is_empty() {
+                                (empty("No active broker leases."))
+                            } @else {
+                                ul class="mv-list" {
+                                    @for l in st.active_leases.iter().take(MAX_ROWS) {
+                                        li class="mv-row" data-lease=(l.lease_id) {
+                                            span class="mv-row-title" { (l.holder) }
+                                            span class="mv-row-meta bv-meta" {
+                                                (l.pool) " · " (l.lease_id) " · epoch " (l.lease_epoch)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            footer class="mv-source" { "broker: " (url) }
+                        }
+                    }
+                }
+                Err(e) => sessions_unavailable(id, url, &format!("invalid broker status: {e}")),
+            }
+        }
+        Ok((code, val)) => sessions_unavailable(id, url, &format!("HTTP {code}: {val}")),
+        Err(e) => sessions_unavailable(id, url, &e),
+    }
+}
+
+fn sessions_unavailable(id: &str, url: &str, err: &str) -> Markup {
+    html! {
+        section class="mv-card" data-kind="sessions" data-block=(id) data-state="unavailable" {
+            header class="mv-card-head" {
+                h2 class="mv-card-title" { "War-Room Sessions" }
+                span class="mv-count" { "?" }
+            }
+            p class="mv-empty" { "Broker unreachable (fail-closed): " (err) }
+            footer class="mv-source" { "broker: " (url) }
+        }
+    }
 }

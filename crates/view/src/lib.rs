@@ -5,6 +5,7 @@
 //! [`catalog::validate`] places what it can and records every drop, and [`render::render`] reads
 //! every value from the Store it is given. The MCP layer builds that Store per call.
 
+mod broker_status;
 pub mod catalog;
 pub mod flows;
 pub mod handoff;
