@@ -82,14 +82,22 @@ pub fn marker_digest(marker: &str) -> String {
     crate::log::line_hash(marker.as_bytes())
 }
 
-/// Who performed an attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Who performed an attempt (extended in IR v11 P2 with host-attested provider, tier, node, lineage).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Performer {
     pub harness: String,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lineage: Vec<String>,
 }
 
 /// A verify or observe command the kernel ran, and its exit status.
@@ -636,6 +644,106 @@ impl KernelEvent for SubflowQuiesced {
     const KIND: &'static str = "SubflowQuiesced";
 }
 
+/// Emitted per settled item on a streaming map (`emit: per_item`, IR v11 P1) so downstream
+/// `Need::Settled` consumers unblock immediately without waiting for the entire map.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MapItemSettled {
+    pub node: String,
+    pub iteration: Iteration,
+    pub map_epoch: u64,
+    pub item_key: String,
+    pub child_instance: String,
+    /// `"succeeded"` | `"dead_lettered"` | `"failed"`.
+    pub status: String,
+    #[serde(default)]
+    pub outputs: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performer: Option<Performer>,
+    /// Full set of attested performers that executed inside this map item (IR v11 P2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub performers: Vec<Performer>,
+}
+
+impl KernelEvent for MapItemSettled {
+    const KIND: &'static str = "MapItemSettled";
+}
+
+/// Emitted when an item exhausts `item_retry_max` under `OnItemFailure::DeadLetter` (IR v11 P1).
+/// Excluded from `Need::Settled { require_succeeded: true }` and holds stop-gate open until acknowledged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemDeadLettered {
+    pub node: String,
+    pub iteration: Iteration,
+    pub map_epoch: u64,
+    pub item_key: String,
+    pub child_instance: String,
+    pub reason: String,
+    pub attempts: u32,
+}
+
+impl KernelEvent for ItemDeadLettered {
+    const KIND: &'static str = "ItemDeadLettered";
+}
+
+/// Acknowledges a dead-lettered map item so it releases its stop-gate hold (IR v11 P1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadLetterAcknowledged {
+    pub node: String,
+    pub iteration: Iteration,
+    pub map_epoch: u64,
+    pub item_key: String,
+    pub acknowledged_by: String,
+    pub reason: String,
+}
+
+impl KernelEvent for DeadLetterAcknowledged {
+    const KIND: &'static str = "DeadLetterAcknowledged";
+}
+
+/// Emitted by `Class::Compile` upon validating & lowering an `ExecutionGraph@1` (IR v11 P3).
+/// Non-executable on its own: dynamic consumers (`uses: dynamic(<node>)`) require a matching
+/// [`GraphAuthorized`] event before claiming.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubflowCompiled {
+    pub node: String,
+    pub iteration: Iteration,
+    pub source_digest: String,
+    pub ir_hash: String,
+    pub policy_hash: String,
+    pub base_sha: String,
+    pub requires_owner_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_spawn_count: Option<usize>,
+    pub ir: Ir,
+}
+
+impl KernelEvent for SubflowCompiled {
+    const KIND: &'static str = "SubflowCompiled";
+}
+
+/// Authorization receipt unlocking a compiled dynamic subflow (`uses: dynamic(<node>)`, IR v11 P3).
+/// Invalidated automatically if `base_sha` changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphAuthorized {
+    pub node: String,
+    pub iteration: Iteration,
+    pub source_digest: String,
+    pub ir_hash: String,
+    pub base_sha: String,
+    pub authorized_by: String,
+    pub owner_approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_ask_id: Option<String>,
+}
+
+impl KernelEvent for GraphAuthorized {
+    const KIND: &'static str = "GraphAuthorized";
+}
+
 /// The digest of a `map` or `subflow` receipt at IR version 10 binding its attested performer union.
 pub fn performers_receipt_digest(outputs: &Value, value: Option<&str>, performers: &Value) -> String {
     digest(&serde_json::json!({ "outputs": outputs, "value": value, "performers": performers }))
@@ -672,37 +780,126 @@ pub fn canonicalize_json(value: &Value) -> Value {
     }
 }
 
-/// Serializes a JSON value into canonical UTF-8 bytes (sorted keys, `-0.0` normalized to `0.0`,
-/// finite floats enforced).
-pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, String> {
-    fn check_finite(v: &Value) -> Result<(), String> {
-        match v {
-            Value::Number(n) => {
-                if let Some(f) = n.as_f64()
-                    && !f.is_finite()
-                {
-                    return Err("non-finite floating-point value in canonical JSON".to_string());
-                }
-                Ok(())
+/// Formats a finite `f64` per RFC 8785 §3.2.2.3 (ECMAScript `Number.prototype.toString()`):
+/// `-0.0` becomes `"0"`, exact integers in `[-1e21, 1e21)` emit without `.0`, and scientific
+/// notation uses `e+`/`e-` with no leading zero in the exponent.
+fn write_jcs_f64(out: &mut String, f: f64) -> Result<(), String> {
+    if !f.is_finite() {
+        return Err("non-finite floating-point value in canonical JSON".to_string());
+    }
+    if f == 0.0 {
+        out.push('0');
+        return Ok(());
+    }
+    let abs = f.abs();
+    if !(1e-6..1e21).contains(&abs) {
+        // Scientific notation: Rust `{:e}` omits `+` for positive exponents; JCS requires `e+`.
+        let raw = format!("{f:e}");
+        if let Some((mant, exp)) = raw.split_once('e') {
+            out.push_str(mant);
+            out.push('e');
+            if !exp.starts_with('-') && !exp.starts_with('+') {
+                out.push('+');
             }
-            Value::Array(items) => {
-                for item in items {
-                    check_finite(item)?;
-                }
-                Ok(())
+            out.push_str(exp);
+        } else {
+            out.push_str(&raw);
+        }
+        return Ok(());
+    }
+    // Plain shortest round-trip decimal representation with ECMA-262 ties-to-even
+    // (`serde_json` uses Ryū). For `1e-6 <= |f| < 1e21`, ECMA-262 / RFC 8785 §3.2.2.3
+    // requires non-exponential form; expand Ryū's scientific notation (which starts at 1e16)
+    // using its exact shortest significand digits.
+    let raw = serde_json::to_string(&f).map_err(|e| format!("float encode failed: {e}"))?;
+    let (sign, unsigned) = raw.strip_prefix('-').map_or(("", raw.as_str()), |rest| ("-", rest));
+    if let Some((mant, exp_str)) = unsigned.split_once(['e', 'E']) {
+        let exp: i32 = exp_str.parse().map_err(|_| format!("invalid exponent in {raw}"))?;
+        let digits: String = mant.chars().filter(|&c| c != '.').collect();
+        let int_digits = mant.find('.').unwrap_or(mant.len()) as i32;
+        let dec_pos = int_digits + exp;
+        out.push_str(sign);
+        if dec_pos <= 0 {
+            out.push_str("0.");
+            for _ in 0..(-dec_pos) {
+                out.push('0');
             }
-            Value::Object(map) => {
-                for val in map.values() {
-                    check_finite(val)?;
-                }
-                Ok(())
+            out.push_str(&digits);
+        } else if (dec_pos as usize) >= digits.len() {
+            out.push_str(&digits);
+            for _ in 0..((dec_pos as usize) - digits.len()) {
+                out.push('0');
             }
-            _ => Ok(()),
+        } else {
+            let split = dec_pos as usize;
+            out.push_str(&digits[..split]);
+            out.push('.');
+            out.push_str(&digits[split..]);
+        }
+    } else if let Some(int_part) = unsigned.strip_suffix(".0") {
+        out.push_str(sign);
+        out.push_str(int_part);
+    } else {
+        out.push_str(&raw);
+    }
+    Ok(())
+}
+
+fn write_jcs_value(out: &mut String, value: &Value) -> Result<(), String> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                out.push_str(&i.to_string());
+            } else if let Some(u) = n.as_u64() {
+                out.push_str(&u.to_string());
+            } else if let Some(f) = n.as_f64() {
+                write_jcs_f64(out, f)?;
+            } else {
+                return Err("unrepresentable JSON number".to_string());
+            }
+        }
+        Value::String(s) => {
+            let escaped = serde_json::to_string(s).map_err(|e| format!("string encode failed: {e}"))?;
+            out.push_str(&escaped);
+        }
+        Value::Array(items) => {
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_jcs_value(out, item)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            // RFC 8785 §3.2.3 sorts object property names by UTF-16 code units.
+            let mut entries: Vec<(&str, &Value)> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let escaped = serde_json::to_string(k).map_err(|e| format!("key encode failed: {e}"))?;
+                out.push_str(&escaped);
+                out.push(':');
+                write_jcs_value(out, v)?;
+            }
+            out.push('}');
         }
     }
-    check_finite(value)?;
-    let canon = canonicalize_json(value);
-    serde_json::to_vec(&canon).map_err(|e| format!("canonical JSON serialization failed: {e}"))
+    Ok(())
+}
+
+/// Serializes a JSON value into RFC 8785 JCS canonical UTF-8 bytes (UTF-16 sorted keys,
+/// ECMA-262 number serialization, `-0.0` -> `0`, finite floats enforced).
+pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, String> {
+    let mut out = String::new();
+    write_jcs_value(&mut out, value)?;
+    Ok(out.into_bytes())
 }
 
 /// The canonical `sha256:<hex>` digest of a JSON value (sorted keys, finite floats, `-0.0` -> `0.0`).

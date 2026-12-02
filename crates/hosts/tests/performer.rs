@@ -86,6 +86,8 @@ fn direct(id: &str, parent: Option<&str>, liveness: SessionLiveness) -> DirectSe
         harness: Some(Harness::Codex),
         parent_id: parent.map(str::to_string),
         pid: None,
+        model: None,
+        tier: None,
         pending_permissions: Vec::new(),
     }
 }

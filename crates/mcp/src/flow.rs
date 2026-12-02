@@ -72,6 +72,8 @@ pub const PROPOSE_ADOPTION: &str = "maestro_flow_propose_adoption";
 pub const PROPOSE_RETIREMENT: &str = "maestro_flow_propose_retirement";
 pub const SPINE: &str = "maestro_flow_spine";
 pub const OPEN: &str = "maestro_flow_open";
+pub const AUTHORIZE_GRAPH: &str = "maestro_flow_authorize_graph";
+pub const ACK_DEAD_LETTER: &str = "maestro_flow_ack_dead_letter";
 
 /// The flows root under the workspace: the ADR's `.broomva/flows`.
 pub const FLOWS: &str = ".broomva/flows";
@@ -278,6 +280,54 @@ pub struct FlowProposeArgs {
     /// Without it, a declined proposal says declined and a stale one proposal_stale, every call.
     pub again: Option<bool>,
     /// Your session's folder, an absolute path: with `token` or `credential`, your claim.
+    pub cwd: Option<String>,
+    /// A Direct session's launch token.
+    pub token: Option<String>,
+    /// The tailnet node your session runs on.
+    pub node: Option<String>,
+    /// A T3 or Paseo session's signed bridge credential, a JSON object.
+    pub credential: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlowAuthorizeGraphArgs {
+    /// Your session as `surface:environment/id`, e.g. `t3:local/6ff25f7c`.
+    pub session: Option<String>,
+    /// The flow instance id.
+    pub instance: String,
+    /// The `Class::Compile` node id whose `SubflowCompiled` receipt is being authorized.
+    pub node_id: String,
+    /// Expected `ir_hash` recorded on `SubflowCompiled`.
+    pub ir_hash: String,
+    /// Expected `base_sha` recorded on `SubflowCompiled` (checked against live repo HEAD).
+    pub base_sha: String,
+    /// Optional `Class::Human` approval gate node id when `requires_owner_approval` is true.
+    pub approval_node: Option<String>,
+    /// Your session's folder, an absolute path.
+    pub cwd: Option<String>,
+    /// A Direct session's launch token.
+    pub token: Option<String>,
+    /// The tailnet node your session runs on.
+    pub node: Option<String>,
+    /// A T3 or Paseo session's signed bridge credential, a JSON object.
+    pub credential: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlowAckDeadLetterArgs {
+    /// Your session as `surface:environment/id`, e.g. `t3:local/6ff25f7c`.
+    pub session: Option<String>,
+    /// The flow instance id.
+    pub instance: String,
+    /// The `Class::Map` node id carrying the dead-lettered item.
+    pub node_id: String,
+    /// The dead-lettered `item_key` to acknowledge.
+    pub item_key: String,
+    /// Human or operator reason for acknowledging the dead-lettered item.
+    pub reason: Option<String>,
+    /// Your session's folder, an absolute path.
     pub cwd: Option<String>,
     /// A Direct session's launch token.
     pub token: Option<String>,
@@ -610,6 +660,58 @@ pub(crate) fn call(
                     if name == PROPOSE_ADOPTION { kernel::propose_adoption } else { kernel::propose_retirement };
                 let asking = kernel::Proposing { filing: filing.as_ref(), again: a.again.unwrap_or(false) };
                 Ok(proposed(propose(&mut w.ledger()?, paths, &w.me, &instance, asking)?))
+            }))
+        }
+        AUTHORIZE_GRAPH => {
+            let a: FlowAuthorizeGraphArgs = parse(args.clone())?;
+            let session = a.session.as_deref().map(crate::session_of).transpose()?;
+            Ok(write(workspace, (hosts, ambient), session.as_ref(), &args, false, |w| {
+                let node = match bounded("node_id", &a.node_id) {
+                    Ok(node) => node,
+                    Err(v) => return Ok(v),
+                };
+                let instance = InstanceId::new(&a.instance)?;
+                let appended = kernel::authorize_graph(
+                    &mut w.ledger()?,
+                    &w.me,
+                    &instance,
+                    node,
+                    &a.ir_hash,
+                    &a.base_sha,
+                    a.approval_node.as_deref(),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "seq": appended.event.seq,
+                    "node": node,
+                    "ir_hash": a.ir_hash,
+                    "base_sha": a.base_sha,
+                }))
+            }))
+        }
+        ACK_DEAD_LETTER => {
+            let a: FlowAckDeadLetterArgs = parse(args.clone())?;
+            let session = a.session.as_deref().map(crate::session_of).transpose()?;
+            Ok(write(workspace, (hosts, ambient), session.as_ref(), &args, false, |w| {
+                let node = match bounded("node_id", &a.node_id) {
+                    Ok(node) => node,
+                    Err(v) => return Ok(v),
+                };
+                let instance = InstanceId::new(&a.instance)?;
+                let appended = kernel::acknowledge_dead_letter(
+                    &mut w.ledger()?,
+                    &w.me,
+                    &instance,
+                    node,
+                    &a.item_key,
+                    a.reason.as_deref().unwrap_or("acknowledged"),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "seq": appended.event.seq,
+                    "node": node,
+                    "item_key": a.item_key,
+                }))
             }))
         }
         other => Err(McpError::invalid_params(format!("unknown tool `{other}`"), None)),

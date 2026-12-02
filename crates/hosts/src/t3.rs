@@ -49,6 +49,10 @@ pub struct T3Thread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -204,6 +208,10 @@ struct RawT3Thread {
     node: Option<NodeId>,
     #[serde(default)]
     provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    tier: Option<String>,
     #[serde(default, alias = "createdAt")]
     created_at: Option<String>,
     #[serde(default, alias = "runId", alias = "session_id", alias = "sessionId")]
@@ -582,12 +590,17 @@ def main():
                 # Each row's driver, in the same order; one that is not text names none.
                 provider_drivers = [p["driver"] if isinstance(p["driver"], str) else "" for p in rows]
         run_marker = latest_run_id or payload.get("runId") or payload.get("sessionId")
+        ms = payload.get("modelSelection")
+        model = (ms.get("model") if isinstance(ms, dict) and isinstance(ms.get("model"), str) else None) or (
+            payload.get("model") if isinstance(payload.get("model"), str) else None
+        )
         return {
             "id": row["thread_id"],
             "cwd": cwd,
             "environment_id": env_id,
             "node": payload.get("node") if isinstance(payload.get("node"), str) else None,
             "provider": row["default_provider"],
+            "model": model,
             "providers": providers,
             "provider_drivers": provider_drivers,
             "created_at": created_at,
@@ -930,6 +943,8 @@ impl T3Registry {
             environment_id: raw.environment_id,
             node: raw.node,
             provider: raw.provider,
+            model: raw.model,
+            tier: raw.tier,
             created_at: raw.created_at,
             run_id: raw.run_id,
             archived_at: raw.archived_at,
@@ -1440,7 +1455,12 @@ impl T3Registry {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|created_at| format!("t3-owner:{}:{created_at}", thread.id));
-        let verified = VerifiedSession::new(
+        let provider = harness.as_ref().map(|h| h.as_str().to_string()).or_else(|| thread.provider.clone());
+        let tier = thread.tier.clone().or_else(|| {
+            maestro_core::session::infer_tier(thread.model.as_deref(), provider.as_deref(), harness.as_ref())
+                .map(str::to_string)
+        });
+        let mut verified = VerifiedSession::new(
             SessionRef { surface: Surface::T3, environment: thread.environment_id, id: thread.id },
             thread.cwd,
             harness,
@@ -1448,6 +1468,15 @@ impl T3Registry {
             thread.pending_permissions,
         )
         .with_incarnation(incarnation);
+        if let Some(p) = provider {
+            verified = verified.with_provider(p);
+        }
+        if let Some(m) = thread.model {
+            verified = verified.with_model(m);
+        }
+        if let Some(t) = tier {
+            verified = verified.with_tier(t);
+        }
         match owner_marker {
             Some(marker) => verified.with_owner_marker(marker),
             None => verified,
@@ -1484,7 +1513,43 @@ impl T3Registry {
         if thread.liveness() == SessionLiveness::Closed {
             return Err(unverified(format!("thread {} is closed", short_id(id))));
         }
-        if thread.parent_id.as_deref() != Some(owner.session().id.as_str()) {
+        // Wave 1 P2: Walk parent links up to MAX_PERFORMER_LINEAGE (3) hops so multi-level
+        // delegated children (depth <= 3) attest back to the owner while depth > 3, closed
+        // intermediate ancestors, or cycles fail closed.
+        let mut lineage = Vec::new();
+        let mut cur_parent = thread.parent_id.clone();
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(thread.id.clone());
+        let mut linked_to_owner = false;
+        while let Some(pid) = cur_parent.take() {
+            if lineage.len() >= maestro_core::session::MAX_PERFORMER_LINEAGE {
+                return Err(unverified(format!(
+                    "thread {} exceeds max attested lineage depth ({})",
+                    short_id(id),
+                    maestro_core::session::MAX_PERFORMER_LINEAGE
+                )));
+            }
+            if !seen.insert(pid.clone()) {
+                return Err(unverified(format!("thread {} has cyclic parent lineage", short_id(id))));
+            }
+            lineage.push(pid.clone());
+            if pid == owner.session().id {
+                linked_to_owner = true;
+                break;
+            }
+            let Some(parent_thread) = self.lookup_attributed(&pid)? else {
+                break;
+            };
+            if parent_thread.liveness() == SessionLiveness::Closed {
+                return Err(unverified(format!(
+                    "thread {} has closed intermediate ancestor {}",
+                    short_id(id),
+                    short_id(&pid)
+                )));
+            }
+            cur_parent = parent_thread.parent_id;
+        }
+        if !linked_to_owner {
             return Err(unverified(format!("thread {} is not a child of the owner's thread", short_id(id))));
         }
         let Some(harness) = thread.performed_harness() else {
@@ -1493,13 +1558,30 @@ impl T3Registry {
                 short_id(id)
             )));
         };
-        Ok(VerifiedSession::new(
+        let provider = harness.as_str().to_string();
+        let tier = thread.tier.clone().or_else(|| {
+            maestro_core::session::infer_tier(thread.model.as_deref(), Some(&provider), Some(&harness))
+                .map(str::to_string)
+        });
+        let mut verified = VerifiedSession::new(
             SessionRef { surface: Surface::T3, environment: thread.environment_id, id: thread.id },
             thread.cwd,
             Some(harness),
             thread.parent_id,
             Vec::new(),
-        ))
+        )
+        .with_provider(provider)
+        .with_lineage(lineage);
+        if let Some(m) = thread.model {
+            verified = verified.with_model(m);
+        }
+        if let Some(t) = tier {
+            verified = verified.with_tier(t);
+        }
+        if let Some(node) = thread.node {
+            verified = verified.with_node_and_generation(Some(node), 0);
+        }
+        Ok(verified)
     }
 
     /// Verify a caller claim against T3's thread registry.

@@ -90,9 +90,10 @@ use super::adoption::{self, Owners, ProposalStatus};
 use super::compile::CompiledFlow;
 use super::error::KernelError;
 use super::events::{
-    Answered, AskLinked, AskPinned, AskWithdrawn, Chosen, Claimed, Completed, EffectReconciled, EffectStarted, Guarded,
-    Heartbeat, KernelEvent, MapExpanded, Refused, Started, StopUnblockable, StopUnverified, SubflowCompleted,
-    SubflowFailed, SubflowQuiesced, SubflowStarted, Superseded, Unblockable, digest, performer_receipt_digest,
+    Answered, AskLinked, AskPinned, AskWithdrawn, Chosen, Claimed, Completed, DeadLetterAcknowledged, EffectReconciled,
+    EffectStarted, GraphAuthorized, Guarded, Heartbeat, ItemDeadLettered, KernelEvent, MapExpanded, MapItemSettled,
+    Refused, Started, StopUnblockable, StopUnverified, SubflowCompiled, SubflowCompleted, SubflowFailed,
+    SubflowQuiesced, SubflowStarted, Superseded, Unblockable, digest, performer_receipt_digest,
     performers_receipt_digest, receipt_digest,
 };
 use super::ir::{self, Class, Ir, Iteration, Launch, Need, RouteRef, Wait};
@@ -106,6 +107,7 @@ use maestro_core::session::{SessionRef, VerifiedSession};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -180,6 +182,12 @@ pub enum Reason {
     /// The node's `retry.attempts` have all ended without a receipt: it takes no more claims.
     AttemptsExhausted {
         attempts: u32,
+    },
+    /// A `Need::Settled` threshold on a map node can no longer be satisfied (0 items, fail-fast, or too few remaining).
+    SettledUnreachable {
+        node: String,
+        required: u32,
+        max_reachable: u32,
     },
     /// A human node whose ask is not filed yet: its agent files it with `ask` (`asks`). `ask` is
     /// the definition's question; `ask_id` and `ledger` name the ask once it is pinned and before
@@ -527,14 +535,19 @@ pub(crate) fn guard_input(log: &Log, started: &Started, node: &str) -> Result<Va
     let mut eval = Eval::new(&fold, Timestamp::UNIX_EPOCH);
     let core = eval.node(id, i);
     let mut read = Vec::new();
-    for m in core.consumed.keys().copied() {
-        if ir.nodes.contains_key(m) {
+    for raw_key in core.consumed.keys() {
+        let m_str = raw_key.as_ref().strip_prefix("settled:").unwrap_or(raw_key.as_ref());
+        if let Some((m, _)) = ir.nodes.get_key_value(m_str) {
+            let m = m.as_str();
             if let Dep::Eval(c) = eval.dep(m, mine, i) {
                 read.push((m, c));
             }
-        } else if let Loop::Done(j) = eval.phase(m) {
-            for b in eval.body(m) {
-                read.push((b.as_str(), eval.node(b, j)));
+        } else if let Some((m, _)) = ir.repeats.get_key_value(m_str) {
+            let m = m.as_str();
+            if let Loop::Done(j) = eval.phase(m) {
+                for b in eval.body(m) {
+                    read.push((b.as_str(), eval.node(b, j)));
+                }
             }
         }
     }
@@ -708,8 +721,26 @@ struct Fold<'a> {
     owners: Owners,
     /// The stops the gate could not refuse (`StopUnblockable`), in log order.
     unblockable: Vec<StopRecord>,
+    /// Per-(map_node, iter) epoch- and content-scoped streaming settlement state (IR v11 P1).
+    map_settled: BTreeMap<Key<'a>, MapSettledState>,
+    /// Active-epoch dead-lettered items awaiting `DeadLetterAcknowledged` (prevents premature
+    /// terminal latching before acknowledgment, IR v11 P1 #14).
+    unacked_dead_letters: BTreeSet<(String, Iteration, u64, String)>,
     /// First log position at which the event-time projection became terminal.
     latched_at: Option<u64>,
+}
+
+/// Epoch- and content-scoped streaming settlement state for one `(map_node, iter)` (IR v11 P1).
+#[derive(Debug, Clone, Default)]
+struct MapSettledState {
+    epoch: u64,
+    expanded: bool,
+    total: usize,
+    item_inputs: BTreeMap<String, String>,
+    /// `item_key -> (status, outputs_digest, settled_seq)` for the active `epoch`.
+    settled: BTreeMap<String, (String, String, u64)>,
+    map_terminal: bool,
+    map_failed: bool,
 }
 
 /// A human node's ask as the log has it: pinned (`AskPinned`), and linked once confirmed
@@ -797,6 +828,8 @@ impl<'a> Fold<'a> {
             prior_asks: BTreeMap::new(),
             owners: adoption::owners(log, started)?,
             unblockable: Vec::new(),
+            map_settled: BTreeMap::new(),
+            unacked_dead_letters: BTreeSet::new(),
             latched_at: None,
         };
         let first = &log.events[0];
@@ -903,6 +936,11 @@ impl<'a> Fold<'a> {
             SubflowFailed::KIND,
             Superseded::KIND,
             SubflowQuiesced::KIND,
+            MapItemSettled::KIND,
+            ItemDeadLettered::KIND,
+            DeadLetterAcknowledged::KIND,
+            SubflowCompiled::KIND,
+            GraphAuthorized::KIND,
             AskPinned::KIND,
             AskLinked::KIND,
             AskWithdrawn::KIND,
@@ -966,12 +1004,123 @@ impl<'a> Fold<'a> {
                 }
                 (Receipt::new(e.seq, at, &r.outputs, None, None, r.inputs), r.attempt)
             }
-            MapExpanded::KIND
-            | SubflowStarted::KIND
-            | SubflowCompleted::KIND
-            | SubflowFailed::KIND
-            | Superseded::KIND
-            | SubflowQuiesced::KIND => {
+            MapExpanded::KIND => {
+                if let Ok(m) = serde_json::from_value::<MapExpanded>(e.body.clone()) {
+                    let key = (id, i);
+                    let st = self.map_settled.entry(key).or_default();
+                    if m.map_epoch >= st.epoch {
+                        let new_inputs: BTreeMap<String, String> =
+                            m.items.iter().map(|it| (it.key.clone(), it.input_digest.clone())).collect();
+                        if m.map_epoch > st.epoch {
+                            st.epoch = m.map_epoch;
+                            st.map_terminal = false;
+                            st.map_failed = false;
+                            self.unacked_dead_letters
+                                .retain(|(n, it, ep, _)| !(n == &m.node && it == &m.iteration && *ep < m.map_epoch));
+                        }
+                        st.expanded = true;
+                        st.total = m.items.len();
+                        // Retain settled entries ONLY when the key still exists AND its input_digest
+                        // is unchanged (evicting drifted/removed items on re-expansion, P1 #12).
+                        st.settled.retain(|k, _| new_inputs.get(k).is_some_and(|d| st.item_inputs.get(k) == Some(d)));
+                        st.item_inputs = new_inputs;
+                        self.invalidate(id);
+                    }
+                }
+                return Ok(Ok(Change::Inert));
+            }
+            MapItemSettled::KIND => {
+                if let Ok(ms) = serde_json::from_value::<MapItemSettled>(e.body.clone()) {
+                    let key = (id, i);
+                    let st = self.map_settled.entry(key).or_default();
+                    if ms.map_epoch >= st.epoch {
+                        if ms.map_epoch > st.epoch {
+                            st.epoch = ms.map_epoch;
+                            st.settled.clear();
+                        }
+                        let out_dig = ms.outputs_digest.unwrap_or_else(|| digest(&ms.outputs));
+                        st.settled.insert(ms.item_key, (ms.status, out_dig, e.seq));
+                        self.invalidate(id);
+                    }
+                }
+                return Ok(Ok(Change::Inert));
+            }
+            SubflowCompleted::KIND => {
+                if let Ok(sc) = serde_json::from_value::<SubflowCompleted>(e.body.clone()) {
+                    let key = (id, i);
+                    let st = self.map_settled.entry(key).or_default();
+                    if sc.map_epoch >= st.epoch {
+                        if sc.map_epoch > st.epoch {
+                            st.epoch = sc.map_epoch;
+                            st.settled.clear();
+                        }
+                        let status = if sc.terminal_status == "done" { "succeeded" } else { "failed" };
+                        st.settled.insert(sc.item_key, (status.to_string(), sc.outputs_digest, e.seq));
+                        self.invalidate(id);
+                    }
+                }
+                return Ok(Ok(Change::Inert));
+            }
+            ItemDeadLettered::KIND => {
+                if let Ok(dl) = serde_json::from_value::<ItemDeadLettered>(e.body.clone()) {
+                    let key = (id, i);
+                    let st = self.map_settled.entry(key).or_default();
+                    if dl.map_epoch >= st.epoch {
+                        if dl.map_epoch > st.epoch {
+                            st.epoch = dl.map_epoch;
+                            st.settled.clear();
+                        }
+                        let reason_dig = digest(&Value::String(dl.reason));
+                        st.settled.insert(dl.item_key.clone(), ("dead_lettered".to_string(), reason_dig, e.seq));
+                        self.unacked_dead_letters.insert((dl.node, dl.iteration, dl.map_epoch, dl.item_key));
+                        self.invalidate(id);
+                    }
+                }
+                return Ok(Ok(Change::Inert));
+            }
+            DeadLetterAcknowledged::KIND => {
+                if let Ok(ack) = serde_json::from_value::<DeadLetterAcknowledged>(e.body.clone()) {
+                    self.unacked_dead_letters.remove(&(ack.node, ack.iteration, ack.map_epoch, ack.item_key));
+                }
+                return Ok(Ok(Change::Inert));
+            }
+            SubflowFailed::KIND => {
+                if let Ok(sf) = serde_json::from_value::<SubflowFailed>(e.body.clone())
+                    && let Class::Map { on_item_failure, item_retry_max, .. } = &node.class
+                {
+                    let key = (id, i);
+                    let st = self.map_settled.entry(key).or_default();
+                    if sf.map_epoch >= st.epoch {
+                        if matches!(on_item_failure, ir::OnItemFailure::FailFast) && sf.retry_attempt >= *item_retry_max
+                        {
+                            st.map_failed = true;
+                            st.map_terminal = true;
+                            self.invalidate(id);
+                        } else if matches!(on_item_failure, ir::OnItemFailure::CollectAll)
+                            && sf.retry_attempt >= *item_retry_max
+                        {
+                            let reason_dig = digest(&Value::String(sf.error));
+                            st.settled.insert(sf.item_key, ("failed".to_string(), reason_dig, e.seq));
+                            self.invalidate(id);
+                        }
+                    }
+                }
+                return Ok(Ok(Change::Inert));
+            }
+            Superseded::KIND => {
+                if let Ok(sup) = serde_json::from_value::<Superseded>(e.body.clone()) {
+                    let key = (id, i);
+                    if let Some(st) = self.map_settled.get_mut(&key)
+                        && sup.map_epoch >= st.epoch
+                    {
+                        st.settled.remove(&sup.item_key);
+                        self.unacked_dead_letters.remove(&(sup.node, sup.iteration, sup.map_epoch, sup.item_key));
+                        self.invalidate(id);
+                    }
+                }
+                return Ok(Ok(Change::Inert));
+            }
+            SubflowStarted::KIND | SubflowQuiesced::KIND | SubflowCompiled::KIND | GraphAuthorized::KIND => {
                 return Ok(Ok(Change::Inert));
             }
             Chosen::KIND => {
@@ -1135,10 +1284,14 @@ impl<'a> Fold<'a> {
         {
             last.spent = true;
         }
+        if matches!(node.class, Class::Map { .. }) {
+            let st = self.map_settled.entry((id, i)).or_default();
+            st.map_terminal = true;
+        }
         Ok(Ok(Change::State))
     }
 
-    fn receipt(&self, key: Key<'a>, consumed: &BTreeMap<&'a str, Rc<str>>) -> Option<&Receipt> {
+    fn receipt(&self, key: Key<'a>, consumed: &BTreeMap<Cow<'a, str>, Rc<str>>) -> Option<&Receipt> {
         if let Some(by_inputs) = self.answers.get(&key)
             && let Some((_, r)) = by_inputs.iter().find(|(inputs, _)| same_inputs(inputs, consumed))
         {
@@ -1147,7 +1300,7 @@ impl<'a> Fold<'a> {
         self.receipts.get(&key)
     }
 
-    fn ask_for(&self, key: Key<'a>, consumed: &BTreeMap<&'a str, Rc<str>>) -> Option<&AskRec> {
+    fn ask_for(&self, key: Key<'a>, consumed: &BTreeMap<Cow<'a, str>, Rc<str>>) -> Option<&AskRec> {
         self.asks.get(&key).filter(|r| same_inputs(&r.inputs, consumed))
     }
 
@@ -1231,6 +1384,9 @@ impl<'a> Fold<'a> {
         if self.latched_at.is_some() {
             return true;
         }
+        if !self.unacked_dead_letters.is_empty() {
+            return false;
+        }
         let mut eval = Eval::new(self, now);
         for id in self.ir.nodes.keys() {
             let (status, _) = eval.status(id);
@@ -1283,7 +1439,10 @@ impl<'a> Fold<'a> {
         // A repeat whose `until` could not be judged (an error, a timeout) after its body settled
         // stays running and awaits its verdict, which the next write tries again: not terminal.
         let terminal = self.latched_at.is_some()
-            || !nodes.values().any(|n: &NodeStatus| matches!(n.state, State::Ready | State::Stale | State::Waiting))
+            || self.unacked_dead_letters.is_empty()
+                && !nodes
+                    .values()
+                    .any(|n: &NodeStatus| matches!(n.state, State::Ready | State::Stale | State::Waiting))
                 && !repeats.values().any(|r| r.awaiting_verdict);
         let status = Status {
             instance: log.instance.to_string(),
@@ -1313,7 +1472,7 @@ fn downstream(ir: &Ir) -> BTreeMap<&str, BTreeSet<&str>> {
         let mut reads: Vec<&str> = n.switch.iter().map(|c| c.on.as_str()).collect();
         for need in &n.needs {
             match need {
-                Need::Node { node } => reads.push(node),
+                Need::Node { node } | Need::Settled { node, .. } => reads.push(node),
                 Need::Repeat { repeat } | Need::Exhausted { repeat } => {
                     reads.extend(body(repeat).iter().map(String::as_str))
                 }
@@ -1353,7 +1512,7 @@ struct Core<'a> {
     seq: Option<u64>,
     value: Option<String>,
     /// The digests a receipt for this node must record.
-    consumed: BTreeMap<&'a str, Rc<str>>,
+    consumed: BTreeMap<Cow<'a, str>, Rc<str>>,
     /// The observation receipts with `fresh_for` at or upstream of this node: where the clock
     /// can make it stale.
     observed: BTreeSet<Key<'a>>,
@@ -1389,7 +1548,7 @@ impl Core<'_> {
     }
 
     fn inputs(&self) -> BTreeMap<String, String> {
-        self.consumed.iter().map(|(k, v)| ((*k).to_string(), (**v).to_string())).collect()
+        self.consumed.iter().map(|(k, v)| (k.to_string(), (**v).to_string())).collect()
     }
 }
 
@@ -1643,7 +1802,7 @@ impl<'f, 'a> Eval<'f, 'a> {
                             out.observed.extend(e.observed.iter().copied());
                         }
                         let judged = self.body_digest(r, j);
-                        out.consumed.insert(r.as_str(), judged);
+                        out.consumed.insert(Cow::Borrowed(r.as_str()), judged);
                     }
                     Loop::Running(_) => push(&mut out, Reason::RepeatRunning { repeat: r.clone() }),
                     Loop::Exhausted(_) => kill(&mut out, Reason::RepeatExhausted { repeat: r.clone() }),
@@ -1655,6 +1814,94 @@ impl<'f, 'a> Eval<'f, 'a> {
                     Loop::Done(_) => kill(&mut out, Reason::RepeatFinished { repeat: r.clone() }),
                     Loop::Unreachable => kill(&mut out, Reason::RepeatUnreachable { repeat: r.clone() }),
                 },
+                Need::Settled { node: m, min, quorum_bps, require_succeeded } => {
+                    let target_iter = match (mine, fold.member.get(m.as_str()).copied()) {
+                        (Some(r1), Some(r2)) if r1 == r2 => i,
+                        _ => 0,
+                    };
+                    let map_key = (m.as_str(), target_iter);
+                    let map_eval = match self.dep(m, mine, i) {
+                        Dep::Eval(e) => Some(e),
+                        Dep::Waits(reason) => {
+                            push(&mut out, reason);
+                            None
+                        }
+                        Dep::Dead(reason) => {
+                            kill(&mut out, reason);
+                            None
+                        }
+                    };
+                    if let Some(me) = map_eval {
+                        if me.dead {
+                            kill(&mut out, Reason::Unreachable { node: m.clone() });
+                        } else if let Some(st) = fold.map_settled.get(&map_key)
+                            && st.expanded
+                        {
+                            let total = st.total;
+                            let mut matching: Vec<(&String, &String, &String, u64)> = st
+                                .settled
+                                .iter()
+                                .filter(|(_, (status, _, _))| !*require_succeeded || status == "succeeded")
+                                .map(|(k, (status, dig, seq))| (k, status, dig, *seq))
+                                .collect();
+                            // Sort by deterministic log settlement order so the first `req` items
+                            // form a stable prefix that never goes stale as later items settle (P1 #10).
+                            matching.sort_by(|a, b| a.3.cmp(&b.3).then_with(|| a.0.cmp(b.0)));
+                            let count = matching.len();
+                            let min_req = min.map(|v| v as usize);
+                            let quorum_req = quorum_bps
+                                .map(|bps| if total == 0 { 1 } else { (total * bps as usize).div_ceil(10_000).max(1) });
+                            let req = match (min_req, quorum_req) {
+                                (Some(a), Some(b)) => a.max(b),
+                                (Some(a), None) => a,
+                                (None, Some(b)) => b,
+                                (None, None) => 1,
+                            };
+                            let remaining_unsettled = total.saturating_sub(st.settled.len());
+                            let map_done_or_failed = st.map_terminal || st.map_failed || me.satisfies;
+                            if total > 0 && count >= req {
+                                let prefix: Vec<Value> = matching
+                                    .into_iter()
+                                    .take(req)
+                                    .map(|(k, status, out_dig, _)| serde_json::json!([k, status, out_dig]))
+                                    .collect();
+                                let dig = digest(&serde_json::json!({
+                                    "map_epoch": st.epoch,
+                                    "items": prefix,
+                                }));
+                                out.consumed.insert(Cow::Owned(format!("settled:{m}")), Rc::from(dig));
+                            } else if total == 0
+                                || st.map_failed
+                                || (map_done_or_failed && count < req)
+                                || count.saturating_add(remaining_unsettled) < req
+                            {
+                                let max_reachable = if total == 0 || map_done_or_failed {
+                                    count
+                                } else {
+                                    count.saturating_add(remaining_unsettled)
+                                };
+                                kill(
+                                    &mut out,
+                                    Reason::SettledUnreachable {
+                                        node: m.clone(),
+                                        required: req as u32,
+                                        max_reachable: max_reachable as u32,
+                                    },
+                                );
+                            } else {
+                                push(&mut out, Reason::Needs { node: m.clone() });
+                            }
+                        } else if me.satisfies {
+                            let req = min.unwrap_or(1);
+                            kill(
+                                &mut out,
+                                Reason::SettledUnreachable { node: m.clone(), required: req, max_reachable: 0 },
+                            );
+                        } else {
+                            push(&mut out, Reason::Needs { node: m.clone() });
+                        }
+                    }
+                }
             }
         }
         // A switch on a node it also needs reads it once: the need recorded why not, if not.
@@ -1686,7 +1933,7 @@ impl<'f, 'a> Eval<'f, 'a> {
             return out;
         }
         for (input, d) in &out.consumed {
-            if r.inputs.get(*input).map(String::as_str) != Some(&**d) {
+            if r.inputs.get(input.as_ref()).map(String::as_str) != Some(&**d) {
                 out.reasons.push(Reason::InputChanged { input: input.to_string() });
             }
         }
@@ -1717,7 +1964,7 @@ impl<'f, 'a> Eval<'f, 'a> {
                 } else if !e.satisfies {
                     out.reasons.push(Reason::Needs { node: m.to_string() });
                 } else if let Some(d) = &e.digest {
-                    out.consumed.insert(m, d.clone());
+                    out.consumed.insert(Cow::Borrowed(m), d.clone());
                 }
                 Some(e)
             }
@@ -1733,8 +1980,9 @@ impl<'f, 'a> Eval<'f, 'a> {
     }
 }
 
-fn same_inputs(inputs: &BTreeMap<String, String>, consumed: &BTreeMap<&str, Rc<str>>) -> bool {
-    inputs.len() == consumed.len() && consumed.iter().all(|(k, d)| inputs.get(*k).map(String::as_str) == Some(&**d))
+fn same_inputs(inputs: &BTreeMap<String, String>, consumed: &BTreeMap<Cow<'_, str>, Rc<str>>) -> bool {
+    inputs.len() == consumed.len()
+        && consumed.iter().all(|(k, d)| inputs.get(k.as_ref()).map(String::as_str) == Some(&**d))
 }
 
 /// Records why a node is not ready, once: a node may wait on one repeat for several reasons (two

@@ -1553,6 +1553,8 @@ fn direct_sessions_and_peer_credentials_are_verified() {
         pending_permissions: vec![],
         parent_id: None,
         pid: None,
+        model: None,
+        tier: None,
     });
     direct.register(DirectSession {
         id: "direct-closed".to_string(),
@@ -1563,6 +1565,8 @@ fn direct_sessions_and_peer_credentials_are_verified() {
         pending_permissions: vec![],
         parent_id: None,
         pid: None,
+        model: None,
+        tier: None,
     });
 
     let registry = SurfaceRegistry::new(None, None, Some(direct));
@@ -1637,6 +1641,8 @@ fn direct_sessions_and_peer_credentials_are_verified() {
         pending_permissions: vec![],
         parent_id: None,
         pid: None,
+        model: None,
+        tier: None,
     };
     let dbg_str = format!("{sample:?}");
     assert!(dbg_str.contains("<redacted>"));
@@ -1716,6 +1722,8 @@ fn host_adapters_attest_real_worker_pgid_across_paseo_direct_and_t3() {
         harness: Some(Harness::Codex),
         parent_id: None,
         pid: Some(4200),
+        model: None,
+        tier: None,
         pending_permissions: vec![],
     });
     direct.register(DirectSession {
@@ -1726,6 +1734,8 @@ fn host_adapters_attest_real_worker_pgid_across_paseo_direct_and_t3() {
         harness: Some(Harness::ClaudeCode),
         parent_id: Some("direct-w1".into()),
         pid: Some(4201),
+        model: None,
+        tier: None,
         pending_permissions: vec![],
     });
     // Also a Direct session with NO pid, authenticated via PeerCredentials { pid: 4300 }
@@ -1737,6 +1747,8 @@ fn host_adapters_attest_real_worker_pgid_across_paseo_direct_and_t3() {
         harness: Some(Harness::Codex),
         parent_id: None,
         pid: None,
+        model: None,
+        tier: None,
         pending_permissions: vec![],
     });
 

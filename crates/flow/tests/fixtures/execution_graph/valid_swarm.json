@@ -1,0 +1,66 @@
+{
+  "schema": "execution-graph@1",
+  "intent": {
+    "initiative_id": "BRO-4284",
+    "objective": "Ship modular storage and API endpoints in parallel",
+    "base_sha": "23099f51bd413505f880c6252606bbfc4f657c1b",
+    "regime": "swarm",
+    "budget_usd_cap": 12.0,
+    "max_parallel": 4
+  },
+  "contracts": [
+    {
+      "id": "c_types",
+      "kind": "types",
+      "paths": ["src/contracts/types.rs"],
+      "oracle": "cargo check"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "t_storage",
+      "kind": "implement",
+      "tier": "T1",
+      "posture": "execute",
+      "write_set": ["src/storage/**"],
+      "read_set": ["src/contracts/types.rs"],
+      "depends_on": [{ "ref": "c_types", "kind": "contract" }],
+      "contract_refs": ["c_types"],
+      "oracle": "cargo test storage",
+      "reversibility_class": "reversible"
+    },
+    {
+      "id": "t_api",
+      "kind": "implement",
+      "tier": "T1",
+      "posture": "execute",
+      "write_set": ["src/api/**"],
+      "read_set": ["src/contracts/types.rs"],
+      "depends_on": [{ "ref": "c_types", "kind": "contract" }],
+      "contract_refs": ["c_types"],
+      "oracle": "cargo test api",
+      "reversibility_class": "reversible"
+    }
+  ],
+  "verification_gates": [
+    {
+      "id": "vg_impl",
+      "applies_to": "implement",
+      "stage0_oracle": "cargo test",
+      "stage1_cross_review": {
+        "required": true,
+        "routing": "different_from(item.producer)",
+        "min_tier": "T3",
+        "min_score": 7
+      }
+    }
+  ],
+  "merge_units": [
+    {
+      "id": "mu_main",
+      "strategy": "single_pr",
+      "members": ["t_storage", "t_api"],
+      "integrator_owns": ["Cargo.lock", "src/lib.rs"]
+    }
+  ]
+}

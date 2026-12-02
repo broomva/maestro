@@ -251,6 +251,34 @@ pub enum Refusal {
     /// A child subflow instance was fenced off by its parent's owner, epoch, or supersession state.
     #[error("Child instance {child} is fenced ({code}): {detail}.")]
     ChildFenced { child: String, code: &'static str, detail: String },
+    /// A dynamic subflow (`uses: dynamic(<compile_node>)`) has no matching `GraphAuthorized` receipt
+    /// for its compiled `(ir_hash, base_sha)` (IR v11 P3).
+    #[error("Dynamic graph for node {node} is not authorized: {detail}.")]
+    GraphNotAuthorized { node: String, detail: String },
+    /// Authorizing a compiled graph with `requires_owner_approval: true` requires explicit owner approval.
+    #[error("Compiled graph on node {node} requires explicit owner approval ({detail}).")]
+    OwnerApprovalRequired { node: String, detail: String },
+    /// Performer intelligence tier is below `routing.tier: at_least(T)` (IR v11 P2).
+    #[error("Node {node} requires at least tier {required}, got {actual}.")]
+    TierFloorViolated { node: String, required: String, actual: String },
+    /// Map claim blocked by `stagger_secs` spacing between sibling spawns (IR v11 P1).
+    #[error("Map node {node} is waiting for stagger interval ({retry_after_secs}s remaining).")]
+    StaggerWaiting { node: String, retry_after_secs: u64 },
+    /// `Class::Compile` rejected an invalid `ExecutionGraph@1` (IR v11 P3).
+    #[error("Compile node {node} rejected ExecutionGraph ({code}): {detail}.")]
+    CompileFailed { node: String, code: &'static str, detail: String },
+    /// Completed node touched paths outside its lowered `write_scope` or exceeded `max_deleted_files` (IR v11 P3).
+    #[error("Node {node} violated its declared write scope: {detail}.")]
+    WriteScopeViolated { node: String, detail: String },
+    /// Live repository HEAD or flow `base_sha` drifted from the compiled graph's `base_sha` (IR v11 P3).
+    #[error("Compiled graph on node {node} drifted from base_sha (compiled {compiled}, actual {actual}).")]
+    BaseShaDrift { node: String, compiled: String, actual: String },
+    /// Synthetic cross-review node did not meet its `min_review_score` or `verdict == "APPROVE"` (IR v11 P3).
+    #[error("Review node {node} did not meet its review gate: {detail}.")]
+    ReviewGateFailed { node: String, detail: String },
+    /// No unacknowledged dead-lettered item matched `(node, item_key)` in the active epoch (IR v11 P1).
+    #[error("No unacknowledged dead-letter exists for map node {node} item {item_key}.")]
+    DeadLetterNotFound { node: String, item_key: String },
 }
 
 impl Refusal {
@@ -300,6 +328,15 @@ impl Refusal {
             Refusal::ProposalChanged { .. } => "proposal_changed",
             Refusal::ProposalsExhausted { .. } => "proposals_exhausted",
             Refusal::ChildFenced { code, .. } => code,
+            Refusal::GraphNotAuthorized { .. } => "graph_not_authorized",
+            Refusal::OwnerApprovalRequired { .. } => "owner_approval_required",
+            Refusal::TierFloorViolated { .. } => "tier_floor_violated",
+            Refusal::StaggerWaiting { .. } => "stagger_waiting",
+            Refusal::CompileFailed { code, .. } => code,
+            Refusal::WriteScopeViolated { .. } => "write_scope_violated",
+            Refusal::BaseShaDrift { .. } => "base_sha_drift",
+            Refusal::ReviewGateFailed { .. } => "review_gate_failed",
+            Refusal::DeadLetterNotFound { .. } => "dead_letter_not_found",
         }
     }
 }

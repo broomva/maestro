@@ -532,6 +532,9 @@ pub enum SessionUpdate {
     Ended { session: SessionRef },
 }
 
+/// Maximum attested parent-child delegation depth for a performer session (IR v11 P2).
+pub const MAX_PERFORMER_LINEAGE: usize = 3;
+
 /// A session that a surface registry has verified as live and matching its folder and credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedSession {
@@ -563,6 +566,18 @@ pub struct VerifiedSession {
     /// containing the worker and all descendants (`setsid`/`setpgid` cannot escape a cgroup).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worker_cgroup: Option<String>,
+    /// Host-attested normalized provider / account identifier (IR v11 P2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    /// Host-attested model identifier (IR v11 P2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    /// Host-attested intelligence tier (`T0`..`T3`, IR v11 P2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tier: Option<String>,
+    /// Host-attested delegation chain from root owner down to this session's parent (`len <= 3`, IR v11 P2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lineage: Vec<String>,
 }
 
 /// What a flow event records of the writer (BRO-3846): how its identity was established, and facts
@@ -628,7 +643,109 @@ impl VerifiedSession {
             audit: None,
             worker_pgid: None,
             worker_cgroup: None,
+            provider: None,
+            model: None,
+            tier: None,
+            lineage: Vec::new(),
         }
+    }
+
+    pub fn with_provider(mut self, provider: impl Into<String>) -> Self {
+        self.provider = Some(provider.into());
+        self
+    }
+}
+
+/// Derives a canonical attested capability tier (`T0`..`T3`) from host-attested model,
+/// provider, and harness metadata (IR v11 P2). Returns `None` when none of the attested fields
+/// map to a known capability tier (fail-closed).
+pub fn infer_tier(model: Option<&str>, provider: Option<&str>, harness: Option<&Harness>) -> Option<&'static str> {
+    if let Some(m) = model.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if m == "deterministic" || m == "script" || m == "local" {
+            return Some("T0");
+        }
+        let is_mini =
+            m == "mini" || m.contains("-mini") || m.contains("_mini") || m.ends_with(" mini") || m.starts_with("mini-");
+        let is_nano = m == "nano" || m.contains("-nano") || m.contains("_nano");
+        if m.contains("haiku") || is_mini || is_nano || m.contains("flash-lite") {
+            return Some("T1");
+        }
+        if m.contains("opus")
+            || m.contains("o1")
+            || m.contains("o3")
+            || m.contains("gpt-5.4")
+            || m.contains("gpt-6")
+            || m.contains("codex-max")
+            || m.contains("gemini-4")
+            || m.contains("gemini-3.1-pro")
+            || m.contains("gemini-2.5-pro")
+            || m.contains("grok-4")
+        {
+            return Some("T3");
+        }
+        if m.contains("sonnet")
+            || m.contains("gpt-5")
+            || m.contains("gpt-4")
+            || m.contains("codex")
+            || m.contains("gemini")
+            || m.contains("grok")
+            || m.contains("claude")
+        {
+            return Some("T2");
+        }
+    }
+    if let Some(h) = harness {
+        match h {
+            Harness::ClaudeCode | Harness::Codex | Harness::Gemini | Harness::Agy => return Some("T2"),
+            Harness::Other(other) => {
+                let lower = other.trim().to_ascii_lowercase();
+                if matches!(lower.as_str(), "grok" | "xai" | "claude" | "openai" | "anthropic" | "google") {
+                    return Some("T2");
+                }
+            }
+        }
+    }
+    if let Some(p) = provider.map(|s| s.trim().to_ascii_lowercase())
+        && matches!(
+            p.as_str(),
+            "claude" | "claude-code" | "anthropic" | "codex" | "openai" | "gemini" | "google" | "grok" | "xai" | "agy"
+        )
+    {
+        return Some("T2");
+    }
+    None
+}
+
+impl VerifiedSession {
+    pub fn provider(&self) -> Option<&str> {
+        self.provider.as_deref()
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    pub fn with_tier(mut self, tier: impl Into<String>) -> Self {
+        self.tier = Some(tier.into());
+        self
+    }
+
+    pub fn tier(&self) -> Option<&str> {
+        self.tier.as_deref()
+    }
+
+    pub fn with_lineage(mut self, lineage: Vec<String>) -> Self {
+        self.lineage = lineage;
+        self
+    }
+
+    pub fn lineage(&self) -> &[String] {
+        &self.lineage
     }
 
     pub fn with_audit(mut self, audit: Audit) -> Self {

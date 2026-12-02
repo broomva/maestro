@@ -52,7 +52,12 @@ fn every_tool_is_a_read_or_an_agent_request() {
     // seventh and eighth, the proposals to adopt or retire an instance (BRO-3635, ADR decision 7):
     // agent writes that file an ask and apply only the owner's answer, pinned by
     // `a_flow_proposal_writes_its_instance_and_one_ask_and_takes_no_answer` below.
-    let proposals = ["maestro_flow_propose_adoption", "maestro_flow_propose_retirement"];
+    let proposals = [
+        "maestro_flow_propose_adoption",
+        "maestro_flow_propose_retirement",
+        "maestro_flow_authorize_graph",
+        "maestro_flow_ack_dead_letter",
+    ];
     for name in writes.into_iter().chain(["maestro_flow_heartbeat", "maestro_flow_ask"]).chain(proposals) {
         let spec = TOOLS.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("no tool {name}"));
         assert_eq!(
@@ -65,7 +70,7 @@ fn every_tool_is_a_read_or_an_agent_request() {
         let spec = TOOLS.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("no tool {name}"));
         assert_eq!((spec.authority, spec.request, spec.scope), (Authority::Read, None, "read"), "{name}");
     }
-    assert_eq!(TOOLS.iter().filter(|t| t.authority == Authority::AgentWrite).count(), 8);
+    assert_eq!(TOOLS.iter().filter(|t| t.authority == Authority::AgentWrite).count(), 10);
 }
 
 /// The flow ledger's scope: its root `.broomva/flows` or a path below it, never a sibling
@@ -253,6 +258,12 @@ fn a_held_request_changes_nothing_but_the_journal() {
             "maestro_flow_propose_adoption" | "maestro_flow_propose_retirement" => json!({
                 "session": session, "instance": "fi_x", "ledger": "demo-arc.yaml", "ask": { "class": "decision" },
             }),
+            "maestro_flow_authorize_graph" => json!({
+                "session": session, "instance": "fi_x", "node_id": "c", "ir_hash": "h", "base_sha": "abc",
+            }),
+            "maestro_flow_ack_dead_letter" => json!({
+                "session": session, "instance": "fi_x", "node_id": "m", "item_key": "k1",
+            }),
             _ => json!({ "session": session, "claim_token": "fi_x.00" }),
         };
         let v = call(&store, spec.name, args).unwrap_or_else(|e| panic!("{}: {}", spec.name, e.message));
@@ -293,6 +304,8 @@ fn a_flow_write_changes_only_its_instance_and_the_flow_ledger() {
         pending_permissions: vec![],
         parent_id: None,
         pid: None,
+        model: None,
+        tier: None,
     });
     let hosts = maestro_hosts::SurfaceRegistry::new(None, None, Some(direct));
     let call = |tool: &str, mut args: serde_json::Value| {
@@ -397,6 +410,8 @@ fn the_flow_ask_writes_its_instance_and_one_ask_through_the_writer_of_record() {
         pending_permissions: vec![],
         parent_id: None,
         pid: None,
+        model: None,
+        tier: None,
     });
     let hosts = maestro_hosts::SurfaceRegistry::new(None, None, Some(direct));
     let call = |tool: &str, mut args: serde_json::Value| {
@@ -501,6 +516,8 @@ fn a_flow_proposal_writes_its_instance_and_one_ask_and_takes_no_answer() {
             pending_permissions: vec![],
             parent_id: None,
             pid: None,
+            model: None,
+            tier: None,
         });
     }
     let hosts = maestro_hosts::SurfaceRegistry::new(None, None, Some(direct));

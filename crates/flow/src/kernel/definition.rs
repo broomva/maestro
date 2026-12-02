@@ -50,6 +50,7 @@ pub(crate) enum ClassDef {
     Human,
     Subflow,
     Map,
+    Compile,
 }
 
 impl ClassDef {
@@ -63,8 +64,28 @@ impl ClassDef {
             ClassDef::Human => "human",
             ClassDef::Subflow => "subflow",
             ClassDef::Map => "map",
+            ClassDef::Compile => "compile",
         }
     }
+}
+
+/// One entry in a node's `needs:` list: either a plain id (`plan`) or an IR v11 streaming
+/// settlement need (`{ settled: fanout, min: 1, require_succeeded: true }`).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum NeedDef {
+    Simple(String),
+    Settled(SettledNeedDef),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SettledNeedDef {
+    pub settled: String,
+    pub min: Option<u32>,
+    pub quorum: Option<f64>,
+    #[serde(default)]
+    pub require_succeeded: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,7 +93,7 @@ impl ClassDef {
 pub(crate) struct NodeDef {
     pub class: ClassDef,
     #[serde(default)]
-    pub needs: Vec<String>,
+    pub needs: Vec<NeedDef>,
     pub switch: Option<SwitchDef>,
     pub retry: Option<RetryDef>,
     pub cancel: Option<CancelDef>,
@@ -95,11 +116,11 @@ pub(crate) struct NodeDef {
     pub ask: Option<String>,
     pub required_body_fields: Option<Vec<String>>,
     pub wait: Option<WaitDef>,
-    /// A subflow (`uses: lane@1`): valid on `subflow` and `map` nodes (IR v10).
+    /// A subflow (`uses: lane@1` or `uses: dynamic(<compile_node>)`): valid on `subflow` and `map`.
     pub uses: Option<serde_yaml::Value>,
     /// Input parameter bindings for `subflow` / `map` (`with: { repo: "{{params.repo}}" }`).
     pub with: Option<BTreeMap<String, String>>,
-    /// `map` fields (IR v10).
+    /// `map` fields (IR v10 + v11).
     pub over: Option<String>,
     pub item_key: Option<String>,
     pub max_items: Option<u32>,
@@ -109,6 +130,11 @@ pub(crate) struct NodeDef {
     pub provider_pool: Option<Vec<String>>,
     pub on_item_failure: Option<super::ir::OnItemFailure>,
     pub item_retry: Option<ItemRetryDef>,
+    pub emit: Option<super::ir::EmitMode>,
+    pub stagger_secs: Option<u64>,
+    /// `compile` fields (IR v11 P3).
+    pub from: Option<String>,
+    pub policy: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,6 +173,10 @@ impl NodeDef {
             ("provider_pool", self.provider_pool.is_some()),
             ("on_item_failure", self.on_item_failure.is_some()),
             ("item_retry", self.item_retry.is_some()),
+            ("emit", self.emit.is_some()),
+            ("stagger_secs", self.stagger_secs.is_some()),
+            ("from", self.from.is_some()),
+            ("policy", self.policy.is_some()),
         ];
         set.into_iter().filter(|(_, on)| *on).map(|(name, _)| name).collect()
     }

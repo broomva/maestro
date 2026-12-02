@@ -1,0 +1,32 @@
+{
+  "schema": "execution-graph@1",
+  "intent": {
+    "initiative_id": "BRO-APPROVAL",
+    "objective": "Valid graph requiring explicit owner approval (irreversible + governance + high budget)",
+    "base_sha": "23099f51bd413505f880c6252606bbfc4f657c1b",
+    "budget_usd_cap": 100.0
+  },
+  "contracts": [],
+  "tasks": [
+    {
+      "id": "t_gov",
+      "kind": "implement",
+      "tier": "T2",
+      "write_set": [".control/policy.yaml"],
+      "oracle": "make control-audit",
+      "reversibility_class": "irreversible"
+    }
+  ],
+  "verification_gates": [
+    {
+      "id": "vg_impl",
+      "applies_to": "implement",
+      "stage1_cross_review": {
+        "required": true,
+        "routing": "different_from(item.producer)",
+        "min_tier": "T3"
+      }
+    }
+  ],
+  "merge_units": []
+}

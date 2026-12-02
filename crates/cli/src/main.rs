@@ -490,12 +490,54 @@ enum FlowCommand {
     },
     /// Convert mixed `$blob_ref` flow logs back to legacy v10 inline JSON (Spec §D1 rollback tool).
     InlineBlobs {
-        /// Limit to one flow instance id (omit for all live instances).
+        /// Flow instance id to inline (omit to inline all live instances).
         #[arg(long)]
         instance: Option<String>,
-        /// Verify every blob and v10 line bound without modifying any files.
+        /// Verify every blob and serialized line bound without modifying any files.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Validate and lower an `ExecutionGraph@1` JSON/YAML document using the single authoritative
+    /// Rust compiler (`maestro_flow::kernel::execution_graph`, Spec §D2 / Wave 1 P3).
+    CompileGraph {
+        /// Path to the `ExecutionGraph@1` JSON or YAML file.
+        path: PathBuf,
+        /// Optional path to a `CompilePolicy` JSON or YAML file.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+    },
+    /// Authorize a compiled `ExecutionGraph@1` (`SubflowCompiled` -> `GraphAuthorized`).
+    AuthorizeGraph {
+        #[command(flatten)]
+        session: FlowSessionArg,
+        /// Flow instance id.
+        instance: String,
+        /// `Class::Compile` node id.
+        node_id: String,
+        /// Expected `ir_hash` recorded on `SubflowCompiled`.
+        #[arg(long)]
+        ir_hash: String,
+        /// Expected `base_sha` recorded on `SubflowCompiled`.
+        #[arg(long)]
+        base_sha: String,
+        /// Optional `Class::Human` approval gate node id.
+        #[arg(long)]
+        approval_node: Option<String>,
+    },
+    /// Acknowledge a dead-lettered map item so its stop-gate hold clears.
+    AckDeadLetter {
+        #[command(flatten)]
+        session: FlowSessionArg,
+        /// Flow instance id.
+        instance: String,
+        /// `Class::Map` node id.
+        node_id: String,
+        /// Dead-lettered `item_key`.
+        #[arg(long)]
+        item_key: String,
+        /// Optional acknowledgment reason.
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
 
@@ -738,6 +780,9 @@ fn main() -> std::process::ExitCode {
         Command::Flow { command: FlowCommand::InlineBlobs { instance, dry_run } } => {
             return exit(repack_flows(&cli, true, *dry_run, instance.as_deref()));
         }
+        Command::Flow { command: FlowCommand::CompileGraph { path, policy } } => {
+            return exit(compile_graph_cmd(cli.json, path, policy.as_deref()));
+        }
         Command::Flow {
             command: FlowCommand::StopGate { harness, session, cannot_block, alert_ledger, check_install, settings },
         } => {
@@ -945,6 +990,28 @@ fn flow(store: &Store, command: &FlowCommand) -> Result<()> {
             let args = json!({ "session": session.session, "instance": instance, "ledger": ledger, "ask": body, "again": again });
             (tool, args)
         }
+        FlowCommand::AuthorizeGraph { session, instance, node_id, ir_hash, base_sha, approval_node } => {
+            let args = json!({
+                "session": session.session,
+                "instance": instance,
+                "node_id": node_id,
+                "ir_hash": ir_hash,
+                "base_sha": base_sha,
+                "approval_node": approval_node,
+            });
+            (f::AUTHORIZE_GRAPH, args)
+        }
+        FlowCommand::AckDeadLetter { session, instance, node_id, item_key, reason } => {
+            let args = json!({
+                "session": session.session,
+                "instance": instance,
+                "node_id": node_id,
+                "item_key": item_key,
+                "reason": reason,
+            });
+            (f::ACK_DEAD_LETTER, args)
+        }
+        FlowCommand::CompileGraph { .. } => unreachable!("handled in main"),
     };
     let v = call(store, tool, args)?;
     println!("{}", serde_json::to_string_pretty(&v)?);
@@ -1583,6 +1650,40 @@ fn repack_flows(cli: &Cli, inline_blobs: bool, dry_run: bool, instance: Option<&
         println!(
             "repack (dry_run={}): scanned {} instance(s), repacked {}, inlined {} blob(s)",
             report.dry_run, report.instances_scanned, report.instances_repacked, report.blobs_inlined
+        );
+    }
+    Ok(())
+}
+
+fn compile_graph_cmd(json_out: bool, path: &std::path::Path, policy_path: Option<&std::path::Path>) -> Result<()> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read execution graph at {}", path.display()))?;
+    let raw_val = maestro_flow::kernel::execution_graph::parse_execution_graph_value(&raw)
+        .map_err(|e| anyhow::anyhow!("[{}] {e}", e.code()))?;
+    let policy = match policy_path {
+        Some(p) => {
+            let p_raw = std::fs::read_to_string(p)
+                .with_context(|| format!("failed to read compile policy at {}", p.display()))?;
+            maestro_flow::kernel::execution_graph::parse_compile_policy(&p_raw)
+                .map_err(|e| anyhow::anyhow!("[{}] {e}", e.code()))?
+        }
+        None => maestro_flow::kernel::execution_graph::CompilePolicy::default(),
+    };
+    let compiled = maestro_flow::kernel::execution_graph::compile_execution_graph_value(&raw_val, &policy)
+        .map_err(|e| anyhow::anyhow!("[{}] {e}", e.code()))?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&maestro_flow::kernel::execution_graph::compiled_summary_json(&compiled))?
+        );
+    } else {
+        println!(
+            "compiled ExecutionGraph@1: ir_hash={} source_digest={} base_sha={} requires_owner_approval={} spawn_count={}",
+            compiled.ir_hash,
+            compiled.source_digest,
+            compiled.base_sha,
+            compiled.requires_owner_approval,
+            compiled.estimated_spawn_count
         );
     }
     Ok(())

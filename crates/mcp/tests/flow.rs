@@ -63,6 +63,8 @@ fn fx_with(children: &[(&str, Harness, &str)]) -> Fx {
             pending_permissions: vec![],
             parent_id: None,
             pid: None,
+            model: None,
+            tier: None,
         });
     }
     for (id, harness, parent) in children {
@@ -75,6 +77,8 @@ fn fx_with(children: &[(&str, Harness, &str)]) -> Fx {
             pending_permissions: vec![],
             parent_id: Some(parent.to_string()),
             pid: None,
+            model: None,
+            tier: None,
         });
     }
     let store = Store::new(Paths::under(&root), TreeSource::WorkingTree);

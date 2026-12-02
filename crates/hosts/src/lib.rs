@@ -505,6 +505,12 @@ pub struct DirectSession {
     /// real OS process group ID (`worker_pgid`) for IR v10 quiescence verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// Optional host-attested model name for tier inference (IR v11 P2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional explicit host-attested capability tier (`T0`..`T3`) overriding inference (IR v11 P2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_permissions: Vec<PermissionPrompt>,
 }
@@ -519,6 +525,8 @@ impl fmt::Debug for DirectSession {
             .field("harness", &self.harness)
             .field("parent_id", &self.parent_id)
             .field("pid", &self.pid)
+            .field("model", &self.model)
+            .field("tier", &self.tier)
             .field("pending_permissions", &self.pending_permissions)
             .finish()
     }
@@ -642,16 +650,65 @@ impl DirectRegistry {
         if session.liveness == SessionLiveness::Closed {
             return Err(unverified(format!("direct session {} is closed", short_id(id))));
         }
-        if session.parent_id.as_deref() != Some(owner.session().id.as_str()) {
+        // Wave 1 P2: Walk parent links up to MAX_PERFORMER_LINEAGE (3) hops; refuse depth > 3 or cycles.
+        let mut lineage = Vec::new();
+        let mut cur_parent = session.parent_id.clone();
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(session.id.clone());
+        let mut linked_to_owner = false;
+        while let Some(pid) = cur_parent.take() {
+            if lineage.len() >= maestro_core::session::MAX_PERFORMER_LINEAGE {
+                return Err(unverified(format!(
+                    "direct session {} exceeds max attested lineage depth ({})",
+                    short_id(id),
+                    maestro_core::session::MAX_PERFORMER_LINEAGE
+                )));
+            }
+            if !seen.insert(pid.clone()) {
+                return Err(unverified(format!("direct session {} has cyclic parent lineage", short_id(id))));
+            }
+            lineage.push(pid.clone());
+            if pid == owner.session().id {
+                linked_to_owner = true;
+                break;
+            }
+            let Some(parent_session) = self.lookup(&pid)? else {
+                break;
+            };
+            if parent_session.liveness == SessionLiveness::Closed {
+                return Err(unverified(format!(
+                    "direct session {} has closed intermediate ancestor {}",
+                    short_id(id),
+                    short_id(&pid)
+                )));
+            }
+            cur_parent = parent_session.parent_id;
+        }
+        if !linked_to_owner {
             return Err(unverified(format!("direct session {} is not a child of the owner", short_id(id))));
         }
+        let provider = session.harness.as_ref().map(|h| h.as_str().to_string());
+        let tier = session.tier.clone().filter(|t| matches!(t.as_str(), "T0" | "T1" | "T2" | "T3")).or_else(|| {
+            maestro_core::session::infer_tier(session.model.as_deref(), provider.as_deref(), session.harness.as_ref())
+                .map(str::to_string)
+        });
         let mut verified = VerifiedSession::new(
             SessionRef { surface: Surface::Direct, environment: None, id: session.id },
             session.cwd,
             session.harness,
             session.parent_id,
             Vec::new(),
-        );
+        )
+        .with_lineage(lineage);
+        if let Some(p) = provider {
+            verified = verified.with_provider(p);
+        }
+        if let Some(m) = session.model {
+            verified = verified.with_model(m);
+        }
+        if let Some(t) = tier {
+            verified = verified.with_tier(t);
+        }
         if let Some(pgid) = session.pid.and_then(|pid| attribution::attest_worker_pgid(reader, pid)) {
             verified = verified.with_worker_pgid(pgid);
         }
@@ -724,6 +781,11 @@ impl DirectRegistry {
         }
         let incarnation = format!("direct:{}:{}", session.cwd, hex_sha256(session.token.as_bytes()));
         let owner_marker = format!("direct-owner:{}", hex_sha256(session.token.as_bytes()));
+        let provider = session.harness.as_ref().map(|h| h.as_str().to_string());
+        let tier = session.tier.clone().filter(|t| matches!(t.as_str(), "T0" | "T1" | "T2" | "T3")).or_else(|| {
+            maestro_core::session::infer_tier(session.model.as_deref(), provider.as_deref(), session.harness.as_ref())
+                .map(str::to_string)
+        });
         let mut verified = VerifiedSession::new(
             SessionRef { surface: Surface::Direct, environment: None, id: session.id },
             session.cwd,
@@ -733,6 +795,15 @@ impl DirectRegistry {
         )
         .with_incarnation(incarnation)
         .with_owner_marker(owner_marker);
+        if let Some(p) = provider {
+            verified = verified.with_provider(p);
+        }
+        if let Some(m) = session.model {
+            verified = verified.with_model(m);
+        }
+        if let Some(t) = tier {
+            verified = verified.with_tier(t);
+        }
         if let Some(pgid) = session.pid.and_then(|pid| attribution::attest_worker_pgid(reader, pid)) {
             verified = verified.with_worker_pgid(pgid);
         }

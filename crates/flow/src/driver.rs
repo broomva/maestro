@@ -86,7 +86,7 @@ fn waits_on<'a>(ir: &'a Ir, id: &str, node: &'a Node) -> Vec<&'a str> {
     let mut on = Vec::new();
     for need in &node.needs {
         match need {
-            Need::Node { node } => on.push(node.as_str()),
+            Need::Node { node } | Need::Settled { node, .. } => on.push(node.as_str()),
             Need::Repeat { repeat } | Need::Exhausted { repeat } => on.extend(body(repeat)),
         }
     }
@@ -161,6 +161,7 @@ fn node_section(out: &mut String, ir: &Ir, id: &str, node: &Node) {
         .iter()
         .map(|need| match need {
             Need::Node { node } => code(node),
+            Need::Settled { node, .. } => format!("settled items of {}", code(node)),
             Need::Repeat { repeat } => format!("repeat {} to finish", code(repeat)),
             Need::Exhausted { repeat } => format!("repeat {} to run out (its on_exhausted route)", code(repeat)),
         })
@@ -215,6 +216,7 @@ fn node_section(out: &mut String, ir: &Ir, id: &str, node: &Node) {
             .map(|r| match r {
                 RouteRef::Node { node } => format!("the provider that performed {}", code(node)),
                 RouteRef::Param { name } => code(&format!("params.{name}")),
+                RouteRef::Item { node } => format!("the per-item producer of {}", code(node)),
             })
             .collect();
         let _ = writeln!(
@@ -284,6 +286,10 @@ fn node_section(out: &mut String, ir: &Ir, id: &str, node: &Node) {
                 code(uses)
             )
         }
+        Class::Compile { from, .. } => format!(
+            "claim it and complete with the `ExecutionGraph@1` payload from {} so the kernel validates and records `SubflowCompiled`; then authorize it via `GraphAuthorized` before dynamic consumers claim it.",
+            code(from)
+        ),
     };
     let _ = writeln!(out, "- Do: {todo}\n");
 }

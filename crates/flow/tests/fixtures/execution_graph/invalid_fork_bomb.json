@@ -1,0 +1,32 @@
+{
+  "schema": "execution-graph@1",
+  "intent": {
+    "initiative_id": "BRO-BOMB",
+    "objective": "Planted fork-bomb decomposition depth fixture",
+    "base_sha": "23099f51bd413505f880c6252606bbfc4f657c1b",
+    "budget_usd_cap": 5.0
+  },
+  "contracts": [],
+  "tasks": [
+    {
+      "id": "t_bomb",
+      "kind": "implement",
+      "tier": "T1",
+      "write_set": ["src/a.rs"],
+      "oracle": "true",
+      "decomposition": { "allowed": true, "max_depth": 3, "max_children": 8 }
+    }
+  ],
+  "verification_gates": [
+    {
+      "id": "vg_impl",
+      "applies_to": "implement",
+      "stage1_cross_review": {
+        "required": true,
+        "routing": "different_from(item.producer)",
+        "min_tier": "T3"
+      }
+    }
+  ],
+  "merge_units": []
+}
