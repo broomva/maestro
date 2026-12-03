@@ -391,3 +391,34 @@ fn a_work_root_inside_the_project_keeps_it_a_project() {
     assert!(std::path::Path::new(v["workspace"].as_str().unwrap()).ends_with("project"), "{v}");
     out(&mut run(&["init"]));
 }
+
+/// `maestro init` with BROOMVA_HOME set to `root` refuses and leaves `project` without .broomva.
+fn refused_with_root(m: &Machine, root: &std::path::Path, workspace: &std::path::Path) {
+    let o = maestro(&m.home, &m.project)
+        .env("BROOMVA_HOME", root)
+        .args(["--workspace", workspace.to_str().unwrap(), "init"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "init accepted a machine root: {}", String::from_utf8_lossy(&o.stdout));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is a machine root"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!m.project.join(REPO_DIR).join("asks").exists(), "a workspace folder went into the machine root");
+}
+
+#[test]
+fn init_checks_the_folder_it_writes_through_links_and_aliases() {
+    let m = machine();
+    let scratch = m.project.parent().unwrap();
+    // `link/..` is the project (the link's target's parent), not the folder beside the link.
+    std::fs::create_dir_all(m.project.join("child")).unwrap();
+    std::os::unix::fs::symlink(m.project.join("child"), scratch.join("link")).unwrap();
+    refused_with_root(&m, &m.project.join(REPO_DIR), &scratch.join("link/.."));
+    // A machine root named through a symlink to the project's .broomva before it exists.
+    std::os::unix::fs::symlink(m.project.join(REPO_DIR), scratch.join("root-link")).unwrap();
+    refused_with_root(&m, &scratch.join("root-link"), &m.project);
+    // A case alias, on a volume that folds case (macOS by default).
+    let probe = scratch.join("CaseProbe");
+    std::fs::create_dir_all(&probe).unwrap();
+    if scratch.join("caseprobe").exists() {
+        refused_with_root(&m, &m.project.join(REPO_DIR.to_uppercase()), &m.project);
+    }
+}

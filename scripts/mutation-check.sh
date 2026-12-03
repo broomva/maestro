@@ -426,7 +426,18 @@ mutate $paths '        if bounds.holds_machine_root(dir) {
             return None;'
 mutate $paths '            return Some(real.join(p.strip_prefix(base).ok()?));' '            return (base == p.as_path()).then_some(real);'
 mutate crates/cli/src/init.rs '    if bounds.is_home(root) {' '    if false {'
-mutate crates/cli/src/init.rs '    if bounds.holds_machine_root(root) {' '    if false {'
+mutate crates/cli/src/init.rs '    if bounds.holds_machine_root(root) {
+        bail!(' '    if false {
+        bail!('
+mutate crates/cli/src/init.rs '                if bounds.holds_machine_root(root) {
+                    let _ = std::fs::remove_dir(&current_dir);' '                if false {
+                    let _ = std::fs::remove_dir(&current_dir);'
+mutate $paths '        return x.dev() == y.dev() && x.ino() == y.ino();' '        return false;'
+mutate $paths '            Ok(m) if m.file_type().is_symlink() && p.canonicalize().is_err() => {' '            Ok(m) if false => {'
+mutate $paths "    let home = record.rsplit(':').nth(1)?;" "    let home = record.split(':').nth(5)?;"
+mutate $paths '        let homes: Vec<PathBuf> = [env_home, account].into_iter().flatten().collect();' '        let homes: Vec<PathBuf> = [env_home].into_iter().flatten().collect();'
+mutate $paths '            Err(e) => (None, Some(e)),' '            Err(_) => (None, None),'
+mutate crates/cli/src/init.rs '    if let Some(reason) = &bounds.lookup_error {' '    if let Some(reason) = None::<&String> {'
 mutate $cli '    paths.auto_tree = cli.tree.is_none() && paths.workspace_origin == WorkspaceOrigin::Project;' '    paths.auto_tree = paths.workspace_origin == WorkspaceOrigin::Project;'
 mutate $store '    tree.has_ref("refs/remotes/origin/main").map(|exists| !exists)' '    Ok(true)'
 mutate $tree '    let out = git_command(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;' '    let out = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;'
