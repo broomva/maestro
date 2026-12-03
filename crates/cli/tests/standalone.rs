@@ -1,0 +1,200 @@
+//! Maestro on a machine outside the Broomva workspace (BRO-4317): with no workspace variable and
+//! no `~/broomva`, it reads the project the current folder sits in (one holding the registry's
+//! workspace folder, new or legacy), says how to set one up when there is none, and `maestro init` creates the folders
+//! it reads. Where a variable or the default names the workspace, nothing changes.
+
+use maestro_store::broomva_paths::{REPO_DIR, REPO_LEGACY_DIR};
+use serde_json::Value;
+use std::path::Path;
+use std::process::Command;
+
+/// The binary in `cwd` with a clean environment: HOME is `home`, no workspace or tree variable.
+fn maestro(home: &Path, cwd: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_maestro"));
+    cmd.env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_default()).env("HOME", home).current_dir(cwd);
+    cmd
+}
+
+fn out(cmd: &mut Command) -> String {
+    let o = cmd.output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8(o.stdout).unwrap()
+}
+
+fn json(cmd: &mut Command) -> Value {
+    serde_json::from_str(&out(cmd.arg("--json"))).unwrap()
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+const ASK: &str = "asks:\n  - id: pick-db\n    title: Which database?\n    blocking: true\n";
+
+struct Machine {
+    _tmp: tempfile::TempDir,
+    home: std::path::PathBuf,
+    project: std::path::PathBuf,
+}
+
+/// An empty home and a git project with nothing of Maestro's in it.
+fn machine() -> Machine {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(project.join("src/deep")).unwrap();
+    git(&project, &["init", "-q"]);
+    Machine { _tmp: tmp, home, project }
+}
+
+#[test]
+fn a_machine_with_no_workspace_says_how_to_set_one_up() {
+    let m = machine();
+    let text = out(maestro(&m.home, &m.project).arg("snapshot"));
+    assert!(text.contains("No workspace found"), "{text}");
+    assert!(text.contains("maestro init"), "{text}");
+    // Unread is not empty: every section still says it was not read.
+    let v = json(maestro(&m.home, &m.project).arg("snapshot"));
+    assert!(v["asks"]["data"].is_null(), "{v}");
+    assert_eq!(v["workspace"], m.home.join("broomva").display().to_string());
+}
+
+#[test]
+fn init_creates_the_folders_and_the_project_reads_from_any_folder_inside_it() {
+    let m = machine();
+    let v = json(maestro(&m.home, &m.project.join("src")).arg("init"));
+    let states: Vec<_> = v["folders"].as_array().unwrap().iter().map(|r| r["state"].as_str().unwrap()).collect();
+    assert_eq!(states, ["created"; 4], "{v}");
+    for name in ["asks", "initiatives", "loops"] {
+        assert!(m.project.join(REPO_DIR).join(name).join(".gitkeep").is_file(), "{name}");
+    }
+    assert!(m.home.join(".broomva/work").is_dir());
+    // Twice changes nothing.
+    let again = json(maestro(&m.home, &m.project).arg("init"));
+    let states: Vec<_> = again["folders"].as_array().unwrap().iter().map(|r| r["state"].as_str().unwrap()).collect();
+    assert_eq!(states, ["kept"; 4], "{again}");
+
+    std::fs::write(m.project.join(REPO_DIR).join("asks/a.yaml"), ASK).unwrap();
+    let deep = m.project.join("src/deep");
+    let v = json(maestro(&m.home, &deep).arg("snapshot"));
+    // No origin/main yet: the working tree, asks included, is what the project has.
+    assert_eq!(v["tree"], "worktree", "{v}");
+    assert_eq!(v["asks"]["data"]["open_blocking"], 1, "{v}");
+    assert!(
+        v["initiatives"]["errors"].as_array().is_none_or(Vec::is_empty) && !v["initiatives"]["data"].is_null(),
+        "{v}"
+    );
+    assert!(v["work"]["errors"].as_array().is_none_or(Vec::is_empty) && !v["work"]["data"].is_null(), "{v}");
+    let text = out(maestro(&m.home, &deep).arg("snapshot"));
+    assert!(text.contains("(this project: no workspace is configured)"), "{text}");
+    assert!(!text.contains("Run `maestro init`"), "{text}");
+}
+
+#[test]
+fn a_bootstrapped_project_is_found_and_told_to_init() {
+    let m = machine();
+    std::fs::create_dir_all(m.project.join(REPO_LEGACY_DIR)).unwrap();
+    std::fs::write(m.project.join(REPO_LEGACY_DIR).join("policy.yaml"), "x: 1\n").unwrap();
+    let text = out(maestro(&m.home, &m.project).arg("snapshot"));
+    assert!(text.contains("this project"), "{text}");
+    assert!(text.contains("Run `maestro init`"), "{text}");
+}
+
+#[test]
+fn a_project_with_origin_main_is_read_there_and_an_explicit_tree_is_kept() {
+    let m = machine();
+    out(maestro(&m.home, &m.project).arg("init"));
+    std::fs::write(m.project.join(REPO_DIR).join("asks/a.yaml"), ASK).unwrap();
+    // An explicit tree is honoured even where it does not resolve.
+    let v = json(maestro(&m.home, &m.project).args(["--tree", "origin/main", "snapshot"]));
+    assert!(v["asks"]["data"].is_null(), "{v}");
+    git(&m.project, &["add", "-A"]);
+    git(&m.project, &["commit", "-qm", "init"]);
+    let remote = m.project.parent().unwrap().join("remote.git");
+    git(m.project.parent().unwrap(), &["init", "-q", "--bare", remote.to_str().unwrap()]);
+    git(&m.project, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    git(&m.project, &["push", "-q", "origin", "HEAD:main"]);
+    git(&m.project, &["fetch", "-q", "origin"]);
+    // An ask only in the working tree is not on main, so it is not read.
+    std::fs::write(m.project.join(REPO_DIR).join("asks/b.yaml"), ASK.replace("pick-db", "other")).unwrap();
+    let v = json(maestro(&m.home, &m.project).arg("snapshot"));
+    assert!(v["tree"].as_str().unwrap().starts_with("git:origin/main@"), "{v}");
+    assert_eq!(v["asks"]["data"]["open"], 1, "{v}");
+}
+
+#[test]
+fn a_configured_workspace_wins_over_the_project() {
+    let m = machine();
+    out(maestro(&m.home, &m.project).arg("init"));
+    std::fs::write(m.project.join(REPO_DIR).join("asks/a.yaml"), ASK).unwrap();
+    // The registry's default exists: it is read, as on the owner's machine, not the project.
+    let default = m.home.join("broomva");
+    std::fs::create_dir_all(&default).unwrap();
+    let v = json(maestro(&m.home, &m.project).arg("snapshot"));
+    assert_eq!(v["workspace"], default.display().to_string(), "{v}");
+    assert!(v["tree"].as_str().unwrap().starts_with("git:origin/main"), "{v}");
+    // So is a workspace variable, even where its folder does not exist.
+    std::fs::remove_dir(&default).unwrap();
+    let elsewhere = m.home.parent().unwrap().join("elsewhere");
+    let v = json(maestro(&m.home, &m.project).env("BROOMVA_WORKSPACE", &elsewhere).arg("snapshot"));
+    assert_eq!(v["workspace"], elsewhere.display().to_string(), "{v}");
+}
+
+#[test]
+fn home_is_never_a_project() {
+    let m = machine();
+    // `~/.broomva` is the machine root: a folder in home with no project of its own finds none.
+    std::fs::create_dir_all(m.home.join(".broomva/work")).unwrap();
+    let inside = m.home.join("notes");
+    std::fs::create_dir_all(&inside).unwrap();
+    let text = out(maestro(&m.home, &inside).arg("snapshot"));
+    assert!(text.contains("No workspace found"), "{text}");
+    let o = maestro(&m.home, &m.home).arg("init").output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("cannot be $HOME"));
+}
+
+#[test]
+fn the_mcp_server_tells_an_agent_how_to_set_up() {
+    use std::io::Write as _;
+    let m = machine();
+    let mut child = maestro(&m.home, &m.project)
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{init}").unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let v: Value = serde_json::from_str(&line).unwrap();
+    let instructions = v["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("No workspace is set up here"), "{instructions}");
+    assert!(instructions.contains("maestro init"), "{instructions}");
+}
+
+#[test]
+fn a_configured_checkout_without_origin_main_still_reads_asks_from_main() {
+    let m = machine();
+    out(maestro(&m.home, &m.project).arg("init"));
+    std::fs::write(m.project.join(REPO_DIR).join("asks/a.yaml"), ASK).unwrap();
+    // The home rule holds for a configured workspace: its asks are read at origin/main, even
+    // when the rest is read from the working tree, so with no origin/main they are unread.
+    let v =
+        json(maestro(&m.home, &m.home).env("BROOMVA_WORKSPACE", &m.project).args(["--tree", "worktree", "snapshot"]));
+    assert!(v["asks"]["data"].is_null(), "{v}");
+    assert!(!v["initiatives"]["data"].is_null(), "{v}");
+}

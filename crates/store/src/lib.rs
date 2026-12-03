@@ -44,7 +44,7 @@ struct Layout {
     shadowed: Vec<String>,
 }
 
-pub use paths::{Paths, UNFILED, WorkLayout};
+pub use paths::{Paths, UNFILED, WorkLayout, WorkspaceOrigin};
 pub use tree::{Tree, TreeSource};
 
 /// The workspace names Maestro reads, as the path registry names them.
@@ -127,6 +127,18 @@ impl Store {
     /// Whether this store reads the working tree itself, not a git revision.
     pub fn reads_worktree(&self) -> bool {
         self.tree.source == TreeSource::WorkingTree
+    }
+
+    /// Whether asks are read at `origin/main` though this store reads the working tree: in any git
+    /// checkout, except a project found from the current folder that has no `origin/main` yet,
+    /// whose working tree is the only record it has (BRO-4317).
+    pub fn asks_from_main(&self) -> bool {
+        self.reads_worktree()
+            && self.has_git_checkout()
+            && !(self.paths.workspace_origin == WorkspaceOrigin::Project
+                && Tree::resolved(self.paths.workspace.clone(), TreeSource::GitRev("origin/main".into()))
+                    .commit
+                    .is_none())
     }
 
     /// Whether the workspace has a git marker, including a broken or unreadable one.
@@ -247,7 +259,7 @@ impl Store {
         if !self.cache_asks {
             return self.read_scope().asks();
         }
-        if self.reads_worktree() && self.has_git_checkout() {
+        if self.asks_from_main() {
             return Store::new(self.paths.clone(), TreeSource::GitRev("origin/main".into())).asks();
         }
         let mut base = self.asks_at_tree();
@@ -435,7 +447,7 @@ impl Store {
 
     /// One ledger overlaid with the current and legacy branch refs, without listing other ledgers.
     pub fn ask_ledger_overlay(&self, file: &str) -> Result<Option<AskLedger>, String> {
-        if self.reads_worktree() && self.has_git_checkout() {
+        if self.asks_from_main() {
             return Store::new(self.paths.clone(), TreeSource::GitRev("origin/main".into())).ask_ledger_overlay(file);
         }
         let mut ledger = self.ask_ledger(file)?;

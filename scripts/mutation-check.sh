@@ -383,6 +383,14 @@ mutate $paths 'if same_dir(&self.work_root, &self.broomva_home.join(machine_rel(
 mutate $paths "let plain = !stream.is_empty() && !stream.starts_with('.') && " 'let plain = !stream.is_empty() && '
 mutate $paths '.or_else(|| configured_work_root(&config.join("config.json")))' ''
 mutate $doctor '            if sha == REGISTRY_SHA256 {' '            if true {'
+# Outside the Broomva workspace (BRO-4317): home is never a project, the default or a variable
+# wins over the project, an explicit tree is kept, and only a remote-less project reads its asks
+# from the working tree.
+mutate $paths '        if home.is_some_and(|h| same_dir(dir, h)) {' '        if false {'
+mutate $paths '        if std::fs::symlink_metadata(&default).is_ok() {' '        if false {'
+mutate $cli '    if cli.tree.is_none()' '    if true'
+mutate $store '            && !(self.paths.workspace_origin == WorkspaceOrigin::Project' '            && !(true'
+mutate crates/cli/src/init.rs '        && same(root, Path::new(&home))' '        && false'
 mutate $doctor 'Ok(text) if text == VENDORED_READER => {' 'Ok(_) => {'
 mutate $cli 'if checks.iter().any(|c| c.status != Status::Ok) {' 'if checks.iter().any(|c| c.status == Status::Stale) {'
 # git reads the repo at the root alone: no inherited GIT_DIR, and the root is a top level.

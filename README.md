@@ -20,14 +20,68 @@ app (archived as `broomva/maestro-legacy`). Design and phases: [`docs/specs/2026
 
 ## Install
 
+A release build for macOS or Linux (x86_64 or arm64), checked against the release's `SHA256SUMS`:
+
+```bash
+curl -fsSL https://github.com/broomva/maestro/releases/latest/download/install.sh | sh
+```
+
+It installs `maestro` to `~/.local/bin` (`MAESTRO_INSTALL_DIR` picks another folder,
+`MAESTRO_VERSION=v0.1.0` another release) and writes nothing else. From a checkout:
+
 ```bash
 cargo install --locked --path crates/cli --root ~/.local   # installs ~/.local/bin/maestro
 ```
+
+Releases come from `.github/workflows/release.yml`: a `v*` tag equal to the workspace version
+builds each target, runs it through `scripts/release-smoke.sh` and publishes the archives,
+`SHA256SUMS` and `scripts/install.sh`.
+
+## Outside the Broomva workspace
+
+Maestro reads a workspace: by `--workspace`, else `BROOMVA_WORKSPACE` (then `MAESTRO_WORKSPACE`,
+then `BSTACK_WORKSPACE`), else `~/broomva`. When none of those is set and `~/broomva` does not
+exist, it reads the project you run it in instead: the nearest folder above the current one that
+holds `.broomva/` or `.control/` (never `$HOME`, whose `~/.broomva` is the machine root). Where a
+variable or `~/broomva` names the workspace, nothing changes.
+
+```bash
+cd my-project
+maestro init        # creates .broomva/asks, .broomva/initiatives, .broomva/loops and ~/.broomva/work
+maestro snapshot    # reads them, from any folder inside the project
+```
+
+`maestro init` creates empty folders (each workspace one with a `.gitkeep`, so it can be committed)
+and keeps any that exist, at the new place or the legacy one. It writes no ask, initiative or loop.
+A project with no `origin/main` yet (no remote) is read from its working tree, asks included; once
+it has one, reads follow the home rule and use `origin/main`. `--tree` or `MAESTRO_TREE` still
+chooses. With no workspace and no project, `maestro snapshot` says so and how to set one up, and the
+MCP server's instructions tell the agent the same.
+
+Two sections stay unread until their writers run on the machine: loop ticks (bstack's tick ledger,
+`~/.broomva/ledger/loops/ticks.jsonl`) and the fleet (the fleet skill's reports in
+`~/.local/state/fleet-reconcile`). Unread is not empty, so Maestro reports them as unread rather
+than as zero.
+
+### MCP server
+
+```bash
+claude mcp add maestro -- maestro mcp        # Claude Code, from the project folder
+```
+
+or in a project's `.mcp.json`:
+
+```json
+{ "mcpServers": { "maestro": { "command": "maestro", "args": ["mcp"] } } }
+```
+
+The server reads the workspace the same way, from the folder the client starts it in.
 
 ## Use
 
 ```bash
 maestro snapshot                     # counts across the control plane, with read health per section
+maestro init                         # set a project up: the empty folders Maestro reads (see below)
 maestro needs                        # holds on the owner: the "Needs you" list
 maestro asks [--project P] [--blocking] [--state open|answered|archived|all]
 maestro asks show <ledger.yaml> <id> # one ask in full, with its content hash

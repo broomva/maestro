@@ -33,6 +33,36 @@ pub struct Paths {
     pub owner_dir: PathBuf,
     /// Whether this environment opens a hosted landing PR after a push.
     pub ledger_landing: bool,
+    /// Where [`Paths::workspace`] came from.
+    pub workspace_origin: WorkspaceOrigin,
+}
+
+/// Where the workspace root came from (BRO-4317).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceOrigin {
+    /// Named explicitly: `--workspace`, or a caller that built the paths itself.
+    Explicit,
+    /// One of the registry's workspace variables (`BROOMVA_WORKSPACE`, ...).
+    Env,
+    /// The registry's default (`~/broomva`), which exists.
+    Default,
+    /// No variable set and no default: the nearest folder above the current one that holds
+    /// `.broomva/` or `.control/` (a project set up by `maestro init` or `bstack bootstrap`).
+    Project,
+    /// No variable set, no default and no project: the default, which does not exist.
+    Missing,
+}
+
+impl WorkspaceOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Env => "env",
+            Self::Default => "default",
+            Self::Project => "project",
+            Self::Missing => "missing",
+        }
+    }
 }
 
 /// How work items sit under a work root.
@@ -84,6 +114,7 @@ impl Paths {
             Some(p) => p,
             None => home().unwrap_or_else(|| PathBuf::from(".")).join(".local/state/fleet-reconcile"),
         };
+        let explicit = workspace.is_some();
         let workspace = match workspace {
             Some(w) => w,
             None => registry::workspace_root()?,
@@ -101,7 +132,33 @@ impl Paths {
                 .unwrap_or_else(|| home().unwrap_or_default().join(".local/state/maestro/answers-checkout")),
             owner_dir: crate::passkey::owner_dir(),
             ledger_landing: true,
+            workspace_origin: if explicit { WorkspaceOrigin::Explicit } else { WorkspaceOrigin::Env },
         })
+    }
+
+    /// As [`Paths::from_env_with`], and when neither a flag nor a workspace variable names the
+    /// workspace and the registry's default does not exist, the project `cwd` sits in
+    /// ([`project_root`]). The owner's machine, where the default or a variable is set, reads
+    /// exactly what [`Paths::from_env_with`] reads (BRO-4317).
+    pub fn resolve(workspace: Option<PathBuf>, cwd: &Path) -> Result<Self, registry::Error> {
+        if workspace.is_some()
+            || registry::WORKSPACE_ENV.iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+        {
+            return Self::from_env_with(workspace);
+        }
+        let default = registry::workspace_root()?;
+        if std::fs::symlink_metadata(&default).is_ok() {
+            let mut paths = Self::from_env_with(Some(default))?;
+            paths.workspace_origin = WorkspaceOrigin::Default;
+            return Ok(paths);
+        }
+        let (root, origin) = match project_root(cwd, home().as_deref()) {
+            Some(project) => (project, WorkspaceOrigin::Project),
+            None => (default, WorkspaceOrigin::Missing),
+        };
+        let mut paths = Self::from_env_with(Some(root))?;
+        paths.workspace_origin = origin;
+        Ok(paths)
     }
 
     /// All paths under one root, laid out like a real machine. Used by tests and fixtures.
@@ -118,6 +175,7 @@ impl Paths {
             ledger_checkout: root.join("maestro-checkout"),
             owner_dir: root.join("maestro-owner"),
             ledger_landing: false,
+            workspace_origin: WorkspaceOrigin::Explicit,
         }
     }
 
@@ -146,6 +204,23 @@ impl Paths {
     }
 }
 
+/// The nearest of `cwd` and its ancestors that holds a `.broomva/` or `.control/` folder, below
+/// `home`. `home` itself never counts: `~/.broomva` is the machine root, not a workspace, and the
+/// registry refuses the workspace at `$HOME`. Above `home` the search stops, so a folder outside
+/// it is found only when it is not under `home` at all.
+pub fn project_root(cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let cwd = std::path::absolute(cwd).ok()?;
+    for dir in cwd.ancestors() {
+        if home.is_some_and(|h| same_dir(dir, h)) {
+            return None;
+        }
+        if [registry::REPO_DIR, registry::REPO_LEGACY_DIR].iter().any(|d| dir.join(d).is_dir()) {
+            return Some(dir.to_path_buf());
+        }
+    }
+    None
+}
+
 fn home() -> Option<PathBuf> {
     env_path("HOME")
 }
@@ -159,4 +234,24 @@ fn configured_work_root(file: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(file).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     value.get("workRoot")?.as_str().filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::project_root;
+
+    #[test]
+    fn the_nearest_marked_folder_below_home_is_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let project = home.join("code/app");
+        std::fs::create_dir_all(project.join("src/x")).unwrap();
+        std::fs::create_dir_all(home.join(".broomva")).unwrap();
+        // Home's own `.broomva` (the machine root) is never a project.
+        assert_eq!(project_root(&project.join("src/x"), Some(&home)), None);
+        std::fs::create_dir_all(project.join(".control")).unwrap();
+        assert_eq!(project_root(&project.join("src/x"), Some(&home)), Some(project.clone()));
+        std::fs::create_dir_all(project.join("src/.broomva")).unwrap();
+        assert_eq!(project_root(&project.join("src/x"), Some(&home)), Some(project.join("src")));
+    }
 }

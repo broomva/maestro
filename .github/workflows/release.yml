@@ -1,0 +1,99 @@
+# Release binaries (BRO-4317). A `v*` tag whose version equals the workspace's builds maestro for
+# macOS and Linux (static musl), runs each build through scripts/release-smoke.sh (an empty HOME,
+# `maestro init`, a snapshot and the MCP server), and publishes the archives, SHA256SUMS and
+# scripts/install.sh as a GitHub release. A pull request that touches the pipeline runs the
+# builds and the smoke test without publishing. Same shape as broomva/life and broomva/symphony.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/install.sh
+      - scripts/release-smoke.sh
+  workflow_dispatch:
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: musl toolchain
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+      - name: tag equals the workspace version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "maestro"))')
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME, but Cargo.toml says $version"; exit 1; }
+      - name: build
+        run: cargo build --release --locked -p maestro --target ${{ matrix.target }}
+      - name: smoke test (x86_64 macOS runs under Rosetta)
+        run: |
+          if [ "${{ matrix.target }}" = x86_64-apple-darwin ]; then
+            softwareupdate --install-rosetta --agree-to-license >/dev/null 2>&1 || true
+          fi
+          bash scripts/release-smoke.sh target/${{ matrix.target }}/release/maestro
+      - name: package
+        run: |
+          mkdir -p dist stage
+          cp target/${{ matrix.target }}/release/maestro LICENSE README.md stage/
+          tar -czf dist/maestro-${{ matrix.target }}.tar.gz -C stage maestro LICENSE README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maestro-${{ matrix.target }}
+          path: dist/maestro-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: publish
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: checksums
+        run: |
+          cp scripts/install.sh artifacts/install.sh
+          cd artifacts && sha256sum maestro-*.tar.gz install.sh > SHA256SUMS && cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/maestro-*.tar.gz
+            artifacts/install.sh
+            artifacts/SHA256SUMS
