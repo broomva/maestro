@@ -44,12 +44,13 @@ jobs:
       # Derived from the matrix, so the shards always cover every mutant.
       MUTANT_SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
     steps:
-      # The job runs build scripts: keep the token out of .git/config. Full history on a pull
-      # request: the scope is the diff from the merge base with origin/<base>.
+      # The job runs build scripts: keep the token out of .git/config. A pull request checks out
+      # GitHub's merge commit; two commits give its first parent, the base it is merged onto.
+      # (Strings: a numeric 0 is falsy in an expression, so `&& 0 || 1` would always give 1.)
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: ${{ github.event_name == 'pull_request' && '2' || '1' }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # The ask validator stub (fixtures/requests) reads YAML with PyYAML, as ask_ledger.py does.
@@ -57,12 +58,20 @@ jobs:
         with:
           python-version: "3.12"
       - run: python3 -m pip install pyyaml==6.0.2
+      # Exported only when the selector succeeds with exactly its two settings; a failure fails
+      # the shard rather than leave it on the full list unnoticed.
       - name: the mutants this change can affect
         if: github.event_name == 'pull_request'
         env:
-          BASE: origin/${{ github.base_ref }}
+          SHARDS: ${{ strategy.job-total }}
         run: |
-          python3 scripts/mutant-scope.py --base "$BASE" --shards "${{ strategy.job-total }}" | tee -a "$GITHUB_ENV"
+          set -euo pipefail
+          python3 scripts/mutant-scope.py --base HEAD^1 --shards "$SHARDS" > scope.env
+          cat scope.env
+          grep -Eq '^MUTANT_SCOPE=(all|none|[A-Za-z0-9_./ -]+)$' scope.env
+          grep -Eq '^MUTANT_PACK=[0-9]+$' scope.env
+          [ "$(wc -l < scope.env)" -eq 2 ]
+          cat scope.env >> "$GITHUB_ENV"
       - run: bash scripts/mutation-check.sh
   ci:
     name: ci
