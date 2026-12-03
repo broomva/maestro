@@ -414,7 +414,9 @@ mutate $doctor '            if sha == REGISTRY_SHA256 {' '            if true {'
 # Outside the Broomva workspace (BRO-4317): home is never a project, the default or a variable
 # wins over the project, an explicit tree is kept, and only a remote-less project reads its asks
 # from the working tree.
-mutate $paths '        if home.is_some_and(|h| same_dir(dir, h)) {' '        if false {'
+mutate $paths '        if home.is_some_and(|h| same_dir(dir, h)) || holds_machine_root(dir) {' '        if home.is_some_and(|h| same_dir(dir, h)) {'
+mutate $paths '        if home.is_some_and(|h| same_dir(dir, h)) || holds_machine_root(dir) {' '        if holds_machine_root(dir) {'
+mutate crates/cli/src/init.rs '    if maestro_store::paths::holds_machine_root(root) {' '    if false {'
 mutate $paths '        if std::fs::symlink_metadata(&default).is_ok() {' '        if false {'
 mutate $cli '    paths.auto_tree = cli.tree.is_none() && paths.workspace_origin == WorkspaceOrigin::Project;' '    paths.auto_tree = paths.workspace_origin == WorkspaceOrigin::Project;'
 mutate $store '    tree.has_ref("refs/remotes/origin/main").map(|exists| !exists)' '    Ok(true)'

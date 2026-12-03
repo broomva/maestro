@@ -218,7 +218,7 @@ impl Paths {
 pub fn project_root(cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
     let cwd = std::path::absolute(cwd).ok()?;
     for dir in cwd.ancestors() {
-        if home.is_some_and(|h| same_dir(dir, h)) {
+        if home.is_some_and(|h| same_dir(dir, h)) || holds_machine_root(dir) {
             return None;
         }
         if [registry::REPO_DIR, registry::REPO_LEGACY_DIR].iter().any(|d| dir.join(d).is_dir()) {
@@ -239,6 +239,18 @@ fn effective_home_from(var: Option<std::ffi::OsString>) -> Option<PathBuf> {
         Some(v) => Some(PathBuf::from(v)),
         None => std::env::home_dir(),
     }
+}
+
+/// Whether `dir`'s `.broomva` is a machine root (`$BROOMVA_HOME`), not a workspace folder: it
+/// holds an entry the registry puts only in the machine root (`ledger`, `config`, `locks`, ...).
+/// The two sets of names never overlap, so this holds whatever `HOME` says: a home whose `HOME`
+/// points elsewhere (CI, a sandbox, a test) is still never a project (BRO-4317).
+pub fn holds_machine_root(dir: &Path) -> bool {
+    let root = dir.join(registry::REPO_DIR);
+    registry::MACHINE.iter().any(|&(_, path, _)| {
+        let top = path.split('/').next().unwrap_or(path);
+        std::fs::symlink_metadata(root.join(top)).is_ok()
+    })
 }
 
 fn home() -> Option<PathBuf> {
@@ -282,5 +294,18 @@ mod tests {
         assert_eq!(project_root(&project.join("src/x"), Some(&home)), Some(project.clone()));
         std::fs::create_dir_all(project.join("src/.broomva")).unwrap();
         assert_eq!(project_root(&project.join("src/x"), Some(&home)), Some(project.join("src")));
+    }
+
+    #[test]
+    fn a_machine_root_is_never_a_project_whatever_home_says() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_home = tmp.path().join("account");
+        std::fs::create_dir_all(real_home.join(".broomva/ledger")).unwrap();
+        let below = real_home.join(".cache/run/project");
+        std::fs::create_dir_all(&below).unwrap();
+        // HOME names another folder, as in CI or a sandbox: the account's machine root still stops it.
+        assert_eq!(project_root(&below, Some(&tmp.path().join("fake-home"))), None);
+        assert!(super::holds_machine_root(&real_home));
+        assert!(!super::holds_machine_root(&below));
     }
 }
