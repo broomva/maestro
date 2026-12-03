@@ -93,8 +93,9 @@ pub struct Store {
     pub(crate) cache_asks: bool,
     ask_tree: OnceLock<Section<Vec<LedgerFile>>>,
     answer_branches: OnceLock<Vec<(&'static str, &'static str, Store)>>,
-    /// [`origin_main_absent`] for this store's workspace, decided once, so the tree a request
-    /// reads and where its asks come from never disagree across a fetch (BRO-4317).
+    /// [`origin_main_absent`] as [`Store::for_read`] decided it for this request, so the tree it
+    /// reads and where its asks come from never disagree across a fetch (BRO-4317). Unset on a
+    /// store built by [`Store::new`], which asks again on every read.
     main_absent: OnceLock<bool>,
 }
 
@@ -126,13 +127,26 @@ impl Store {
     /// redirect) reads exactly the tree it names (BRO-4317).
     pub fn for_read(paths: Paths, source: TreeSource) -> Self {
         let workspace = std::path::absolute(&paths.workspace).map(|a| views::lexical(&a)).unwrap_or_default();
-        let absent = (paths.auto_tree || paths.workspace_origin == WorkspaceOrigin::Project)
-            .then(|| origin_main_absent(&workspace));
-        let auto = paths.auto_tree && is_origin_main(&source) && absent == Some(true);
+        // Probed only where the answer is used: the automatic choice, or a project's working-tree
+        // asks. An explicit revision reads that revision and never touches origin/main.
+        let needed = (paths.auto_tree && is_origin_main(&source))
+            || (paths.workspace_origin == WorkspaceOrigin::Project && source == TreeSource::WorkingTree);
+        let probe = needed.then(|| origin_main_probe(&workspace));
+        let auto = paths.auto_tree && is_origin_main(&source) && matches!(probe, Some(Ok(true)));
         let mut store = Self::new(paths, if auto { TreeSource::WorkingTree } else { source.clone() });
         store.requested = source;
-        if let Some(absent) = absent {
-            let _ = store.main_absent.set(absent);
+        match probe {
+            Some(Ok(absent)) => {
+                let _ = store.main_absent.set(absent);
+            }
+            // Not absence: the read stays at origin/main, and says why it could not choose.
+            Some(Err(reason)) => {
+                let _ = store.main_absent.set(false);
+                if let Some(unresolved) = &mut store.tree.unresolved {
+                    unresolved.push_str(&format!("; and whether origin/main exists is unknown: {reason}"));
+                }
+            }
+            None => {}
         }
         store
     }
@@ -164,7 +178,7 @@ impl Store {
         self.reads_worktree()
             && self.has_git_checkout()
             && !(self.paths.workspace_origin == WorkspaceOrigin::Project
-                && *self.main_absent.get_or_init(|| origin_main_absent(&self.paths.workspace)))
+                && self.main_absent.get().copied().unwrap_or_else(|| origin_main_absent(&self.paths.workspace)))
     }
 
     /// Whether the workspace has a git marker, including a broken or unreadable one.
@@ -727,11 +741,19 @@ fn is_origin_main(source: &TreeSource) -> bool {
 /// ask overlays need too) says `refs/remotes/origin/main` does not exist. A ref git cannot read, or a git that does not run, is not absence: the read at
 /// `origin/main` then reports its error instead of a working tree that looks healthy.
 pub fn origin_main_absent(workspace: &Path) -> bool {
+    origin_main_probe(workspace) == Ok(true)
+}
+
+/// [`origin_main_absent`], with why git could not say: `Ok(false)` when origin/main resolves.
+fn origin_main_probe(workspace: &Path) -> Result<bool, String> {
     if std::fs::symlink_metadata(workspace.join(".git")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        return true;
+        return Ok(true);
     }
     let tree = Tree::resolved(workspace.to_path_buf(), TreeSource::GitRev("origin/main".into()));
-    tree.commit.is_none() && tree.has_ref("refs/remotes/origin/main") == Ok(false)
+    if tree.commit.is_some() {
+        return Ok(false);
+    }
+    tree.has_ref("refs/remotes/origin/main").map(|exists| !exists)
 }
 
 pub(crate) fn ask_ledger_of(rel: &str, text: &str) -> Result<AskLedger, String> {

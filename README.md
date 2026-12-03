@@ -58,8 +58,10 @@ it has one, reads follow the home rule and use `origin/main`. `--tree` or `MAEST
 chooses. With no workspace and no project, `maestro snapshot` says so and how to set one up, and the
 MCP server's instructions tell the agent the same.
 
-Reading a project at `origin/main` needs git 2.43 or newer (`git show-ref --exists`), as
-the ask overlays already do.
+Reading a project needs git 2.43.2 or newer (`git show-ref --exists`, which the ask overlays
+already use; 2.43.0 and 2.43.1 misreport a ref under `origin/main/`). Maestro runs
+`/usr/bin/git` on Linux and the Command Line Tools' git on macOS. When git cannot say whether
+`origin/main` exists, the snapshot keeps reading `origin/main` and its error says why.
 
 Two sections stay unread until their writers run on the machine: loop ticks (bstack's tick ledger,
 `~/.broomva/ledger/loops/ticks.jsonl`) and the fleet (the fleet skill's reports in

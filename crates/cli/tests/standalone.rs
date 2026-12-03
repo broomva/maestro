@@ -238,6 +238,8 @@ fn a_ref_git_cannot_read_is_an_error_not_a_working_tree() {
     let v = json(maestro(&m.home, &m.project).arg("snapshot"));
     assert!(v["tree"].as_str().unwrap().starts_with("git:origin/main"), "{v}");
     assert!(v["asks"]["data"].is_null(), "{v}");
+    // It says why it could not choose the working tree.
+    assert!(v["asks"]["errors"].to_string().contains("whether origin/main exists is unknown"), "{v}");
 }
 
 #[test]
