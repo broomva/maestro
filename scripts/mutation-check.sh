@@ -1914,11 +1914,11 @@ mutate $ledger '    command.env_remove("GH_REPO").env_remove("GH_HOST").current_
 mutate $ledger '    command.env_remove("GH_REPO").env_remove("GH_HOST").current_dir(dir);' '    command.env_remove("GH_REPO").current_dir(dir);'
 mutate $ledger '    if changed != rel || committed != bytes {' '    if false {'
 mutate $store '        if !main || base.data.is_none() {' '        if true {'
-mutate $store '        if self.reads_worktree() && self.has_git_checkout() {
+mutate $store '        if self.asks_from_main() {
             return Store::new(self.paths.clone(), TreeSource::GitRev("origin/main".into())).asks();' '        if false {
             return Store::new(self.paths.clone(), TreeSource::GitRev("origin/main".into())).asks();'
 mutate $store '    pub fn ask_ledger_overlay(&self, file: &str) -> Result<Option<AskLedger>, String> {
-        if self.reads_worktree() && self.has_git_checkout() {' '    pub fn ask_ledger_overlay(&self, file: &str) -> Result<Option<AskLedger>, String> {
+        if self.asks_from_main() {' '    pub fn ask_ledger_overlay(&self, file: &str) -> Result<Option<AskLedger>, String> {
         if false {'
 mutate $store '        !std::fs::symlink_metadata(self.paths.workspace.join(".git"))
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)' '        self.paths.workspace.join(".git").exists()'
