@@ -414,15 +414,23 @@ mutate $doctor '            if sha == REGISTRY_SHA256 {' '            if true {'
 # Outside the Broomva workspace (BRO-4317): home is never a project, the default or a variable
 # wins over the project, an explicit tree is kept, and only a remote-less project reads its asks
 # from the working tree.
-mutate $paths '        if home.is_some_and(|h| same_dir(dir, h)) || holds_machine_root(dir) {' '        if home.is_some_and(|h| same_dir(dir, h)) {'
-mutate $paths '        if home.is_some_and(|h| same_dir(dir, h)) || holds_machine_root(dir) {' '        if holds_machine_root(dir) {'
-mutate crates/cli/src/init.rs '    if maestro_store::paths::holds_machine_root(root) {' '    if false {'
 mutate $paths '        if std::fs::symlink_metadata(&default).is_ok() {' '        if false {'
+mutate $paths '        if bounds.is_home(dir) {
+            return None;' '        if false {
+            return None;'
+mutate $paths '        if bounds.holds_machine_root(dir) {
+            continue;' '        if false {
+            continue;'
+mutate $paths '        if bounds.holds_machine_root(dir) {
+            continue;' '        if bounds.holds_machine_root(dir) {
+            return None;'
+mutate $paths '            return Some(real.join(p.strip_prefix(base).ok()?));' '            return (base == p.as_path()).then_some(real);'
+mutate crates/cli/src/init.rs '    if bounds.is_home(root) {' '    if false {'
+mutate crates/cli/src/init.rs '    if bounds.holds_machine_root(root) {' '    if false {'
 mutate $cli '    paths.auto_tree = cli.tree.is_none() && paths.workspace_origin == WorkspaceOrigin::Project;' '    paths.auto_tree = paths.workspace_origin == WorkspaceOrigin::Project;'
 mutate $store '    tree.has_ref("refs/remotes/origin/main").map(|exists| !exists)' '    Ok(true)'
 mutate $tree '    let out = git_command(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;' '    let out = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;'
 mutate $store '            && !(self.paths.workspace_origin == WorkspaceOrigin::Project' '            && !(true'
-mutate crates/cli/src/init.rs '        && same(root, home)' '        && false'
 mutate crates/cli/src/init.rs '            _ => bail!("both {} exist: the registry reads neither until one is removed", found.join(" and ")),' '            _ => (name, PathBuf::from(&found[0]), "kept"),'
 mutate crates/cli/src/init.rs '        Ok(m) if m.file_type().is_symlink() => {' '        Ok(m) if false => {'
 mutate $doctor 'Ok(text) if text == VENDORED_READER => {' 'Ok(_) => {'

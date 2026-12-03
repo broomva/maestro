@@ -158,7 +158,7 @@ impl Paths {
             paths.workspace_origin = WorkspaceOrigin::Default;
             return Ok(paths);
         }
-        let (root, origin) = match project_root(cwd, effective_home().as_deref()) {
+        let (root, origin) = match project_root(cwd, &Bounds::of_this_process()) {
             Some(project) => (project, WorkspaceOrigin::Project),
             None => (default, WorkspaceOrigin::Missing),
         };
@@ -211,15 +211,80 @@ impl Paths {
     }
 }
 
-/// The nearest of `cwd` and its ancestors that holds a `.broomva/` or `.control/` folder, below
-/// `home`. `home` itself never counts: `~/.broomva` is the machine root, not a workspace, and the
-/// registry refuses the workspace at `$HOME`. Above `home` the search stops, so a folder outside
-/// it is found only when it is not under `home` at all.
-pub fn project_root(cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
+/// What project discovery and `maestro init` must never take for a workspace (BRO-4317), by
+/// identity, never by what a folder holds: the homes (`HOME`, and the account's home in the
+/// password database, which a moved `HOME` in CI or a sandbox does not change) and the machine
+/// roots (`$BROOMVA_HOME`, and each home's `.broomva`), whether or not they exist yet.
+#[derive(Debug, Clone, Default)]
+pub struct Bounds {
+    pub homes: Vec<PathBuf>,
+    pub machine_roots: Vec<PathBuf>,
+}
+
+impl Bounds {
+    /// This process's bounds: the environment's and the account's homes, and the machine roots.
+    pub fn of_this_process() -> Self {
+        let homes: Vec<PathBuf> = [effective_home(), account_home()].into_iter().flatten().collect();
+        let mut machine_roots: Vec<PathBuf> = homes.iter().map(|h| h.join(registry::REPO_DIR)).collect();
+        machine_roots.extend(registry::machine_root().ok());
+        Self { homes, machine_roots }
+    }
+
+    pub fn is_home(&self, dir: &Path) -> bool {
+        self.homes.iter().any(|h| same_place(dir, h))
+    }
+
+    /// Whether `dir`'s `.broomva` is a machine root.
+    pub fn holds_machine_root(&self, dir: &Path) -> bool {
+        let folder = dir.join(registry::REPO_DIR);
+        self.machine_roots.iter().any(|m| same_place(&folder, m))
+    }
+}
+
+/// The same place, whether or not it exists yet: each path made absolute, its `.` and `..`
+/// resolved by the text, then its nearest existing ancestor resolved (symlinks and aliases such
+/// as macOS's `/var` and `/private/var`) with the part that does not exist yet kept as written.
+fn same_place(a: &Path, b: &Path) -> bool {
+    matches!((settled(a), settled(b)), (Some(x), Some(y)) if x == y)
+}
+
+fn settled(p: &Path) -> Option<PathBuf> {
+    let p = crate::views::lexical(&std::path::absolute(p).ok()?);
+    for base in p.ancestors() {
+        if let Ok(real) = base.canonicalize() {
+            return Some(real.join(p.strip_prefix(base).ok()?));
+        }
+    }
+    Some(p)
+}
+
+/// The account's home from the password database, as bstack's reader finds it (`id -P` on macOS,
+/// `getent passwd` elsewhere): unaffected by `HOME`. `None` when it cannot be read.
+pub fn account_home() -> Option<PathBuf> {
+    let uid = std::process::Command::new("/usr/bin/id").arg("-ru").output().ok().filter(|o| o.status.success())?;
+    let uid = String::from_utf8(uid.stdout).ok()?;
+    let (program, query, field) =
+        if cfg!(target_os = "macos") { ("/usr/bin/id", "-P", 8) } else { ("/usr/bin/getent", "passwd", 5) };
+    let out = std::process::Command::new(program)
+        .args([query, uid.trim_end()])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let record = String::from_utf8(out.stdout).ok()?;
+    record.trim_end_matches('\n').split(':').nth(field).filter(|h| h.starts_with('/')).map(PathBuf::from)
+}
+
+/// The nearest of `cwd` and its ancestors that holds a `.broomva/` or `.control/` folder. A home
+/// ends the search: no project is above or at it. A folder whose `.broomva` is a machine root is
+/// passed over and the search goes on, so a workspace above it is still found.
+pub fn project_root(cwd: &Path, bounds: &Bounds) -> Option<PathBuf> {
     let cwd = std::path::absolute(cwd).ok()?;
     for dir in cwd.ancestors() {
-        if home.is_some_and(|h| same_dir(dir, h)) || holds_machine_root(dir) {
+        if bounds.is_home(dir) {
             return None;
+        }
+        if bounds.holds_machine_root(dir) {
+            continue;
         }
         if [registry::REPO_DIR, registry::REPO_LEGACY_DIR].iter().any(|d| dir.join(d).is_dir()) {
             return Some(dir.to_path_buf());
@@ -270,7 +335,7 @@ fn configured_work_root(file: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_home_from, project_root};
+    use super::{Bounds, effective_home_from, project_root};
 
     #[test]
     fn an_unset_or_empty_home_is_the_accounts_home() {
@@ -281,6 +346,10 @@ mod tests {
         assert_eq!(effective_home_from(Some("/x".into())), Some("/x".into()));
     }
 
+    fn bounds(home: &std::path::Path, machine_root: &std::path::Path) -> Bounds {
+        Bounds { homes: vec![home.to_path_buf()], machine_roots: vec![machine_root.to_path_buf()] }
+    }
+
     #[test]
     fn the_nearest_marked_folder_below_home_is_the_project() {
         let tmp = tempfile::tempdir().unwrap();
@@ -288,24 +357,41 @@ mod tests {
         let project = home.join("code/app");
         std::fs::create_dir_all(project.join("src/x")).unwrap();
         std::fs::create_dir_all(home.join(".broomva")).unwrap();
+        let b = bounds(&home, &home.join(".broomva"));
         // Home's own `.broomva` (the machine root) is never a project.
-        assert_eq!(project_root(&project.join("src/x"), Some(&home)), None);
+        assert_eq!(project_root(&project.join("src/x"), &b), None);
+        // Home ends the search: a marked folder above it is never reached.
+        std::fs::create_dir_all(tmp.path().join(".control")).unwrap();
+        assert_eq!(project_root(&project.join("src/x"), &b), None);
         std::fs::create_dir_all(project.join(".control")).unwrap();
-        assert_eq!(project_root(&project.join("src/x"), Some(&home)), Some(project.clone()));
+        assert_eq!(project_root(&project.join("src/x"), &b), Some(project.clone()));
         std::fs::create_dir_all(project.join("src/.broomva")).unwrap();
-        assert_eq!(project_root(&project.join("src/x"), Some(&home)), Some(project.join("src")));
+        assert_eq!(project_root(&project.join("src/x"), &b), Some(project.join("src")));
     }
 
     #[test]
-    fn a_machine_root_is_never_a_project_whatever_home_says() {
+    fn a_machine_root_is_passed_over_and_a_workspace_above_it_is_found() {
         let tmp = tempfile::tempdir().unwrap();
-        let real_home = tmp.path().join("account");
-        std::fs::create_dir_all(real_home.join(".broomva/ledger")).unwrap();
-        let below = real_home.join(".cache/run/project");
-        std::fs::create_dir_all(&below).unwrap();
-        // HOME names another folder, as in CI or a sandbox: the account's machine root still stops it.
-        assert_eq!(project_root(&below, Some(&tmp.path().join("fake-home"))), None);
-        assert!(super::holds_machine_root(&real_home));
-        assert!(!super::holds_machine_root(&below));
+        let home = tmp.path().join("home");
+        let project = home.join("project");
+        let machine = project.join("tmp/.broomva");
+        std::fs::create_dir_all(machine.join("ledger")).unwrap();
+        std::fs::create_dir_all(project.join("tmp/task")).unwrap();
+        let b = bounds(&home, &machine);
+        assert_eq!(project_root(&project.join("tmp/task"), &b), None);
+        std::fs::create_dir_all(project.join(".control")).unwrap();
+        assert_eq!(project_root(&project.join("tmp/task"), &b), Some(project.clone()));
+        // By identity: a machine root that does not exist yet, and one reached through a symlink.
+        assert!(b.holds_machine_root(&project.join("tmp")));
+        let fresh = bounds(&home, &project.join("new/.broomva"));
+        assert!(fresh.holds_machine_root(&project.join("new")));
+        std::os::unix::fs::symlink(project.join("tmp"), tmp.path().join("alias")).unwrap();
+        assert!(b.holds_machine_root(&tmp.path().join("alias")));
+    }
+
+    #[test]
+    fn the_account_home_is_read_from_the_password_database() {
+        // Whatever HOME says in this process, the account has a home there (macOS and Linux CI).
+        assert!(super::account_home().is_some_and(|h| h.is_absolute()));
     }
 }
