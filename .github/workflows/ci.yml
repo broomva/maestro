@@ -30,7 +30,11 @@ jobs:
     # (BRO-4042), so there were forty (owner-approved). With the fast-lane guards,
     # thirty-two of forty timed out on 2026-11-22 (BRO-4093), so there are fifty-six.
     # Add shards by growing the list; the split follows it.
-    timeout-minutes: 75
+    # On a pull request the shards run only the mutants the change can affect (BRO-4350, owner
+    # decision 2026-12-03): scripts/mutant-scope.py picks them from the diff against the base
+    # and packs them into the first shards; the rest exit at once. A push to main runs them all,
+    # and those full runs reached 71-73 of 75 minutes on 2026-12-03, so the limit is 90.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -40,10 +44,12 @@ jobs:
       # Derived from the matrix, so the shards always cover every mutant.
       MUTANT_SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
     steps:
-      # The job runs build scripts: keep the token out of .git/config.
+      # The job runs build scripts: keep the token out of .git/config. Full history on a pull
+      # request: the scope is the diff from the merge base with origin/<base>.
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # The ask validator stub (fixtures/requests) reads YAML with PyYAML, as ask_ledger.py does.
@@ -51,6 +57,12 @@ jobs:
         with:
           python-version: "3.12"
       - run: python3 -m pip install pyyaml==6.0.2
+      - name: the mutants this change can affect
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: origin/${{ github.base_ref }}
+        run: |
+          python3 scripts/mutant-scope.py --base "$BASE" --shards "${{ strategy.job-total }}" | tee -a "$GITHUB_ENV"
       - run: bash scripts/mutation-check.sh
   ci:
     name: ci

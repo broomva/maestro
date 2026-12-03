@@ -11,6 +11,8 @@ step() { echo "== $*"; "$@"; }
 step python3 scripts/test_control_readers_ratchet.py
 # The public tree names no private client (BRO-4317): release archives and the catalog entry.
 step bash scripts/no-private-names.sh
+# Which mutants a pull request runs (BRO-4350): its rules, and that it lists every real mutant.
+step python3 scripts/mutant-scope.py --selftest
 # On a pull request GitHub sets GITHUB_BASE_REF, and the baseline is also compared with the base
 # branch's, so a PR cannot grow it (the job checks out full history so origin/<base> exists).
 # Elsewhere (a push to main, a local run) that comparison is skipped and the check says so.
