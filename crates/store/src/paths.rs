@@ -296,33 +296,34 @@ fn settled(p: &Path) -> Option<PathBuf> {
     Some(p)
 }
 
-/// The account's home from the password database, for the real user ID, unaffected by `HOME`:
-/// `Ok(None)` when the database has no entry for it, an error when it could not be read. On macOS
-/// `id -P` (Directory Services, which `/etc/passwd` does not hold); elsewhere `/etc/passwd`, then
-/// `getent passwd` when it is installed (an NSS directory). The home is the second-to-last field
-/// in both formats, so a `:` in the comment field cannot move it. Bounded by [`LOOKUP_DEADLINE`].
+/// The account's home from the password database, for the real user ID, unaffected by `HOME`.
+/// `Ok(None)` only when the system says the account has no entry; an error whenever the answer
+/// is unavailable, ambiguous or malformed, so nothing is written on a guess. On macOS `id -P`
+/// with no argument (the real user ID, from Directory Services); elsewhere the system lookup
+/// `getent passwd` (NSS, in its order) when it is installed, else `/etc/passwd`, where an entry
+/// that is missing or listed twice cannot be told from a directory account and is an error.
+/// The home is the second-to-last field, so a `:` in the comment cannot move it. Bounded by
+/// [`LOOKUP_DEADLINE`].
 pub fn account_home() -> Result<Option<PathBuf>, String> {
     let uid = rustix::process::getuid().as_raw().to_string();
+    let home = |record: &str| passwd_home(record).ok_or_else(|| format!("a malformed password entry: {record:?}"));
     if cfg!(target_os = "macos") {
-        return match lookup("/usr/bin/id", &["-P", &uid])? {
-            Some(record) => Ok(passwd_home(&record)),
+        return match lookup("/usr/bin/id", &["-P"])? {
+            Some(record) => home(&record).map(Some),
             None => Err("id -P could not read the account".into()),
         };
     }
-    match std::fs::read_to_string("/etc/passwd") {
-        Ok(text) => {
-            if let Some(line) = text.lines().find(|l| l.split(':').nth(2) == Some(uid.as_str())) {
-                return Ok(passwd_home(line));
-            }
-        }
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("/etc/passwd: {e}")),
-        Err(_) => {}
+    if std::fs::metadata("/usr/bin/getent").is_ok() {
+        // getent exits 2 when the database has no such entry.
+        return lookup("/usr/bin/getent", &["passwd", &uid])?.map(|record| home(&record)).transpose();
     }
-    if std::fs::metadata("/usr/bin/getent").is_err() {
-        return Ok(None);
+    let text = std::fs::read_to_string("/etc/passwd").map_err(|e| format!("/etc/passwd: {e}"))?;
+    let entries: Vec<&str> = text.lines().filter(|l| l.split(':').nth(2) == Some(uid.as_str())).collect();
+    match entries.as_slice() {
+        [one] => home(one).map(Some),
+        [] => Err(format!("user {uid} is not in /etc/passwd and there is no getent to ask a directory")),
+        _ => Err(format!("user {uid} is in /etc/passwd more than once")),
     }
-    // getent exits 2 when the database has no such entry.
-    Ok(lookup("/usr/bin/getent", &["passwd", &uid])?.and_then(|record| passwd_home(&record)))
 }
 
 /// How long [`account_home`] waits for a directory service before giving up.

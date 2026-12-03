@@ -415,6 +415,15 @@ fn init_checks_the_folder_it_writes_through_links_and_aliases() {
     // A machine root named through a symlink to the project's .broomva before it exists.
     std::os::unix::fs::symlink(m.project.join(REPO_DIR), scratch.join("root-link")).unwrap();
     refused_with_root(&m, &scratch.join("root-link"), &m.project);
+    // A dangling symlink whose target only resolves once .broomva exists, and whose text a
+    // textual `..` reads elsewhere: `l` goes three folders down, so `l/../../../.broomva` is the
+    // project's .broomva on disk but two folders up by its text. Caught after creation, on any
+    // volume.
+    std::fs::create_dir_all(m.project.join("b/c/d")).unwrap();
+    std::os::unix::fs::symlink(m.project.join("b/c/d"), m.project.join("l")).unwrap();
+    std::os::unix::fs::symlink(m.project.join("l/../../../").join(REPO_DIR), scratch.join("deep-link")).unwrap();
+    refused_with_root(&m, &scratch.join("deep-link"), &m.project);
+    assert!(!m.project.join(REPO_DIR).exists(), "the .broomva init made was not taken back");
     // A case alias, on a volume that folds case (macOS by default).
     let probe = scratch.join("CaseProbe");
     std::fs::create_dir_all(&probe).unwrap();
