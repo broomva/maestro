@@ -8,6 +8,7 @@
 
 use anyhow::{Result, bail};
 use maestro_store::Paths;
+use maestro_store::paths::Bounds;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -16,11 +17,11 @@ pub const WORKSPACE_NAMES: [&str; 3] = ["asks", "initiatives", "loops"];
 
 /// The project `init` sets up: `--workspace`, else the project a snapshot would find from `cwd`
 /// (so a marked subproject is the one set up), else the git checkout around `cwd`, else `cwd`.
-pub fn target(flag: Option<&Path>, cwd: &Path, home: Option<&Path>) -> PathBuf {
+pub fn target(flag: Option<&Path>, cwd: &Path, bounds: &Bounds) -> PathBuf {
     if let Some(dir) = flag {
         return dir.to_path_buf();
     }
-    if let Some(project) = maestro_store::paths::project_root(cwd, home) {
+    if let Some(project) = maestro_store::paths::project_root(cwd, bounds) {
         return project;
     }
     maestro_store::tree::show_toplevel(cwd).and_then(path_from_bytes).unwrap_or_else(|| cwd.to_path_buf())
@@ -42,10 +43,6 @@ fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
     }
 }
 
-fn same(a: &Path, b: &Path) -> bool {
-    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
-}
-
 /// Whether `path` exists, refusing anything but a real folder: a symlink there would put the
 /// folders in another tree (whose ledgers the registry would then refuse to read through it).
 fn folder(path: &Path) -> Result<bool> {
@@ -62,16 +59,14 @@ fn folder(path: &Path) -> Result<bool> {
 
 /// Create what is missing under `root` and the machine's work root. Every workspace entry is
 /// checked before anything is written. Returns one row per folder.
-pub fn run(root: &Path, paths: &Paths, home: Option<&Path>) -> Result<Value> {
+pub fn run(root: &Path, paths: &Paths, bounds: &Bounds) -> Result<Value> {
     if !root.is_dir() {
         bail!("{} is not a folder", root.display());
     }
-    if let Some(home) = home
-        && same(root, home)
-    {
+    if bounds.is_home(root) {
         bail!("the workspace cannot be $HOME ({}): run `maestro init` inside a project folder", root.display());
     }
-    if maestro_store::paths::holds_machine_root(root) {
+    if bounds.holds_machine_root(root) {
         bail!(
             "{}/.broomva is a machine root, not a workspace: run `maestro init` inside a project folder",
             root.display()
