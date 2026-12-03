@@ -237,8 +237,11 @@ impl Bounds {
         account: Result<Option<PathBuf>, String>,
         machine_root: Option<PathBuf>,
     ) -> Self {
+        // No home known is no home ruled out: glibc's getent exits 2 for "no such user" and for a
+        // directory service that did not answer alike (BRO-4317).
         let (account, lookup_error) = match account {
-            Ok(home) => (home, None),
+            Ok(Some(home)) => (Some(home), None),
+            Ok(None) => (None, Some("the password database has no home for this account".into())),
             Err(e) => (None, Some(e)),
         };
         let homes: Vec<PathBuf> = [env_home, account].into_iter().flatten().collect();
@@ -489,6 +492,8 @@ mod tests {
         assert!(b.lookup_error.is_none());
         let failed = Bounds::from_homes(Some("/ci/home".into()), Err("no database".into()), None);
         assert_eq!(failed.lookup_error.as_deref(), Some("no database"));
+        let unknown = Bounds::from_homes(Some("/ci/home".into()), Ok(None), None);
+        assert!(unknown.lookup_error.is_some(), "an account with no known home must stop init");
     }
 
     #[test]
