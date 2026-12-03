@@ -219,15 +219,32 @@ impl Paths {
 pub struct Bounds {
     pub homes: Vec<PathBuf>,
     pub machine_roots: Vec<PathBuf>,
+    /// Why the account's home could not be read, if it could not: discovery goes on without it,
+    /// and `maestro init` refuses to write, since it cannot tell a home from a project.
+    pub lookup_error: Option<String>,
 }
 
 impl Bounds {
     /// This process's bounds: the environment's and the account's homes, and the machine roots.
     pub fn of_this_process() -> Self {
-        let homes: Vec<PathBuf> = [effective_home(), account_home()].into_iter().flatten().collect();
+        Self::from_homes(effective_home(), account_home(), registry::machine_root().ok())
+    }
+
+    /// The bounds from the environment's home, the account's (as [`account_home`] read it) and
+    /// the configured machine root.
+    pub fn from_homes(
+        env_home: Option<PathBuf>,
+        account: Result<Option<PathBuf>, String>,
+        machine_root: Option<PathBuf>,
+    ) -> Self {
+        let (account, lookup_error) = match account {
+            Ok(home) => (home, None),
+            Err(e) => (None, Some(e)),
+        };
+        let homes: Vec<PathBuf> = [env_home, account].into_iter().flatten().collect();
         let mut machine_roots: Vec<PathBuf> = homes.iter().map(|h| h.join(registry::REPO_DIR)).collect();
-        machine_roots.extend(registry::machine_root().ok());
-        Self { homes, machine_roots }
+        machine_roots.extend(machine_root);
+        Self { homes, machine_roots, lookup_error }
     }
 
     pub fn is_home(&self, dir: &Path) -> bool {
@@ -241,15 +258,36 @@ impl Bounds {
     }
 }
 
-/// The same place, whether or not it exists yet: each path made absolute, its `.` and `..`
-/// resolved by the text, then its nearest existing ancestor resolved (symlinks and aliases such
-/// as macOS's `/var` and `/private/var`) with the part that does not exist yet kept as written.
+/// The same place, whether or not it exists yet. Two that exist are the same file (device and
+/// inode, so a symlink, a case alias on a case-insensitive volume or a hard link all match).
+/// Otherwise each is [`settled`] and the results compared.
 fn same_place(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+        return x.dev() == y.dev() && x.ino() == y.ino();
+    }
     matches!((settled(a), settled(b)), (Some(x), Some(y)) if x == y)
 }
 
+/// Where a path that may not exist yet would be: made absolute, a dangling symlink followed to
+/// its target (at most 40 hops), its `.` and `..` resolved by the text, then its nearest existing
+/// ancestor resolved (symlinks, and aliases such as macOS's `/var` and `/private/var`) with the
+/// part that does not exist yet kept as written.
 fn settled(p: &Path) -> Option<PathBuf> {
-    let p = crate::views::lexical(&std::path::absolute(p).ok()?);
+    let mut p = std::path::absolute(p).ok()?;
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() && p.canonicalize().is_err() => {
+                let target = std::fs::read_link(&p).ok()?;
+                p = match p.parent() {
+                    Some(parent) if target.is_relative() => parent.join(target),
+                    _ => target,
+                };
+            }
+            _ => break,
+        }
+    }
+    let p = crate::views::lexical(&p);
     for base in p.ancestors() {
         if let Ok(real) = base.canonicalize() {
             return Some(real.join(p.strip_prefix(base).ok()?));
@@ -258,20 +296,75 @@ fn settled(p: &Path) -> Option<PathBuf> {
     Some(p)
 }
 
-/// The account's home from the password database, as bstack's reader finds it (`id -P` on macOS,
-/// `getent passwd` elsewhere): unaffected by `HOME`. `None` when it cannot be read.
-pub fn account_home() -> Option<PathBuf> {
-    let uid = std::process::Command::new("/usr/bin/id").arg("-ru").output().ok().filter(|o| o.status.success())?;
-    let uid = String::from_utf8(uid.stdout).ok()?;
-    let (program, query, field) =
-        if cfg!(target_os = "macos") { ("/usr/bin/id", "-P", 8) } else { ("/usr/bin/getent", "passwd", 5) };
-    let out = std::process::Command::new(program)
-        .args([query, uid.trim_end()])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let record = String::from_utf8(out.stdout).ok()?;
-    record.trim_end_matches('\n').split(':').nth(field).filter(|h| h.starts_with('/')).map(PathBuf::from)
+/// The account's home from the password database, for the real user ID, unaffected by `HOME`:
+/// `Ok(None)` when the database has no entry for it, an error when it could not be read. On macOS
+/// `id -P` (Directory Services, which `/etc/passwd` does not hold); elsewhere `/etc/passwd`, then
+/// `getent passwd` when it is installed (an NSS directory). The home is the second-to-last field
+/// in both formats, so a `:` in the comment field cannot move it. Bounded by [`LOOKUP_DEADLINE`].
+pub fn account_home() -> Result<Option<PathBuf>, String> {
+    let uid = rustix::process::getuid().as_raw().to_string();
+    if cfg!(target_os = "macos") {
+        return match lookup("/usr/bin/id", &["-P", &uid])? {
+            Some(record) => Ok(passwd_home(&record)),
+            None => Err("id -P could not read the account".into()),
+        };
+    }
+    match std::fs::read_to_string("/etc/passwd") {
+        Ok(text) => {
+            if let Some(line) = text.lines().find(|l| l.split(':').nth(2) == Some(uid.as_str())) {
+                return Ok(passwd_home(line));
+            }
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("/etc/passwd: {e}")),
+        Err(_) => {}
+    }
+    if std::fs::metadata("/usr/bin/getent").is_err() {
+        return Ok(None);
+    }
+    // getent exits 2 when the database has no such entry.
+    Ok(lookup("/usr/bin/getent", &["passwd", &uid])?.and_then(|record| passwd_home(&record)))
+}
+
+/// How long [`account_home`] waits for a directory service before giving up.
+pub const LOOKUP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `program args` stdout, `Ok(None)` on exit 2 (no such entry), an error on any other failure
+/// or past [`LOOKUP_DEADLINE`] (the process is then killed).
+fn lookup(program: &str, args: &[&str]) -> Result<Option<String>, String> {
+    use std::io::Read as _;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{program}: {e}"))?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("{program}: {e}"))? {
+            Some(status) => break status,
+            None if started.elapsed() > LOOKUP_DEADLINE => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{program} did not answer within {LOOKUP_DEADLINE:?}"));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    };
+    let mut out = String::new();
+    child.stdout.take().map(|mut s| s.read_to_string(&mut out)).transpose().map_err(|e| format!("{program}: {e}"))?;
+    match status.code() {
+        Some(0) => Ok(Some(out)),
+        Some(2) => Ok(None),
+        _ => Err(format!("{program} failed ({status})")),
+    }
+}
+
+/// The home field of a passwd record (`/etc/passwd`, or macOS's `master.passwd` from `id -P`).
+fn passwd_home(record: &str) -> Option<PathBuf> {
+    let record = record.lines().next()?;
+    let home = record.rsplit(':').nth(1)?;
+    home.starts_with('/').then(|| PathBuf::from(home))
 }
 
 /// The nearest of `cwd` and its ancestors that holds a `.broomva/` or `.control/` folder. A home
@@ -306,18 +399,6 @@ fn effective_home_from(var: Option<std::ffi::OsString>) -> Option<PathBuf> {
     }
 }
 
-/// Whether `dir`'s `.broomva` is a machine root (`$BROOMVA_HOME`), not a workspace folder: it
-/// holds an entry the registry puts only in the machine root (`ledger`, `config`, `locks`, ...).
-/// The two sets of names never overlap, so this holds whatever `HOME` says: a home whose `HOME`
-/// points elsewhere (CI, a sandbox, a test) is still never a project (BRO-4317).
-pub fn holds_machine_root(dir: &Path) -> bool {
-    let root = dir.join(registry::REPO_DIR);
-    registry::MACHINE.iter().any(|&(_, path, _)| {
-        let top = path.split('/').next().unwrap_or(path);
-        std::fs::symlink_metadata(root.join(top)).is_ok()
-    })
-}
-
 fn home() -> Option<PathBuf> {
     env_path("HOME")
 }
@@ -347,7 +428,7 @@ mod tests {
     }
 
     fn bounds(home: &std::path::Path, machine_root: &std::path::Path) -> Bounds {
-        Bounds { homes: vec![home.to_path_buf()], machine_roots: vec![machine_root.to_path_buf()] }
+        Bounds { homes: vec![home.to_path_buf()], machine_roots: vec![machine_root.to_path_buf()], lookup_error: None }
     }
 
     #[test]
@@ -390,8 +471,48 @@ mod tests {
     }
 
     #[test]
-    fn the_account_home_is_read_from_the_password_database() {
+    fn the_account_home_is_read_from_the_password_database_and_bounds_hold_it() {
         // Whatever HOME says in this process, the account has a home there (macOS and Linux CI).
-        assert!(super::account_home().is_some_and(|h| h.is_absolute()));
+        let home = super::account_home().unwrap().unwrap();
+        assert!(home.is_absolute());
+        let b = Bounds::of_this_process();
+        assert!(b.is_home(&home), "{b:?}");
+        assert!(b.holds_machine_root(&home), "{b:?}");
+    }
+
+    #[test]
+    fn a_moved_home_keeps_the_accounts_home_and_machine_root() {
+        let b = Bounds::from_homes(Some("/ci/home".into()), Ok(Some("/Users/me".into())), None);
+        assert!(b.is_home(std::path::Path::new("/Users/me")) && b.is_home(std::path::Path::new("/ci/home")));
+        assert!(b.holds_machine_root(std::path::Path::new("/Users/me")));
+        assert!(b.lookup_error.is_none());
+        let failed = Bounds::from_homes(Some("/ci/home".into()), Err("no database".into()), None);
+        assert_eq!(failed.lookup_error.as_deref(), Some("no database"));
+    }
+
+    #[test]
+    fn the_home_is_the_second_to_last_field_whatever_the_comment_holds() {
+        let linux = "me:x:501:20:Me, Room: 3:/home/me:/bin/sh\n";
+        assert_eq!(super::passwd_home(linux), Some("/home/me".into()));
+        let macos = "me:********:501:20::0:0:Me: the owner:/Users/me:/bin/zsh\n";
+        assert_eq!(super::passwd_home(macos), Some("/Users/me".into()));
+        assert_eq!(super::passwd_home("me:x:501:20::relative:/bin/sh"), None);
+    }
+
+    #[test]
+    fn a_dangling_symlink_and_an_existing_alias_are_the_place_they_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        // A symlink to the project's .broomva before it exists.
+        std::os::unix::fs::symlink(project.join(".broomva"), tmp.path().join("link")).unwrap();
+        let b = Bounds { machine_roots: vec![tmp.path().join("link")], ..Bounds::default() };
+        assert!(b.holds_machine_root(&project));
+        // `..` after a symlink is resolved on disk, not by the text.
+        std::fs::create_dir_all(project.join("child")).unwrap();
+        std::os::unix::fs::symlink(project.join("child"), tmp.path().join("to-child")).unwrap();
+        std::fs::create_dir_all(project.join(".broomva")).unwrap();
+        let b = Bounds { machine_roots: vec![project.join(".broomva")], ..Bounds::default() };
+        assert!(b.holds_machine_root(&tmp.path().join("to-child/..")));
     }
 }

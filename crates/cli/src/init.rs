@@ -63,6 +63,11 @@ pub fn run(root: &Path, paths: &Paths, bounds: &Bounds) -> Result<Value> {
     if !root.is_dir() {
         bail!("{} is not a folder", root.display());
     }
+    if let Some(reason) = &bounds.lookup_error {
+        bail!("cannot tell this account's home from a project ({reason}), so init writes nothing");
+    }
+    // Checked and written as one resolved folder: `link/..` is where the link's target sits.
+    let root = &root.canonicalize()?;
     if bounds.is_home(root) {
         bail!("the workspace cannot be $HOME ({}): run `maestro init` inside a project folder", root.display());
     }
@@ -99,6 +104,15 @@ pub fn run(root: &Path, paths: &Paths, bounds: &Bounds) -> Result<Value> {
         if state == "created" {
             if !folder(&current_dir)? {
                 std::fs::create_dir(&current_dir)?;
+                // Now that it exists, an alias of a machine root (a symlink that resolved, a case
+                // alias) is the same file: take it back before anything is written inside.
+                if bounds.holds_machine_root(root) {
+                    let _ = std::fs::remove_dir(&current_dir);
+                    bail!(
+                        "{}/.broomva is a machine root, not a workspace: run `maestro init` inside a project folder",
+                        root.display()
+                    );
+                }
             }
             let dir = root.join(&rel);
             std::fs::create_dir(&dir)?;
@@ -128,4 +142,25 @@ pub fn print(v: &Value) {
     println!("  claude mcp add maestro -- maestro mcp");
     println!("                                   serve it to Claude Code, from this project");
     println!("  git add .broomva && git commit   reads default to origin/main once the project has one");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_home_that_cannot_be_read_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let paths = Paths::under(tmp.path());
+        let bounds = Bounds { lookup_error: Some("no password database".into()), ..Bounds::default() };
+        let err = run(&project, &paths, &bounds).unwrap_err().to_string();
+        assert!(err.contains("no password database"), "{err}");
+        assert!(!project.join(maestro_store::broomva_paths::REPO_DIR).exists());
+        assert!(!paths.work_root.exists());
+        // With the home known, the same call sets the project up.
+        run(&project, &paths, &Bounds::default()).unwrap();
+        assert!(project.join(maestro_store::broomva_paths::REPO_DIR).join("asks/.gitkeep").is_file());
+    }
 }
