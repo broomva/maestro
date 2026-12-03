@@ -18,6 +18,22 @@ shard=${MUTANT_SHARD:-0/1}
 [[ $shard =~ ^(0|[1-9][0-9]*)/([1-9][0-9]*)$ ]] && ((BASH_REMATCH[1] < BASH_REMATCH[2])) \
   || { echo "MUTANT_SHARD must be i/N with 0 <= i < N"; exit 3; }
 shard_i=${BASH_REMATCH[1]} shard_n=${BASH_REMATCH[2]}
+# MUTANT_SCOPE (BRO-4350) is `all` (the default), `none`, or space-separated path prefixes: only mutants
+# whose file starts with one of them run, as scripts/mutant-scope.py chooses for a pull request.
+# MUTANT_PACK=k then deals the selected mutants k per shard from the first shard on (the last
+# shard takes any overflow), so a shard with none exits before it builds anything. Unset, the
+# deal is i mod N over every mutant, as before.
+scope=${MUTANT_SCOPE-all} # unset is all; set and empty is refused below, never read as all
+pack=${MUTANT_PACK:-0}
+[[ $pack =~ ^(0|[1-9][0-9]*)$ ]] || { echo "MUTANT_PACK must be a whole number"; exit 3; }
+[[ $scope =~ [^[:space:]] ]] || { echo "MUTANT_SCOPE is empty: say all or none, or name path prefixes"; exit 3; }
+in_scope() { # file: whether the scope selects it
+  [ "$scope" = all ] && return 0
+  [ "$scope" = none ] && return 1
+  local prefix
+  for prefix in $scope; do [[ $1 == "$prefix"* ]] && return 0; done
+  return 1
+}
 
 copy=$(mktemp -d)
 trap 'rm -rf "$copy"' EXIT
@@ -58,14 +74,17 @@ if [ "$dependents" != "$listed" ]; then
   echo "maestro-flow's dependents are ($dependents), but its mutants run ($listed): update flow_dependents"; exit 3
 fi
 
-# A mutant only counts as killed against a suite that passes unmutated.
-if ! run_tests >log 2>&1; then
-  echo "baseline is red: fix the suite before reading any mutant verdict"; cat log; exit 2
-fi
-if ! timeout "$limit" python3 scripts/conformance/test_phase1.py >log 2>&1; then
-  echo "conformance baseline is red"; cat log; exit 2
-fi
-echo "baseline  green"
+# A mutant only counts as killed against a suite that passes unmutated. Run before this shard's
+# first mutant, so a shard the scope leaves empty builds nothing.
+baseline() {
+  if ! run_tests >log 2>&1; then
+    echo "baseline is red: fix the suite before reading any mutant verdict"; cat log; exit 2
+  fi
+  if ! timeout "$limit" python3 scripts/conformance/test_phase1.py >log 2>&1; then
+    echo "conformance baseline is red"; cat log; exit 2
+  fi
+  echo "baseline  green"
+}
 
 set +e
 failed=0 killed=0 total=0 seen=0
@@ -73,8 +92,16 @@ mutate() { # file, old, new[, crash]: the anchor must occur exactly once. `crash
   # abort that counts as a kill, for a guard whose whole purpose is to prevent it (`stack
   # overflow`): the runtime's own whole line plus the test process's SIGABRT, never a timeout.
   local file=$1 old=$2 new=$3 crash=${4:-} code caught
+  in_scope "$file" || return 0
   seen=$((seen + 1))
-  (((seen - 1) % shard_n == shard_i)) || return 0
+  if ((pack > 0)); then
+    local dealt=$(((seen - 1) / pack))
+    ((dealt < shard_n)) || dealt=$((shard_n - 1))
+    ((dealt == shard_i)) || return 0
+  else
+    (((seen - 1) % shard_n == shard_i)) || return 0
+  fi
+  ((total > 0)) || baseline
   total=$((total + 1))
   git checkout -q -- . && git clean -qfdx -e log -e .target || { echo "cannot reset the copy"; exit 3; }
   if ! python3 - "$file" "$old" "$new" <<'PY'
@@ -3182,6 +3209,11 @@ mutate crates/hosts/src/attribution.rs '    if proc_uids.contains(&ancestor_uid)
 mutate crates/hosts/src/attribution.rs '    if ancestor_mode & 0o002 != 0 {' '    if false {'
 mutate crates/hosts/src/attribution.rs '    if ancestor_mode & 0o020 != 0 && proc_gids.contains(&ancestor_gid) {' '    if false {'
 mutate crates/hosts/src/attribution.rs '        cur = anc.parent();' '        break;'
-echo "mutation  $killed of $total killed (shard $shard_i/$shard_n of $seen mutants)"
-[ "$total" -gt 0 ] || { echo "shard $shard_i/$shard_n ran no mutant"; failed=1; }
+echo "mutation  $killed of $total killed (shard $shard_i/$shard_n of $seen mutants, scope: $scope)"
+# Every shard has work on the full list; under a scope an empty shard is the point.
+if [ "$total" -eq 0 ]; then
+  echo "shard $shard_i/$shard_n ran no mutant"
+  [ "$scope" = all ] && failed=1
+  [ "$scope" != all ] && [ "$seen" -eq 0 ] && echo "the scope selects no mutant: nothing this change touches is guarded here"
+fi
 exit $failed

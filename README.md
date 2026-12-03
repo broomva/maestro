@@ -749,6 +749,8 @@ error for that name. Work under `$BROOMVA_HOME/work` is filed by kind,
 bash scripts/ci.sh             # the whole gate, as CI runs it (needs bun and network for parity)
 cargo test                     # the suite alone
 scripts/mutation-check.sh      # each guarded predicate's mutant must fail the suite (MUTANT_SHARD=i/N: every Nth)
+python3 scripts/mutant-scope.py --base origin/main   # the mutants this branch can affect, as a PR runs them
+MUTANT_SCOPE='crates/store/' scripts/mutation-check.sh   # only those mutants (MUTANT_PACK=k: k per shard)
 python3 scripts/parity-delegation.py --workspace ~/broomva   # the delegation and economy ports against the workspace's Python
 ```
 

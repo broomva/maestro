@@ -44,6 +44,16 @@ bash scripts/ci.sh   # fmt, clippy, tests, mutation check, plugin parity; CI run
                      # after fifty-six `mutants` jobs split the mutation check (MUTANT_SHARD=i/N)
 ```
 
+On a pull request those jobs run only the mutants the change can affect, as
+`scripts/mutant-scope.py` picks them: the mutants of each crate whose `src/` or `tests/` it
+changes; also those crates' dependencies and every mutant outside the crates when it changes an
+existing file in a touched crate's `tests/` in any way (only a new test target keeps its crate
+alone); and every mutant when it changes anything else that could move a verdict (the mutation
+script, whose list is shell code, the workflow, Cargo files, a crate's manifest or build
+script, a folder compiled into the crates, the scripts, any path not known to be inert). A
+push to main runs every mutant, so a regression only the whole list sees surfaces there
+(BRO-4350, owner decision 2026-12-03).
+
 A behaviour change ships with a test. A guard, such as an authority check, a drift rule or a
 degraded-source rule, ships with a test that fails when the guard is removed, and a line in
 `scripts/mutation-check.sh` that proves it.
