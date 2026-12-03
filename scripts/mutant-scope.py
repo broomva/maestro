@@ -9,12 +9,8 @@ request therefore runs:
   tests read, such as scripts/kernel-ready.py), when it changes an existing file in a touched
   crate's `tests/` in any way: an insertion alone (`#[ignore]`, `|| true`, an early `return`)
   can switch a test off. Only a new test target (a new `tests/<name>.rs`) keeps the crate alone;
-- the mutants of the crates whose mutants a change to scripts/mutation-check.sh adds or edits,
-  when that change is confined to the list of mutants and the list stays declarations: `mutate`
-  calls, path assignments (`name=crates/...`) to names the machinery does not use, and the one
-  `[ "$(uname -s)" = Linux ] &&` condition. Anything else (a change to the machinery, another
-  command, an assignment such as `failed=0`, a function) runs all;
-- every mutant when it changes anything else that could move a verdict: the workflow, Cargo
+- every mutant when it changes anything else that could move a verdict: scripts/mutation-check.sh
+  (its list is shell code, so no change to it can be read as harmless), the workflow, Cargo
   files, a crate's manifest, build script or other non-source file, a folder compiled into the
   crates, the scripts, or any path not known to be inert.
 
@@ -47,9 +43,6 @@ INERT = (
     re.compile(r"^LICENSE$"),
     re.compile(r"^\.github/workflows/(?!ci\.yml$)[^/]+$"),
 )
-# What the mutant list may run: `mutate`, a path assignment, and the one platform condition.
-PATH_ASSIGNMENT = re.compile(r"^([a-z][a-z0-9_]*)=((?:crates/|scripts/|\$([a-z][a-z0-9_]*)/)[A-Za-z0-9_./-]+)$")
-PLATFORM = '[ "$(uname -s)" = Linux ]'
 # A new test target keeps its crate alone: a file directly in tests/, not a module beside others.
 NEW_TARGET = re.compile(r"^crates/[^/]+/tests/[^/]+\.rs$")
 
@@ -59,17 +52,13 @@ def crate_of(path, deps):
     return m.group(1) if m and m.group(1) in deps else None
 
 
-def scope_of(changed, deps, script_crates=None):
+def scope_of(changed, deps):
     """`all`, `none`, or the sorted path prefixes. `changed` is (path, status) pairs, status as
     `git diff --name-status` gives it (A added, M modified, D deleted). `deps` maps a crate folder (`crates/x`) to the crate folders it depends on.
-    `script_crates` is what [`script_scope`] made of a change to mutation-check.sh."""
-    if script_crates == "all":
-        return "all"
-    crates = set(script_crates or ())
+    """
+    crates = set()
     weakened = set()
     for path, status in changed:
-        if path == MUTATION_CHECK and script_crates is not None:
-            continue
         if any(p.search(path) for p in INERT):
             continue
         crate = crate_of(path, deps)
@@ -127,77 +116,18 @@ def split_script(text):
     return "".join(lines[: end_def + 1]), "".join(lines[end_def + 1 : trailer]), "".join(lines[trailer:])
 
 
-class Machinery(Exception):
-    """The list is more than declarations: another command, an assignment that is not a path or
-    names a machinery variable, or a function (a redefined `mutate` included)."""
-
-
-def machinery_names(head, tail):
-    """Every variable the runner's machinery assigns or declares local: the list may not touch them."""
-    text = head + tail
-    names = set(re.findall(r"(?m)(?:^|[\s;(])([A-Za-z_][A-Za-z0-9_]*)=", text))
-    for decl in re.findall(r"(?m)\blocal\s+([^\n;]+)", text):
-        names.update(re.findall(r"([A-Za-z_][A-Za-z0-9_]*)(?:=|\s|$)", decl))
-    return names
-
-
 def mutants(text):
-    """Every mutant the list declares, as the tuple of all its arguments, in order, as bash itself
-    reads it: the list runs with a `mutate` that only prints. Raises [`Machinery`] when the list
-    defines a function or runs any other command."""
-    head, body, tail = split_script(text)
-    reserved = machinery_names(head, tail)
-    printer = "mutate() { printf 'M'; printf '\\037%s' \"$@\"; printf '\\036'; }"
-    prelude = printer + "\ntrap 'printf \"C\\037%s\\036\" \"$BASH_COMMAND\"' DEBUG\n"
-    epilogue = (
-        "\ntrap - DEBUG\nprintf 'F\\037%s\\036' \"$(declare -F | awk '{print $3}' | tr '\\n' ' ')\"\n"
-        "printf 'D\\037%s\\036' \"$(declare -f mutate)\"\n"
-    )
-    expected = subprocess.run(["bash", "-c", printer + "\ndeclare -f mutate"], check=True, capture_output=True, text=True).stdout
-    out = subprocess.run(
-        ["bash", "-s"], input=prelude + body + epilogue, cwd=REPO, check=True, capture_output=True, text=True
-    ).stdout
-    found = []
-    declared = set()
-    for record in out.split("\x1e")[:-1]:
-        kind, *fields = record.split("\x1f")
-        if kind == "M":
-            found.append(tuple(fields))
-        elif kind == "C":
-            command = fields[0] if fields else ""
-            assignment = PATH_ASSIGNMENT.match(command)
-            if command.startswith("mutate ") or command in (PLATFORM, "trap - DEBUG"):
-                continue
-            # A path, or a path under another path variable the list itself declared.
-            if assignment and assignment.group(1) not in reserved and assignment.group(3) not in reserved:
-                if assignment.group(3) is None or assignment.group(3) in declared:
-                    declared.add(assignment.group(1))
-                    continue
-            raise Machinery(command)
-        elif kind == "F" and set((fields[0] if fields else "").split()) - {"mutate"}:
-            raise Machinery(f"functions: {fields[0]}")
-        elif kind == "D" and (fields[0] if fields else "") + "\n" != expected:
-            raise Machinery("mutate is redefined")
-    return found
+    """Every mutant the list declares, as the tuple of all its arguments, in order, as bash reads
+    it: the list runs with a `mutate` that only prints. Used to count and check mutants only; a
+    change to the list is never read as harmless (any change to the script runs every mutant)."""
+    _, body, _ = split_script(text)
+    printer = "mutate() { printf 'M'; printf '\\037%s' \"$@\"; printf '\\036'; }\n"
+    out = subprocess.run(["bash", "-s"], input=printer + body, cwd=REPO, check=True, capture_output=True, text=True).stdout
+    return [tuple(r.split("\x1f")[1:]) for r in out.split("\x1e")[:-1] if r.startswith("M")]
 
 
 def mutant_files(text):
     return [m[0] for m in mutants(text)]
-
-
-def script_scope(old, new, deps):
-    """For a change to mutation-check.sh: `all` when its machinery changed, the list runs any
-    machinery, or a mutant it adds or edits is outside a known crate; else the crates of the
-    mutants it adds or edits (a set, maybe empty)."""
-    (old_head, _, old_tail), (new_head, _, new_tail) = split_script(old), split_script(new)
-    if old_head != new_head or old_tail != new_tail:
-        return "all"
-    try:
-        added = set(mutants(new)) - set(mutants(old))
-    except Machinery:
-        return "all"
-    crates = {crate_of(m[0], deps) for m in added}
-    return "all" if None in crates else crates
 
 
 def pack_for(scope, files, shards):
@@ -260,21 +190,9 @@ def selftest():
     old = head + "store=crates/store/src/lib.rs\nmutate $store 'a' 'b'\nmutate crates/flow/src/x.rs 'c' 'd' 'stack overflow'\n" + tail
     checks = [
         (mutant_files(old), ["crates/store/src/lib.rs", "crates/flow/src/x.rs"], "the list is read as bash reads it"),
-        (script_scope(old, old.replace(tail, "mutate crates/view/src/x.rs 'multi\nline' 'b'\n" + tail), deps), {"crates/view"}, "an added mutant scopes its crate"),
-        (script_scope(old.replace("mutate $store 'a' 'b'\n", ""), old, deps), {"crates/store"}, "a mutant added back scopes its crate"),
-        (script_scope(old, old.replace("mutate $store 'a' 'b'\n", ""), deps), set(), "a removed mutant scopes nothing"),
-        (script_scope(old, old.replace(" 'stack overflow'", ""), {**deps, "crates/flow": []}), {"crates/flow"}, "a changed crash argument scopes its crate"),
-        (script_scope(old, old.replace("echo run", "echo ran"), deps), "all", "a machinery change runs all"),
-        (script_scope(old, old.replace(tail, "run_tests() { true; }\n" + tail), deps), "all", "a function in the list runs all"),
-        (script_scope(old, old.replace(tail, "export LIMIT=1\n" + tail), deps), "all", "another command in the list runs all"),
-        (script_scope(old, old.replace(tail, "mutate scripts/x.sh 'a' 'b'\n" + tail), deps), "all", "a mutant outside the crates runs all"),
-        (script_scope(old, old.replace(tail, "failed=0\n" + tail), deps), "all", "a verdict reset runs all"),
-        (script_scope(old, old.replace(tail, "mutate() { :; }\n" + tail), deps), "all", "a redefined mutate runs all"),
-        (script_scope(old, old.replace(tail, "store=$HOME/x\n" + tail), deps), "all", "an assignment that is not a path runs all"),
-        (script_scope(old, old.replace(tail, "sub=$failed/x\n" + tail), deps), "all", "a path under a machinery variable runs all"),
-        (script_scope(old, old.replace(tail, 'other=crates/view/src/y.rs\nmutate $other \'e\' \'f\'\n' + tail), deps), {"crates/view"}, "a new path variable is a declaration"),
-        (scope_of([ok(MUTATION_CHECK), ok("crates/core/src/a.rs")], deps, {"crates/view"}), "crates/core/ crates/view/", "script crates join the rest"),
-        (scope_of([ok(MUTATION_CHECK)], deps, set()), "none", "only removals run nothing"),
+        (mutants(old)[1], ("crates/flow/src/x.rs", "c", "d", "stack overflow"), "a mutant keeps every argument"),
+        (scope_of([ok(MUTATION_CHECK)], deps), "all", "any change to the mutation script runs all"),
+        (scope_of([ok(MUTATION_CHECK), ok("crates/core/src/a.rs")], deps), "all", "with other changes too"),
         (pack_for("crates/store/", ["crates/store/a"] * 700, 56), 13, "the pack grows past 56 shards' worth"),
         (pack_for("crates/cli/", [], 56), PER_SHARD, "the pack is at least PER_SHARD"),
         (pack_for("all", [], 56), 0, "the full list deals i mod N"),
@@ -282,15 +200,11 @@ def selftest():
     for got, want, what in checks:
         if got != want:
             print(f"FAIL {what}: {got!r}, want {want!r}"); failed += 1
-    # The real list: read without machinery, and every mutant names a file that exists.
-    try:
-        real = mutant_files((REPO / MUTATION_CHECK).read_text())
-        unknown = sorted({f for f in real if not (REPO / f).is_file()})
-        if not real or unknown:
-            print(f"FAIL mutants name files that do not resolve: {unknown[:5]} of {len(real)}"); failed += 1
-    except Machinery as e:
-        real = []
-        print(f"FAIL the real list runs machinery: {e}"); failed += 1
+    # The real list: every mutant names a file that exists.
+    real = mutant_files((REPO / MUTATION_CHECK).read_text())
+    unknown = sorted({f for f in real if not (REPO / f).is_file()})
+    if not real or unknown:
+        print(f"FAIL mutants name files that do not resolve: {unknown[:5]} of {len(real)}"); failed += 1
     total = len(cases) + 1 + len(checks) + 1
     print(f"mutant-scope selftest: {total - failed} passed, {failed} failed ({len(real)} mutants listed)")
     return 1 if failed else 0
@@ -306,19 +220,9 @@ def main():
         return selftest()
     if not a.base:
         ap.error("--base is required")
-    # One base for the diff and for the old mutant list.
     base = git("merge-base", a.base, "HEAD").strip()
-    deps = workspace_deps()
-    changed = changed_files(base)
-    new = (REPO / MUTATION_CHECK).read_text()
-    script = None
-    if MUTATION_CHECK in {path for path, _ in changed}:
-        script = script_scope(git("show", f"{base}:{MUTATION_CHECK}"), new, deps)
-    scope = scope_of(changed, deps, script)
-    try:
-        pack = pack_for(scope, mutant_files(new), a.shards)
-    except Machinery:
-        scope, pack = "all", 0
+    scope = scope_of(changed_files(base), workspace_deps())
+    pack = pack_for(scope, mutant_files((REPO / MUTATION_CHECK).read_text()), a.shards)
     print(f"MUTANT_SCOPE={scope}")
     print(f"MUTANT_PACK={pack}")
     return 0
