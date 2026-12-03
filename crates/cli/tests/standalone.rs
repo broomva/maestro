@@ -424,10 +424,31 @@ fn init_checks_the_folder_it_writes_through_links_and_aliases() {
     std::os::unix::fs::symlink(m.project.join("l/../../../").join(REPO_DIR), scratch.join("deep-link")).unwrap();
     refused_with_root(&m, &scratch.join("deep-link"), &m.project);
     assert!(!m.project.join(REPO_DIR).exists(), "the .broomva init made was not taken back");
+    // One that resolves only once a child exists (`.broomva/asks/..`): taken back to nothing.
+    std::os::unix::fs::symlink(
+        m.project.join("l/../../../").join(REPO_DIR).join("asks/.."),
+        scratch.join("child-link"),
+    )
+    .unwrap();
+    refused_with_root(&m, &scratch.join("child-link"), &m.project);
+    assert!(!m.project.join(REPO_DIR).exists(), "init left entries in a machine root");
     // A case alias, on a volume that folds case (macOS by default).
     let probe = scratch.join("CaseProbe");
     std::fs::create_dir_all(&probe).unwrap();
     if scratch.join("caseprobe").exists() {
         refused_with_root(&m, &m.project.join(REPO_DIR.to_uppercase()), &m.project);
     }
+}
+
+#[test]
+fn a_configured_machine_root_that_already_holds_the_folders_is_refused() {
+    let m = machine();
+    let root = m.project.join(REPO_DIR);
+    for name in ["asks", "initiatives", "loops"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    // Every row would be "kept": only the check before any write can refuse it.
+    let o = maestro(&m.home, &m.project).env("BROOMVA_HOME", &root).arg("init").output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is a machine root"), "{}", String::from_utf8_lossy(&o.stderr));
 }

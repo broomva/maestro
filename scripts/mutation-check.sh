@@ -429,15 +429,16 @@ mutate crates/cli/src/init.rs '    if bounds.is_home(root) {' '    if false {'
 mutate crates/cli/src/init.rs '    if bounds.holds_machine_root(root) {
         bail!(' '    if false {
         bail!('
-mutate crates/cli/src/init.rs '            if bounds.holds_machine_root(root) {
-                let undo' '            if false {
-                let undo'
-mutate crates/cli/src/init.rs '                    match std::fs::remove_dir(&current_dir) {' '                    match Ok::<(), std::io::Error>(()) {'
+mutate crates/cli/src/init.rs '    if !bounds.holds_machine_root(root) {
+        return Ok(());' '    if true {
+        return Ok(());'
+mutate crates/cli/src/init.rs '        let removed = if path.is_dir() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) };' '        let removed = Ok::<(), std::io::Error>(());'
 mutate $paths '        return x.dev() == y.dev() && x.ino() == y.ino();' '        return false;'
 mutate $paths '            Ok(m) if m.file_type().is_symlink() && p.canonicalize().is_err() => {' '            Ok(m) if false => {'
 mutate $paths "    let home = record.rsplit(':').nth(1)?;" "    let home = record.split(':').nth(5)?;"
 mutate $paths '        let homes: Vec<PathBuf> = [env_home, account].into_iter().flatten().collect();' '        let homes: Vec<PathBuf> = [env_home].into_iter().flatten().collect();'
 mutate $paths '            Err(e) => (None, Some(e)),' '            Err(_) => (None, None),'
+mutate $paths '            Ok(None) => (None, Some("the password database has no home for this account".into())),' '            Ok(None) => (None, None),'
 mutate crates/cli/src/init.rs '    if let Some(reason) = &bounds.lookup_error {' '    if let Some(reason) = None::<&String> {'
 mutate $cli '    paths.auto_tree = cli.tree.is_none() && paths.workspace_origin == WorkspaceOrigin::Project;' '    paths.auto_tree = paths.workspace_origin == WorkspaceOrigin::Project;'
 mutate $store '    tree.has_ref("refs/remotes/origin/main").map(|exists| !exists)' '    Ok(true)'

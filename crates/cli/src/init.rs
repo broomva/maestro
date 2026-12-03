@@ -99,33 +99,24 @@ pub fn run(root: &Path, paths: &Paths, bounds: &Bounds) -> Result<Value> {
         };
         plan.push(row);
     }
+    // Everything this run creates, so a machine-root alias found after any step takes it all back.
+    let mut made: Vec<PathBuf> = Vec::new();
     let mut rows = Vec::new();
     for (name, rel, state) in plan {
         if state == "created" {
-            let created = !folder(&current_dir)? && {
+            if !folder(&current_dir)? {
                 std::fs::create_dir(&current_dir)?;
-                true
-            };
-            // Now that it exists, an alias of a machine root (a symlink that resolved, a case
-            // alias) is the same file: checked again before anything is written inside, and
-            // taken back if init made it.
-            if bounds.holds_machine_root(root) {
-                let undo = if created {
-                    match std::fs::remove_dir(&current_dir) {
-                        Ok(()) => String::new(),
-                        Err(e) => format!(" (and {} could not be removed: {e})", current_dir.display()),
-                    }
-                } else {
-                    String::new()
-                };
-                bail!(
-                    "{}/.broomva is a machine root, not a workspace{undo}: run `maestro init` inside a project folder",
-                    root.display()
-                );
+                made.push(current_dir.clone());
+                recheck(root, bounds, &made)?;
             }
             let dir = root.join(&rel);
             std::fs::create_dir(&dir)?;
-            std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(".gitkeep"))?;
+            made.push(dir.clone());
+            recheck(root, bounds, &made)?;
+            let keep = dir.join(".gitkeep");
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&keep)?;
+            made.push(keep);
+            recheck(root, bounds, &made)?;
         }
         rows.push(json!({ "name": name, "path": rel.display().to_string(), "state": state }));
     }
@@ -139,6 +130,26 @@ pub fn run(root: &Path, paths: &Paths, bounds: &Bounds) -> Result<Value> {
     rows.push(json!({ "name": "work", "path": work.display().to_string(), "state": state }));
     Ok(json!({ "workspace": root.display().to_string(), "folders": rows }))
 }
+/// Refuses, after taking back everything in `made` (newest first), when `root`'s `.broomva` has
+/// turned out to be a machine root: an alias (a symlink that resolved, a case alias) can name it
+/// only once something init created exists. Checked after every entry init creates.
+fn recheck(root: &Path, bounds: &Bounds, made: &[PathBuf]) -> Result<()> {
+    if !bounds.holds_machine_root(root) {
+        return Ok(());
+    }
+    let mut undo = String::new();
+    for path in made.iter().rev() {
+        let removed = if path.is_dir() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) };
+        if let Err(e) = removed {
+            undo.push_str(&format!(" ({} could not be removed: {e})", path.display()));
+        }
+    }
+    bail!(
+        "{}/.broomva is a machine root, not a workspace{undo}: run `maestro init` inside a project folder",
+        root.display()
+    )
+}
+
 /// The human form of [`run`]'s result, with what to do next.
 pub fn print(v: &Value) {
     println!("Maestro init  {}", v["workspace"].as_str().unwrap_or(""));
