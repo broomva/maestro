@@ -6,12 +6,14 @@ request therefore runs:
 
 - the mutants of each crate whose `src/` or `tests/` it changes;
 - also those crates' workspace dependencies and every mutant outside the crates (scripts that
-  tests read, such as scripts/kernel-ready.py), when it may weaken a test in a touched crate's
-  `tests/`: it removes or edits a line there, or adds one carrying a weakening marker
-  (`#[ignore`, `#[cfg`, `todo!`, `if false`, ...);
+  tests read, such as scripts/kernel-ready.py), when it changes an existing file in a touched
+  crate's `tests/` in any way: an insertion alone (`#[ignore]`, `|| true`, an early `return`)
+  can switch a test off. Only a new test target (a new `tests/<name>.rs`) keeps the crate alone;
 - the mutants of the crates whose mutants a change to scripts/mutation-check.sh adds or edits,
-  when that change is confined to the list of mutants (any change to the machinery, or a list
-  that defines a function or runs anything but `mutate`, assignments and `[` tests, runs all);
+  when that change is confined to the list of mutants and the list stays declarations: `mutate`
+  calls, path assignments (`name=crates/...`) to names the machinery does not use, and the one
+  `[ "$(uname -s)" = Linux ] &&` condition. Anything else (a change to the machinery, another
+  command, an assignment such as `failed=0`, a function) runs all;
 - every mutant when it changes anything else that could move a verdict: the workflow, Cargo
   files, a crate's manifest, build script or other non-source file, a folder compiled into the
   crates, the scripts, or any path not known to be inert.
@@ -45,10 +47,11 @@ INERT = (
     re.compile(r"^LICENSE$"),
     re.compile(r"^\.github/workflows/(?!ci\.yml$)[^/]+$"),
 )
-# An added test line that can switch a test off or hollow it out.
-WEAKENING = re.compile(r"#!?\[\s*(ignore|cfg)\b|\b(todo|unimplemented)!|\bif\s+false\b|process::exit|\breturn\s*;")
-# What the mutant list may run: `mutate`, assignments and `[` tests (one conditional mutant).
-LIST_COMMAND = re.compile(r"^(mutate |[A-Za-z_][A-Za-z0-9_]*=|\[ )")
+# What the mutant list may run: `mutate`, a path assignment, and the one platform condition.
+PATH_ASSIGNMENT = re.compile(r"^([a-z][a-z0-9_]*)=((?:crates/|scripts/|\$([a-z][a-z0-9_]*)/)[A-Za-z0-9_./-]+)$")
+PLATFORM = '[ "$(uname -s)" = Linux ]'
+# A new test target keeps its crate alone: a file directly in tests/, not a module beside others.
+NEW_TARGET = re.compile(r"^crates/[^/]+/tests/[^/]+\.rs$")
 
 
 def crate_of(path, deps):
@@ -57,14 +60,14 @@ def crate_of(path, deps):
 
 
 def scope_of(changed, deps, script_crates=None):
-    """`all`, `none`, or the sorted path prefixes. `changed` is (path, lines removed, lines added)
-    triples. `deps` maps a crate folder (`crates/x`) to the crate folders it depends on.
+    """`all`, `none`, or the sorted path prefixes. `changed` is (path, status) pairs, status as
+    `git diff --name-status` gives it (A added, M modified, D deleted). `deps` maps a crate folder (`crates/x`) to the crate folders it depends on.
     `script_crates` is what [`script_scope`] made of a change to mutation-check.sh."""
     if script_crates == "all":
         return "all"
     crates = set(script_crates or ())
     weakened = set()
-    for path, removed, added in changed:
+    for path, status in changed:
         if path == MUTATION_CHECK and script_crates is not None:
             continue
         if any(p.search(path) for p in INERT):
@@ -76,7 +79,7 @@ def scope_of(changed, deps, script_crates=None):
             crates.add(crate)
         elif path.startswith(f"{crate}/tests/"):
             crates.add(crate)
-            if removed or any(WEAKENING.search(line) for line in added):
+            if not (status == "A" and NEW_TARGET.match(path)):
                 weakened.add(crate)
         else:
             return "all"  # a manifest, a build script, assets, flows: read beyond the crate's own tests
@@ -125,33 +128,56 @@ def split_script(text):
 
 
 class Machinery(Exception):
-    """The list runs something other than `mutate`, assignments and `[` tests."""
+    """The list is more than declarations: another command, an assignment that is not a path or
+    names a machinery variable, or a function (a redefined `mutate` included)."""
+
+
+def machinery_names(head, tail):
+    """Every variable the runner's machinery assigns or declares local: the list may not touch them."""
+    text = head + tail
+    names = set(re.findall(r"(?m)(?:^|[\s;(])([A-Za-z_][A-Za-z0-9_]*)=", text))
+    for decl in re.findall(r"(?m)\blocal\s+([^\n;]+)", text):
+        names.update(re.findall(r"([A-Za-z_][A-Za-z0-9_]*)(?:=|\s|$)", decl))
+    return names
 
 
 def mutants(text):
     """Every mutant the list declares, as the tuple of all its arguments, in order, as bash itself
     reads it: the list runs with a `mutate` that only prints. Raises [`Machinery`] when the list
     defines a function or runs any other command."""
-    _, body, _ = split_script(text)
-    prelude = (
-        "mutate() { printf 'M'; printf '\\037%s' \"$@\"; printf '\\036'; }\n"
-        "trap 'printf \"C\\037%s\\036\" \"$BASH_COMMAND\"' DEBUG\n"
+    head, body, tail = split_script(text)
+    reserved = machinery_names(head, tail)
+    printer = "mutate() { printf 'M'; printf '\\037%s' \"$@\"; printf '\\036'; }"
+    prelude = printer + "\ntrap 'printf \"C\\037%s\\036\" \"$BASH_COMMAND\"' DEBUG\n"
+    epilogue = (
+        "\ntrap - DEBUG\nprintf 'F\\037%s\\036' \"$(declare -F | awk '{print $3}' | tr '\\n' ' ')\"\n"
+        "printf 'D\\037%s\\036' \"$(declare -f mutate)\"\n"
     )
-    epilogue = "\ntrap - DEBUG\nprintf 'F\\037%s\\036' \"$(declare -F | awk '{print $3}' | tr '\\n' ' ')\"\n"
+    expected = subprocess.run(["bash", "-c", printer + "\ndeclare -f mutate"], check=True, capture_output=True, text=True).stdout
     out = subprocess.run(
         ["bash", "-s"], input=prelude + body + epilogue, cwd=REPO, check=True, capture_output=True, text=True
     ).stdout
     found = []
+    declared = set()
     for record in out.split("\x1e")[:-1]:
         kind, *fields = record.split("\x1f")
         if kind == "M":
             found.append(tuple(fields))
         elif kind == "C":
             command = fields[0] if fields else ""
-            if not LIST_COMMAND.match(command) and command != "trap - DEBUG":
-                raise Machinery(command)
+            assignment = PATH_ASSIGNMENT.match(command)
+            if command.startswith("mutate ") or command in (PLATFORM, "trap - DEBUG"):
+                continue
+            # A path, or a path under another path variable the list itself declared.
+            if assignment and assignment.group(1) not in reserved and assignment.group(3) not in reserved:
+                if assignment.group(3) is None or assignment.group(3) in declared:
+                    declared.add(assignment.group(1))
+                    continue
+            raise Machinery(command)
         elif kind == "F" and set((fields[0] if fields else "").split()) - {"mutate"}:
             raise Machinery(f"functions: {fields[0]}")
+        elif kind == "D" and (fields[0] if fields else "") + "\n" != expected:
+            raise Machinery("mutate is redefined")
     return found
 
 
@@ -186,33 +212,28 @@ def git(*args):
 
 
 def changed_files(base):
-    """(path, lines removed, lines added) for every path changed between `base` and HEAD. A
-    binary file counts as removed lines."""
+    """(path, status) for every path changed between `base` and HEAD (A, M or D; no renames)."""
     changed = []
-    for line in git("diff", "--numstat", "--no-renames", base, "HEAD").splitlines():
-        _, removed, path = line.split("\t", 2)
-        added = []
-        if "/tests/" in path:
-            added = [
-                l[1:] for l in git("diff", "-U0", "--no-renames", base, "HEAD", "--", path).splitlines()
-                if l.startswith("+") and not l.startswith("+++")
-            ]
-        changed.append((path, 1 if removed == "-" else int(removed), added))
+    for line in git("diff", "--name-status", "--no-renames", base, "HEAD").splitlines():
+        status, path = line.split("\t", 1)
+        changed.append((path, status[0]))
     return changed
 
 
 def selftest():
+    # A chain (cli -> mcp -> store -> core), so dependencies are reached only by walking.
     deps = {"crates/core": [], "crates/store": ["crates/core"], "crates/mcp": ["crates/store"],
-            "crates/view": ["crates/store"], "crates/cli": ["crates/mcp", "crates/view", "crates/store", "crates/core"]}
-    ok = lambda path, removed=0, added=(): (path, removed, list(added))  # noqa: E731
+            "crates/view": ["crates/store"], "crates/cli": ["crates/mcp", "crates/view"]}
+    ok = lambda path, status="M": (path, status)  # noqa: E731
+    wide = "crates/cli/ crates/core/ crates/mcp/ crates/store/ crates/view/ scripts/"
     cases = [
-        ([ok("crates/store/src/paths.rs", 9)], "crates/store/"),
-        ([ok("crates/cli/tests/standalone.rs", 0, ["    assert!(x);"])], "crates/cli/"),
-        ([ok("crates/cli/tests/standalone.rs", 3)], "crates/cli/ crates/core/ crates/mcp/ crates/store/ crates/view/ scripts/"),
-        ([ok("crates/cli/tests/kernel_ready.rs", 0, ["#[ignore]"])], "crates/cli/ crates/core/ crates/mcp/ crates/store/ crates/view/ scripts/"),
-        ([ok("crates/cli/tests/a.rs", 0, ["    return;"])], "crates/cli/ crates/core/ crates/mcp/ crates/store/ crates/view/ scripts/"),
-        ([ok("README.md", 4), ok("docs/x.md"), ok(".github/workflows/release.yml")], "none"),
-        ([ok("crates/view/src/a.rs", 1), ok("AGENTS.md", 2)], "crates/view/"),
+        ([ok("crates/store/src/paths.rs")], "crates/store/"),
+        ([ok("crates/cli/tests/new_target.rs", "A")], "crates/cli/"),
+        ([ok("crates/cli/tests/standalone.rs")], wide),
+        ([ok("crates/cli/tests/gone.rs", "D")], wide),
+        ([ok("crates/cli/tests/common/mod.rs", "A")], wide),
+        ([ok("README.md"), ok("docs/x.md"), ok(".github/workflows/release.yml")], "none"),
+        ([ok("crates/view/src/a.rs"), ok("AGENTS.md")], "crates/view/"),
         ([ok("scripts/mutation-check.sh")], "all"),
         ([ok(".github/workflows/ci.yml")], "all"),
         ([ok("Cargo.lock")], "all"),
@@ -230,12 +251,12 @@ def selftest():
         if got != want:
             print(f"FAIL {[c[0] for c in changed]}: {got!r}, want {want!r}")
             failed += 1
-    # Adding a changed path never takes a crate out of the scope.
-    weak = [ok("crates/cli/tests/a.rs", 1)]
+    # Adding a changed path never takes a crate out of the scope (mcp reached, then touched too).
+    weak = [ok("crates/cli/tests/a.rs")]
     if set(scope_of(weak, deps).split()) - set(scope_of(weak + [ok("crates/mcp/src/a.rs")], deps).split()):
         print("FAIL adding a path removed a crate from the scope"); failed += 1
-    head = "set -e\nmutate() { # the real one\n  echo run\n}\n"
-    tail = 'echo "mutation  done"\nexit 0\n'
+    head = "set -e\nfailed=0\nmutate() { # the real one\n  local file=$1\n  echo run\n}\n"
+    tail = 'echo "mutation  done"\nexit $failed\n'
     old = head + "store=crates/store/src/lib.rs\nmutate $store 'a' 'b'\nmutate crates/flow/src/x.rs 'c' 'd' 'stack overflow'\n" + tail
     checks = [
         (mutant_files(old), ["crates/store/src/lib.rs", "crates/flow/src/x.rs"], "the list is read as bash reads it"),
@@ -247,8 +268,13 @@ def selftest():
         (script_scope(old, old.replace(tail, "run_tests() { true; }\n" + tail), deps), "all", "a function in the list runs all"),
         (script_scope(old, old.replace(tail, "export LIMIT=1\n" + tail), deps), "all", "another command in the list runs all"),
         (script_scope(old, old.replace(tail, "mutate scripts/x.sh 'a' 'b'\n" + tail), deps), "all", "a mutant outside the crates runs all"),
-        (scope_of([ok(MUTATION_CHECK), ok("crates/core/src/a.rs", 1)], deps, {"crates/view"}), "crates/core/ crates/view/", "script crates join the rest"),
-        (scope_of([ok(MUTATION_CHECK, 2)], deps, set()), "none", "only removals run nothing"),
+        (script_scope(old, old.replace(tail, "failed=0\n" + tail), deps), "all", "a verdict reset runs all"),
+        (script_scope(old, old.replace(tail, "mutate() { :; }\n" + tail), deps), "all", "a redefined mutate runs all"),
+        (script_scope(old, old.replace(tail, "store=$HOME/x\n" + tail), deps), "all", "an assignment that is not a path runs all"),
+        (script_scope(old, old.replace(tail, "sub=$failed/x\n" + tail), deps), "all", "a path under a machinery variable runs all"),
+        (script_scope(old, old.replace(tail, 'other=crates/view/src/y.rs\nmutate $other \'e\' \'f\'\n' + tail), deps), {"crates/view"}, "a new path variable is a declaration"),
+        (scope_of([ok(MUTATION_CHECK), ok("crates/core/src/a.rs")], deps, {"crates/view"}), "crates/core/ crates/view/", "script crates join the rest"),
+        (scope_of([ok(MUTATION_CHECK)], deps, set()), "none", "only removals run nothing"),
         (pack_for("crates/store/", ["crates/store/a"] * 700, 56), 13, "the pack grows past 56 shards' worth"),
         (pack_for("crates/cli/", [], 56), PER_SHARD, "the pack is at least PER_SHARD"),
         (pack_for("all", [], 56), 0, "the full list deals i mod N"),
@@ -286,7 +312,7 @@ def main():
     changed = changed_files(base)
     new = (REPO / MUTATION_CHECK).read_text()
     script = None
-    if MUTATION_CHECK in {path for path, _, _ in changed}:
+    if MUTATION_CHECK in {path for path, _ in changed}:
         script = script_scope(git("show", f"{base}:{MUTATION_CHECK}"), new, deps)
     scope = scope_of(changed, deps, script)
     try:
