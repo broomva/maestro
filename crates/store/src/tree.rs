@@ -346,6 +346,20 @@ impl Tree {
     }
 }
 
+/// `git rev-parse --show-toplevel` from `dir`, run as every store read runs git (the caller's
+/// `GIT_*` discovery settings cleared), as git prints it without its one closing line feed.
+pub fn show_toplevel(dir: &Path) -> Option<Vec<u8>> {
+    let out = git_command(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut bytes = out.stdout;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
 /// The most bytes [`remote_ref`] reads of `git ls-remote`'s output, and of its error.
 pub const MAX_LS_REMOTE: usize = 4096;
 

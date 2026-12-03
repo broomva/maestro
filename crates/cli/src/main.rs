@@ -9,12 +9,13 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use maestro_core::authority::{Authority, INVARIANTS, OwnerVerb, UNDO_MS};
 use maestro_core::session::{Harness, Node, NodeId, Surface, harness_capabilities, surface_capabilities};
-use maestro_store::{Paths, Store, TreeSource};
+use maestro_store::{Paths, Store, TreeSource, WorkspaceOrigin};
 use serde_json::{Value, json};
 use std::io::Read as _;
 use std::path::PathBuf;
 
 mod broker_cmd;
+mod init;
 mod port;
 // The build commit's parsing, which build.rs includes; compiled here only for its tests.
 #[cfg(test)]
@@ -33,9 +34,11 @@ struct Cli {
     /// workspace root (BROOMVA_WORKSPACE, then MAESTRO_WORKSPACE, then BSTACK_WORKSPACE, then ~/broomva).
     #[arg(long, global = true)]
     workspace: Option<PathBuf>,
-    /// Read the workspace at a git revision (`origin/main`, the home rule) or `worktree`.
-    #[arg(long, global = true, env = "MAESTRO_TREE", default_value = "origin/main")]
-    tree: String,
+    /// Read the workspace at a git revision (`origin/main`, the home rule) or `worktree`. Default:
+    /// `origin/main`; in a project found from the current folder (no workspace configured), the
+    /// working tree when `origin/main` does not resolve there.
+    #[arg(long, global = true, env = "MAESTRO_TREE")]
+    tree: Option<String>,
     /// Print machine-readable JSON.
     #[arg(long, global = true)]
     json: bool,
@@ -69,6 +72,9 @@ impl SkillArgs {
 enum Command {
     /// Counts across the control plane.
     Snapshot,
+    /// Set up a project for Maestro: the empty folders it reads (.broomva/asks, initiatives, loops)
+    /// and this machine's work root. Writes no ledger entry; what exists is kept.
+    Init,
     /// Holds on the owner: the Needs you list.
     Needs {
         #[arg(long)]
@@ -613,9 +619,15 @@ enum Format {
 }
 
 fn store(cli: &Cli) -> Result<Store> {
-    let paths = Paths::from_env_with(cli.workspace.clone()).map_err(|e| anyhow::anyhow!("the path registry: {e}"))?;
-    let source: TreeSource = cli.tree.parse().map_err(|e: String| anyhow::anyhow!("--tree: {e}"))?;
-    Ok(Store::new(paths, source))
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let mut paths =
+        Paths::resolve(cli.workspace.clone(), &cwd).map_err(|e| anyhow::anyhow!("the path registry: {e}"))?;
+    // A project found from the current folder, with no tree asked for, reads its working tree
+    // while `origin/main` is confirmed absent (no remote yet), decided again per store (BRO-4317).
+    paths.auto_tree = cli.tree.is_none() && paths.workspace_origin == WorkspaceOrigin::Project;
+    let source: TreeSource =
+        cli.tree.as_deref().unwrap_or("origin/main").parse().map_err(|e: String| anyhow::anyhow!("--tree: {e}"))?;
+    Ok(Store::for_read(paths, source))
 }
 
 /// Two instances `flow spine --against` does not compare, since they run different definitions:
@@ -783,6 +795,7 @@ fn main() -> std::process::ExitCode {
         Command::Broker { url, command } => {
             return exit(broker_cmd::run(cli.json, url.as_deref(), command));
         }
+        Command::Init => return exit(init_cmd(&cli)),
         Command::Flow { command: FlowCommand::DriverSkill { definition, out, check } } => {
             return exit(driver_skill(cli.json, definition, out.as_deref(), *check));
         }
@@ -1305,7 +1318,10 @@ fn read(cli: &Cli, store: &Store) -> Result<()> {
         return Ok(());
     }
     match tool {
-        "maestro_snapshot" => human_snapshot(&v),
+        "maestro_snapshot" => {
+            human_snapshot(&v);
+            setup_hint(&store.paths);
+        }
         "maestro_needs_list" => {
             print_errors(&v);
             let Some(list) = v["data"].as_array().cloned() else {
@@ -1390,6 +1406,46 @@ fn read(cli: &Cli, store: &Store) -> Result<()> {
         _ => println!("{v}"),
     }
     Ok(())
+}
+
+/// `maestro init`, in `--workspace` or the project around the current folder.
+fn init_cmd(cli: &Cli) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let home = maestro_store::paths::effective_home();
+    let root = init::target(cli.workspace.as_deref(), &cwd, home.as_deref());
+    let paths = Paths::from_env_with(Some(root.clone())).map_err(|e| anyhow::anyhow!("the path registry: {e}"))?;
+    let v = init::run(&root, &paths, home.as_deref())?;
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        init::print(&v);
+    }
+    Ok(())
+}
+
+/// Where the snapshot's workspace came from, when it is not the configured one (BRO-4317).
+fn setup_hint(paths: &Paths) {
+    match paths.workspace_origin {
+        WorkspaceOrigin::Project => {
+            println!("  workspace    {} (this project: no workspace is configured)", paths.workspace.display());
+            // Set up where the registry reads it: `.broomva/loops` has no legacy place.
+            let set_up = |name: &str| {
+                maestro_store::broomva_paths::repo_rels(name)
+                    .is_ok_and(|rels| rels.iter().any(|rel| paths.workspace.join(rel).is_dir()))
+            };
+            if !init::WORKSPACE_NAMES.iter().all(|n| set_up(n)) || !paths.work_root.is_dir() {
+                println!("Run `maestro init` here to create the folders Maestro reads.");
+            }
+        }
+        WorkspaceOrigin::Missing => {
+            println!();
+            println!("No workspace found: {} does not exist, and no folder above this one", paths.workspace.display());
+            println!("holds .broomva/ or .control/. To set one up:");
+            println!("  maestro init                     in a project folder: creates what Maestro reads");
+            println!("  BROOMVA_WORKSPACE=<checkout>     or point Maestro at an existing workspace");
+        }
+        _ => {}
+    }
 }
 
 fn human_snapshot(v: &Value) {

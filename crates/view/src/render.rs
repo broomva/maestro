@@ -95,7 +95,7 @@ impl Ctx<'_> {
 
     pub(crate) fn main_asks(&self) -> &Section<Vec<maestro_store::LedgerFile>> {
         self.main_asks.get_or_init(|| {
-            if self.store.reads_worktree() && self.store.has_git_checkout() {
+            if self.store.asks_from_main() {
                 Store::new(self.store.paths.clone(), maestro_store::TreeSource::GitRev("origin/main".into()))
                     .asks_at_tree()
             } else {

@@ -1269,6 +1269,23 @@ pub const RESOURCES: &[(&str, &str, &str)] = &[
 /// A long-lived server. It keeps where to read, never what it read: each request
 /// builds its own [`Store`], so a git revision resolves anew per call and the server
 /// follows `origin/main` as it moves instead of answering from the commit it started on.
+/// What the instructions add when the workspace is not the configured one (BRO-4317), so an agent
+/// on a machine outside the Broomva workspace learns why every read is unread and what sets it up.
+pub fn setup_note(paths: &maestro_store::Paths) -> Option<&'static str> {
+    match paths.workspace_origin {
+        maestro_store::WorkspaceOrigin::Missing => Some(
+            " No workspace is set up here, so every read reports its source as unread: run \
+             `maestro init` in the project, or set BROOMVA_WORKSPACE to a workspace checkout, then \
+             restart this server.",
+        ),
+        maestro_store::WorkspaceOrigin::Project => Some(
+            " The workspace is the project this server started in (.broomva/ or .control/), read \
+             from its working tree until it has an origin/main.",
+        ),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub struct MaestroServer {
     paths: Arc<maestro_store::Paths>,
@@ -1287,7 +1304,7 @@ impl MaestroServer {
     pub fn new(store: Store) -> Self {
         Self {
             paths: Arc::new(store.paths),
-            source: store.tree.source,
+            source: store.requested.clone(),
             hosts: Arc::new(maestro_hosts::SurfaceRegistry::from_env()),
             ambient: Ambient::Caller,
             skills: None,
@@ -1391,7 +1408,7 @@ impl MaestroServer {
 
     /// The store one request reads: resolved now, consistent within the request.
     pub fn store(&self) -> Store {
-        Store::new((*self.paths).clone(), self.source.clone())
+        Store::for_read((*self.paths).clone(), self.source.clone())
     }
 
     /// Run one tool against a store resolved for this call and this server's retained `SurfaceRegistry`.
@@ -1534,6 +1551,9 @@ impl ServerHandler for MaestroServer {
              owner's app."
                 .to_string(),
         );
+        if let Some(note) = setup_note(&self.paths) {
+            info.instructions.get_or_insert_default().push_str(note);
+        }
         info
     }
 

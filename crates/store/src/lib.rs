@@ -44,7 +44,7 @@ struct Layout {
     shadowed: Vec<String>,
 }
 
-pub use paths::{Paths, UNFILED, WorkLayout};
+pub use paths::{Paths, UNFILED, WorkLayout, WorkspaceOrigin};
 pub use tree::{Tree, TreeSource};
 
 /// The workspace names Maestro reads, as the path registry names them.
@@ -83,6 +83,9 @@ pub struct LedgerFile {
 #[derive(Debug, Clone)]
 pub struct Store {
     pub paths: Paths,
+    /// The tree asked for, before [`Paths::auto_tree`] chose the working tree: what a long-lived
+    /// server builds each request's store from, so the choice is made again every time.
+    pub requested: TreeSource,
     pub tree: Tree,
     /// What the registry's rule needs to know about this store's tree, read once.
     layout: OnceLock<Result<Layout, String>>,
@@ -90,6 +93,10 @@ pub struct Store {
     pub(crate) cache_asks: bool,
     ask_tree: OnceLock<Section<Vec<LedgerFile>>>,
     answer_branches: OnceLock<Vec<(&'static str, &'static str, Store)>>,
+    /// [`origin_main_absent`] as [`Store::for_read`] decided it for this request, so the tree it
+    /// reads and where its asks come from never disagree across a fetch (BRO-4317). Unset on a
+    /// store built by [`Store::new`], which asks again on every read.
+    main_absent: OnceLock<bool>,
 }
 
 impl Store {
@@ -100,15 +107,48 @@ impl Store {
         if let Ok(abs) = std::path::absolute(&paths.workspace) {
             paths.workspace = views::lexical(&abs);
         }
+        let requested = source.clone();
         let tree = Tree::resolved(paths.workspace.clone(), source);
         Self {
             paths,
+            requested,
             tree,
             layout: OnceLock::new(),
             cache_asks: false,
             ask_tree: OnceLock::new(),
             answer_branches: OnceLock::new(),
+            main_absent: OnceLock::new(),
         }
+    }
+
+    /// The store a CLI command or an MCP request reads: as [`Store::new`], except that with
+    /// [`Paths::auto_tree`] and `origin/main` confirmed absent it reads the working tree. Only
+    /// these read entry points choose so; every other store (filing, the flow kernel, the asks
+    /// redirect) reads exactly the tree it names (BRO-4317).
+    pub fn for_read(paths: Paths, source: TreeSource) -> Self {
+        let workspace = std::path::absolute(&paths.workspace).map(|a| views::lexical(&a)).unwrap_or_default();
+        // Probed only where the answer is used: the automatic choice, or a project's working-tree
+        // asks. An explicit revision reads that revision and never touches origin/main.
+        let needed = (paths.auto_tree && is_origin_main(&source))
+            || (paths.workspace_origin == WorkspaceOrigin::Project && source == TreeSource::WorkingTree);
+        let probe = needed.then(|| origin_main_probe(&workspace));
+        let auto = paths.auto_tree && is_origin_main(&source) && matches!(probe, Some(Ok(true)));
+        let mut store = Self::new(paths, if auto { TreeSource::WorkingTree } else { source.clone() });
+        store.requested = source;
+        match probe {
+            Some(Ok(absent)) => {
+                let _ = store.main_absent.set(absent);
+            }
+            // Not absence: the read stays at origin/main, and says why it could not choose.
+            Some(Err(reason)) => {
+                let _ = store.main_absent.set(false);
+                if let Some(unresolved) = &mut store.tree.unresolved {
+                    unresolved.push_str(&format!("; and whether origin/main exists is unknown: {reason}"));
+                }
+            }
+            None => {}
+        }
+        store
     }
 
     /// A single read request pins overlay refs and reuses immutable git ledgers.
@@ -116,17 +156,29 @@ impl Store {
     pub fn read_scope(&self) -> Self {
         Self {
             paths: self.paths.clone(),
+            requested: self.requested.clone(),
             tree: self.tree.clone(),
             layout: OnceLock::new(),
             cache_asks: true,
             ask_tree: OnceLock::new(),
             answer_branches: OnceLock::new(),
+            main_absent: self.main_absent.clone(),
         }
     }
 
     /// Whether this store reads the working tree itself, not a git revision.
     pub fn reads_worktree(&self) -> bool {
         self.tree.source == TreeSource::WorkingTree
+    }
+
+    /// Whether asks are read at `origin/main` though this store reads the working tree: in any git
+    /// checkout, except a project found from the current folder that has no `origin/main` yet,
+    /// whose working tree is the only record it has (BRO-4317).
+    pub fn asks_from_main(&self) -> bool {
+        self.reads_worktree()
+            && self.has_git_checkout()
+            && !(self.paths.workspace_origin == WorkspaceOrigin::Project
+                && self.main_absent.get().copied().unwrap_or_else(|| origin_main_absent(&self.paths.workspace)))
     }
 
     /// Whether the workspace has a git marker, including a broken or unreadable one.
@@ -247,7 +299,7 @@ impl Store {
         if !self.cache_asks {
             return self.read_scope().asks();
         }
-        if self.reads_worktree() && self.has_git_checkout() {
+        if self.asks_from_main() {
             return Store::new(self.paths.clone(), TreeSource::GitRev("origin/main".into())).asks();
         }
         let mut base = self.asks_at_tree();
@@ -364,11 +416,13 @@ impl Store {
     fn from_tree(paths: Paths, tree: Tree, cache_asks: bool) -> Self {
         Self {
             paths,
+            requested: tree.source.clone(),
             tree,
             layout: OnceLock::new(),
             cache_asks,
             ask_tree: OnceLock::new(),
             answer_branches: OnceLock::new(),
+            main_absent: OnceLock::new(),
         }
     }
 
@@ -435,7 +489,7 @@ impl Store {
 
     /// One ledger overlaid with the current and legacy branch refs, without listing other ledgers.
     pub fn ask_ledger_overlay(&self, file: &str) -> Result<Option<AskLedger>, String> {
-        if self.reads_worktree() && self.has_git_checkout() {
+        if self.asks_from_main() {
             return Store::new(self.paths.clone(), TreeSource::GitRev("origin/main".into())).ask_ledger_overlay(file);
         }
         let mut ledger = self.ask_ledger(file)?;
@@ -678,6 +732,30 @@ impl Store {
 /// lies in the last `3 * limit + 3` bytes and only those are read, except when no line break
 /// follows the cut: then the tail is the whole file, as `indexOf` giving -1 makes it there.
 /// One ledger's text read as [`Store::asks`] reads each; an entry that does not read is an error.
+fn is_origin_main(source: &TreeSource) -> bool {
+    matches!(source, TreeSource::GitRev(rev) if rev == "origin/main")
+}
+
+/// Whether `origin/main` is confirmed absent in `workspace` (BRO-4317): the folder is no git
+/// checkout, or `origin/main` names no commit and `git show-ref --exists` (git 2.43, which the
+/// ask overlays need too) says `refs/remotes/origin/main` does not exist. A ref git cannot read, or a git that does not run, is not absence: the read at
+/// `origin/main` then reports its error instead of a working tree that looks healthy.
+pub fn origin_main_absent(workspace: &Path) -> bool {
+    origin_main_probe(workspace) == Ok(true)
+}
+
+/// [`origin_main_absent`], with why git could not say: `Ok(false)` when origin/main resolves.
+fn origin_main_probe(workspace: &Path) -> Result<bool, String> {
+    if std::fs::symlink_metadata(workspace.join(".git")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(true);
+    }
+    let tree = Tree::resolved(workspace.to_path_buf(), TreeSource::GitRev("origin/main".into()));
+    if tree.commit.is_some() {
+        return Ok(false);
+    }
+    tree.has_ref("refs/remotes/origin/main").map(|exists| !exists)
+}
+
 pub(crate) fn ask_ledger_of(rel: &str, text: &str) -> Result<AskLedger, String> {
     let doc = yaml::parse(text).map_err(|e| format!("{rel}: {e}"))?.value;
     let (ledger, bad) = AskLedger::from_value(doc).map_err(|e| format!("{rel}: {e}"))?;

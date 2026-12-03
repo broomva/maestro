@@ -362,7 +362,8 @@ mutate $page "        match self.tree.strip_prefix(\"git:\").and_then(|t| t.rspl
 # SIGTERM is a clean stop. (The handler-before-readiness order is held by a probabilistic test,
 # sigterm_right_after_the_readiness_line_is_a_clean_stop: under this harness's load the race closes.)
 mutate $cli 'let mut term = signal(SignalKind::terminate())?;' 'let mut term = signal(SignalKind::user_defined1())?;'
-mutate $mcp 'source: store.tree.source,' 'source: store.tree.commit.clone().map_or(store.tree.source, maestro_store::TreeSource::GitRev),'
+mutate $mcp 'source: store.requested.clone(),' 'source: store.tree.commit.clone().map_or(store.requested.clone(), maestro_store::TreeSource::GitRev),'
+mutate $mcp 'source: store.requested.clone(),' 'source: store.tree.source.clone(),'
 mutate $http 'None => Ok(Self::loopback()),' 'None => Self::named("100.64.0.1:7171".parse().unwrap()),'
 mutate $http 'SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_PORT)' 'SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_PORT)'
 
@@ -383,6 +384,18 @@ mutate $paths 'if same_dir(&self.work_root, &self.broomva_home.join(machine_rel(
 mutate $paths "let plain = !stream.is_empty() && !stream.starts_with('.') && " 'let plain = !stream.is_empty() && '
 mutate $paths '.or_else(|| configured_work_root(&config.join("config.json")))' ''
 mutate $doctor '            if sha == REGISTRY_SHA256 {' '            if true {'
+# Outside the Broomva workspace (BRO-4317): home is never a project, the default or a variable
+# wins over the project, an explicit tree is kept, and only a remote-less project reads its asks
+# from the working tree.
+mutate $paths '        if home.is_some_and(|h| same_dir(dir, h)) {' '        if false {'
+mutate $paths '        if std::fs::symlink_metadata(&default).is_ok() {' '        if false {'
+mutate $cli '    paths.auto_tree = cli.tree.is_none() && paths.workspace_origin == WorkspaceOrigin::Project;' '    paths.auto_tree = paths.workspace_origin == WorkspaceOrigin::Project;'
+mutate $store '    tree.has_ref("refs/remotes/origin/main").map(|exists| !exists)' '    Ok(true)'
+mutate $tree '    let out = git_command(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;' '    let out = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;'
+mutate $store '            && !(self.paths.workspace_origin == WorkspaceOrigin::Project' '            && !(true'
+mutate crates/cli/src/init.rs '        && same(root, home)' '        && false'
+mutate crates/cli/src/init.rs '            _ => bail!("both {} exist: the registry reads neither until one is removed", found.join(" and ")),' '            _ => (name, PathBuf::from(&found[0]), "kept"),'
+mutate crates/cli/src/init.rs '        Ok(m) if m.file_type().is_symlink() => {' '        Ok(m) if false => {'
 mutate $doctor 'Ok(text) if text == VENDORED_READER => {' 'Ok(_) => {'
 mutate $cli 'if checks.iter().any(|c| c.status != Status::Ok) {' 'if checks.iter().any(|c| c.status == Status::Stale) {'
 # git reads the repo at the root alone: no inherited GIT_DIR, and the root is a top level.
@@ -1906,11 +1919,11 @@ mutate $ledger '    command.env_remove("GH_REPO").env_remove("GH_HOST").current_
 mutate $ledger '    command.env_remove("GH_REPO").env_remove("GH_HOST").current_dir(dir);' '    command.env_remove("GH_REPO").current_dir(dir);'
 mutate $ledger '    if changed != rel || committed != bytes {' '    if false {'
 mutate $store '        if !main || base.data.is_none() {' '        if true {'
-mutate $store '        if self.reads_worktree() && self.has_git_checkout() {
+mutate $store '        if self.asks_from_main() {
             return Store::new(self.paths.clone(), TreeSource::GitRev("origin/main".into())).asks();' '        if false {
             return Store::new(self.paths.clone(), TreeSource::GitRev("origin/main".into())).asks();'
 mutate $store '    pub fn ask_ledger_overlay(&self, file: &str) -> Result<Option<AskLedger>, String> {
-        if self.reads_worktree() && self.has_git_checkout() {' '    pub fn ask_ledger_overlay(&self, file: &str) -> Result<Option<AskLedger>, String> {
+        if self.asks_from_main() {' '    pub fn ask_ledger_overlay(&self, file: &str) -> Result<Option<AskLedger>, String> {
         if false {'
 mutate $store '        !std::fs::symlink_metadata(self.paths.workspace.join(".git"))
             .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)' '        self.paths.workspace.join(".git").exists()'
