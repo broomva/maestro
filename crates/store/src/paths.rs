@@ -36,8 +36,9 @@ pub struct Paths {
     /// Where [`Paths::workspace`] came from.
     pub workspace_origin: WorkspaceOrigin,
     /// Read the working tree instead of `origin/main` when `origin/main` is confirmed absent: set
-    /// for a [`WorkspaceOrigin::Project`] read with no tree asked for. [`crate::Store::new`] decides
-    /// each time it is built, so a long-lived server follows the project's first fetch (BRO-4317).
+    /// for a [`WorkspaceOrigin::Project`] read with no tree asked for. [`crate::Store::for_read`]
+    /// decides each time it is built, so a long-lived server follows the project's first fetch
+    /// (BRO-4317). Every other store reads exactly the tree it names.
     pub auto_tree: bool,
 }
 

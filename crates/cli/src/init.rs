@@ -33,7 +33,8 @@ pub fn target(flag: Option<&Path>, cwd: &Path, home: Option<&Path>) -> PathBuf {
         .filter(|o| o.status.success())
         .and_then(|o| {
             let mut bytes = o.stdout;
-            while bytes.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+            // git ends the path with one line feed; any other byte belongs to the path.
+            if bytes.last() == Some(&b'\n') {
                 bytes.pop();
             }
             path_from_bytes(bytes)
@@ -92,14 +93,19 @@ pub fn run(root: &Path, paths: &Paths, home: Option<&Path>) -> Result<Value> {
     let has_legacy = folder(&legacy_dir)?;
     let mut plan = Vec::new();
     for name in WORKSPACE_NAMES {
-        let current = Path::new(maestro_store::broomva_paths::REPO_DIR).join(name);
-        let legacy = Path::new(maestro_store::broomva_paths::REPO_LEGACY_DIR).join(name);
-        let row = if has_current && folder(&root.join(&current))? {
-            (name, current, "kept")
-        } else if has_legacy && folder(&root.join(&legacy))? {
-            (name, legacy, "kept")
-        } else {
-            (name, current, "created")
+        // Every place the registry reads `name` from, new first; each is checked before any write.
+        let rels = maestro_store::broomva_paths::repo_rels(name).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut found = Vec::new();
+        for rel in &rels {
+            let parent = if rel.starts_with(maestro_store::broomva_paths::REPO_DIR) { has_current } else { has_legacy };
+            if parent && folder(&root.join(rel))? {
+                found.push(rel.clone());
+            }
+        }
+        let row = match found.as_slice() {
+            [] => (name, PathBuf::from(&rels[0]), "created"),
+            [one] => (name, PathBuf::from(one), "kept"),
+            _ => bail!("both {} exist: the registry reads neither until one is removed", found.join(" and ")),
         };
         plan.push(row);
     }

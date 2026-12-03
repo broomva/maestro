@@ -284,9 +284,37 @@ fn a_running_server_follows_the_projects_first_fetch() {
     git(&m.project, &["push", "-q", "origin", "HEAD:main"]);
     git(&m.project, &["fetch", "-q", "origin"]);
     let after = tree(send(Some(3), &call.replace("ID", "3")));
-    drop(send);
     drop(stdin);
     let _ = child.kill();
     let _ = child.wait();
     assert!(after.starts_with("git:origin/main@"), "{after}");
+}
+
+#[test]
+fn init_refuses_a_name_found_in_both_places_and_checks_each_one() {
+    let m = machine();
+    std::fs::create_dir_all(m.project.join(REPO_DIR).join("asks")).unwrap();
+    std::fs::create_dir_all(m.project.join(REPO_LEGACY_DIR).join("asks")).unwrap();
+    let o = maestro(&m.home, &m.project).arg("init").output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("both"), "{}", String::from_utf8_lossy(&o.stderr));
+    // A legacy entry that is a symlink is refused even beside a real new one.
+    std::fs::remove_dir(m.project.join(REPO_LEGACY_DIR).join("asks")).unwrap();
+    let elsewhere = m.project.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, m.project.join(REPO_LEGACY_DIR).join("asks")).unwrap();
+    let o = maestro(&m.home, &m.project).arg("init").output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is a symlink"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!m.project.join(REPO_DIR).join("initiatives").exists(), "nothing is written before every entry is checked");
+}
+
+#[test]
+fn a_legacy_loops_folder_is_not_where_loops_are_read() {
+    let m = machine();
+    std::fs::create_dir_all(m.project.join(REPO_LEGACY_DIR).join("loops")).unwrap();
+    let v = json(maestro(&m.home, &m.project).arg("init"));
+    let loops = v["folders"].as_array().unwrap().iter().find(|r| r["name"] == "loops").unwrap().clone();
+    assert_eq!(loops["state"], "created", "{v}");
+    assert!(m.project.join(REPO_DIR).join("loops/.gitkeep").is_file());
 }

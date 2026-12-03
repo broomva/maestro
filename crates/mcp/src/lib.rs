@@ -1408,7 +1408,7 @@ impl MaestroServer {
 
     /// The store one request reads: resolved now, consistent within the request.
     pub fn store(&self) -> Store {
-        Store::new((*self.paths).clone(), self.source.clone())
+        Store::for_read((*self.paths).clone(), self.source.clone())
     }
 
     /// Run one tool against a store resolved for this call and this server's retained `SurfaceRegistry`.

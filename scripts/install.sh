@@ -61,20 +61,18 @@ got=$(sum "$tmp/$asset")
 [ "$got" = "$want" ] || die "checksum mismatch for $asset: expected $want, got $got"
 tar -xzf "$tmp/$asset" -C "$tmp"
 [ -f "$tmp/maestro" ] || die "$asset holds no maestro binary"
-chmod 755 "$tmp/maestro"
-# The new binary runs here before anything is replaced.
-version_line=$("$tmp/maestro" --version 2>&1) || die "the downloaded maestro does not run on this machine: $version_line"
-
 mkdir -p "$dir" || die "cannot create $dir"
 dest=$dir/maestro
-if [ -d "$dest" ] && [ ! -L "$dest" ]; then
-  die "$dest is a folder; move it away or set MAESTRO_INSTALL_DIR"
-fi
-# Copied beside the destination, then renamed over it: the old binary works until the new one is whole.
-staged=$dir/.maestro.install.$$
+# A folder there, or a link to one, would take the binary inside it.
+[ -d "$dest" ] && die "$dest is a folder; move it away or set MAESTRO_INSTALL_DIR"
+# Staged beside the destination under a name of its own, run there, then renamed over the
+# destination: the installed binary keeps working until the new one is whole and runs.
+staged=$(mktemp "$dir/.maestro.XXXXXX") || die "cannot write to $dir"
+trap 'rm -rf "$tmp"; rm -f "$staged"' EXIT INT TERM
 cp "$tmp/maestro" "$staged" || die "cannot write to $dir"
 chmod 755 "$staged"
-mv -f "$staged" "$dest" || { rm -f "$staged"; die "cannot replace $dest"; }
+version_line=$("$staged" --version 2>&1) || die "the downloaded maestro does not run on this machine: $version_line"
+mv -f "$staged" "$dest" || die "cannot replace $dest"
 say "Installed $version_line to $dest"
 case ":$PATH:" in
   *":$dir:"*) ;;

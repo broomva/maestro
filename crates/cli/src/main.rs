@@ -627,7 +627,7 @@ fn store(cli: &Cli) -> Result<Store> {
     paths.auto_tree = cli.tree.is_none() && paths.workspace_origin == WorkspaceOrigin::Project;
     let source: TreeSource =
         cli.tree.as_deref().unwrap_or("origin/main").parse().map_err(|e: String| anyhow::anyhow!("--tree: {e}"))?;
-    Ok(Store::new(paths, source))
+    Ok(Store::for_read(paths, source))
 }
 
 /// Two instances `flow spine --against` does not compare, since they run different definitions:
@@ -1428,10 +1428,10 @@ fn setup_hint(paths: &Paths) {
     match paths.workspace_origin {
         WorkspaceOrigin::Project => {
             println!("  workspace    {} (this project: no workspace is configured)", paths.workspace.display());
+            // Set up where the registry reads it: `.broomva/loops` has no legacy place.
             let set_up = |name: &str| {
-                [maestro_store::broomva_paths::REPO_DIR, maestro_store::broomva_paths::REPO_LEGACY_DIR]
-                    .iter()
-                    .any(|d| paths.workspace.join(d).join(name).is_dir())
+                maestro_store::broomva_paths::repo_rels(name)
+                    .is_ok_and(|rels| rels.iter().any(|rel| paths.workspace.join(rel).is_dir()))
             };
             if !init::WORKSPACE_NAMES.iter().all(|n| set_up(n)) || !paths.work_root.is_dir() {
                 println!("Run `maestro init` here to create the folders Maestro reads.");
