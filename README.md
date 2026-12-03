@@ -42,8 +42,9 @@ builds each target, runs it through `scripts/release-smoke.sh` and publishes the
 Maestro reads a workspace: by `--workspace`, else `BROOMVA_WORKSPACE` (then `MAESTRO_WORKSPACE`,
 then `BSTACK_WORKSPACE`), else `~/broomva`. When none of those is set and `~/broomva` does not
 exist, it reads the project you run it in instead: the nearest folder above the current one that
-holds `.broomva/` or `.control/` (never `$HOME`, whose `~/.broomva` is the machine root). Where a
-variable or `~/broomva` names the workspace, nothing changes.
+holds `.broomva/` or `.control/`. It never takes `$HOME`, whose `~/.broomva` is the machine root,
+nor any folder whose `.broomva` is a machine root (one holding `ledger/`, `config/` and the like),
+whatever `HOME` says. Where a variable or `~/broomva` names the workspace, nothing changes.
 
 ```bash
 cd my-project
