@@ -71,6 +71,12 @@ pub fn run(root: &Path, paths: &Paths, home: Option<&Path>) -> Result<Value> {
     {
         bail!("the workspace cannot be $HOME ({}): run `maestro init` inside a project folder", root.display());
     }
+    if maestro_store::paths::holds_machine_root(root) {
+        bail!(
+            "{}/.broomva is a machine root, not a workspace: run `maestro init` inside a project folder",
+            root.display()
+        );
+    }
     let current_dir = root.join(maestro_store::broomva_paths::REPO_DIR);
     let legacy_dir = root.join(maestro_store::broomva_paths::REPO_LEGACY_DIR);
     let has_current = folder(&current_dir)?;

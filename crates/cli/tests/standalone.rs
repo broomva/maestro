@@ -333,3 +333,25 @@ fn init_finds_the_checkout_whatever_git_discovery_the_caller_set() {
     );
     assert!(!deep.join(REPO_DIR).exists());
 }
+
+#[test]
+fn a_machine_root_above_a_moved_home_is_never_set_up() {
+    // HOME points inside the account's own folder (as in CI or a sandbox): the account's
+    // `.broomva` above it is its machine root, so it is neither found nor written to.
+    let tmp = tempfile::tempdir().unwrap();
+    let account = tmp.path().join("account");
+    std::fs::create_dir_all(account.join(REPO_DIR).join("ledger")).unwrap();
+    let home = account.join(".cache/run/home");
+    let project = account.join(".cache/run/project");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let text = out(maestro(&home, &project).arg("snapshot"));
+    assert!(text.contains("No workspace found"), "{text}");
+    let o = maestro(&home, &project).arg("init").output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(project.join(REPO_DIR).join("asks/.gitkeep").is_file());
+    assert!(!account.join(REPO_DIR).join("asks").exists(), "the machine root got a workspace folder");
+    let o = maestro(&home, &project).args(["--workspace", account.to_str().unwrap(), "init"]).output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is a machine root"));
+}
