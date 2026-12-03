@@ -335,20 +335,6 @@ impl Tree {
     /// Whether the repo holds the full ref `name`, by `show-ref --exists` (git >= 2.43): 2 is
     /// absent. Anything else is there, or an error: a broken ref (1), a git without the flag, no
     /// repo. A broken ref is never read as absent: it may stand over a packed one.
-    /// Whether git confirms the ref `name` does not exist: `for-each-ref` lists nothing and warns
-    /// of nothing (a broken ref is listed as a warning). Any git, unlike `show-ref --exists`
-    /// (git 2.43). A git that does not run, or any warning, is an error, never absence.
-    pub fn ref_absent(&self, name: &str) -> Result<bool, String> {
-        let output = git_command(&self.root)
-            .args(["for-each-ref", "--format=%(refname)", name])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !output.status.success() || !output.stderr.is_empty() {
-            return Err(format!("`{name}` does not read: {}", String::from_utf8_lossy(&output.stderr).trim()));
-        }
-        Ok(output.stdout.iter().all(u8::is_ascii_whitespace))
-    }
-
     pub fn has_ref(&self, name: &str) -> Result<bool, String> {
         let output =
             git_command(&self.root).args(["show-ref", "--exists", name]).output().map_err(|e| e.to_string())?;
@@ -358,6 +344,20 @@ impl Tree {
             _ => Err(format!("`{name}` does not read: {}", String::from_utf8_lossy(&output.stderr).trim())),
         }
     }
+}
+
+/// `git rev-parse --show-toplevel` from `dir`, run as every store read runs git (the caller's
+/// `GIT_*` discovery settings cleared), as git prints it without its one closing line feed.
+pub fn show_toplevel(dir: &Path) -> Option<Vec<u8>> {
+    let out = git_command(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut bytes = out.stdout;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    (!bytes.is_empty()).then_some(bytes)
 }
 
 /// The most bytes [`remote_ref`] reads of `git ls-remote`'s output, and of its error.

@@ -10,7 +10,6 @@ use anyhow::{Result, bail};
 use maestro_store::Paths;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// The workspace folders a snapshot reads, by their registry names.
 pub const WORKSPACE_NAMES: [&str; 3] = ["asks", "initiatives", "loops"];
@@ -24,22 +23,7 @@ pub fn target(flag: Option<&Path>, cwd: &Path, home: Option<&Path>) -> PathBuf {
     if let Some(project) = maestro_store::paths::project_root(cwd, home) {
         return project;
     }
-    Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            let mut bytes = o.stdout;
-            // git ends the path with one line feed; any other byte belongs to the path.
-            if bytes.last() == Some(&b'\n') {
-                bytes.pop();
-            }
-            path_from_bytes(bytes)
-        })
-        .unwrap_or_else(|| cwd.to_path_buf())
+    maestro_store::tree::show_toplevel(cwd).and_then(path_from_bytes).unwrap_or_else(|| cwd.to_path_buf())
 }
 
 /// git's path bytes as a path: kept byte for byte on Unix, and only when UTF-8 elsewhere.

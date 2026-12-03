@@ -58,6 +58,9 @@ it has one, reads follow the home rule and use `origin/main`. `--tree` or `MAEST
 chooses. With no workspace and no project, `maestro snapshot` says so and how to set one up, and the
 MCP server's instructions tell the agent the same.
 
+Reading a project at `origin/main` needs git 2.43 or newer (`git show-ref --exists`), as
+the ask overlays already do.
+
 Two sections stay unread until their writers run on the machine: loop ticks (bstack's tick ledger,
 `~/.broomva/ledger/loops/ticks.jsonl`) and the fleet (the fleet skill's reports in
 `~/.local/state/fleet-reconcile`). Unread is not empty, so Maestro reports them as unread rather

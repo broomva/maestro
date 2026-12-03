@@ -93,6 +93,9 @@ pub struct Store {
     pub(crate) cache_asks: bool,
     ask_tree: OnceLock<Section<Vec<LedgerFile>>>,
     answer_branches: OnceLock<Vec<(&'static str, &'static str, Store)>>,
+    /// [`origin_main_absent`] for this store's workspace, decided once, so the tree a request
+    /// reads and where its asks come from never disagree across a fetch (BRO-4317).
+    main_absent: OnceLock<bool>,
 }
 
 impl Store {
@@ -113,6 +116,7 @@ impl Store {
             cache_asks: false,
             ask_tree: OnceLock::new(),
             answer_branches: OnceLock::new(),
+            main_absent: OnceLock::new(),
         }
     }
 
@@ -121,12 +125,15 @@ impl Store {
     /// these read entry points choose so; every other store (filing, the flow kernel, the asks
     /// redirect) reads exactly the tree it names (BRO-4317).
     pub fn for_read(paths: Paths, source: TreeSource) -> Self {
-        let auto = paths.auto_tree && is_origin_main(&source) && {
-            let workspace = std::path::absolute(&paths.workspace).map(|a| views::lexical(&a)).unwrap_or_default();
-            origin_main_absent(&workspace)
-        };
+        let workspace = std::path::absolute(&paths.workspace).map(|a| views::lexical(&a)).unwrap_or_default();
+        let absent = (paths.auto_tree || paths.workspace_origin == WorkspaceOrigin::Project)
+            .then(|| origin_main_absent(&workspace));
+        let auto = paths.auto_tree && is_origin_main(&source) && absent == Some(true);
         let mut store = Self::new(paths, if auto { TreeSource::WorkingTree } else { source.clone() });
         store.requested = source;
+        if let Some(absent) = absent {
+            let _ = store.main_absent.set(absent);
+        }
         store
     }
 
@@ -141,6 +148,7 @@ impl Store {
             cache_asks: true,
             ask_tree: OnceLock::new(),
             answer_branches: OnceLock::new(),
+            main_absent: self.main_absent.clone(),
         }
     }
 
@@ -155,7 +163,8 @@ impl Store {
     pub fn asks_from_main(&self) -> bool {
         self.reads_worktree()
             && self.has_git_checkout()
-            && !(self.paths.workspace_origin == WorkspaceOrigin::Project && origin_main_absent(&self.paths.workspace))
+            && !(self.paths.workspace_origin == WorkspaceOrigin::Project
+                && *self.main_absent.get_or_init(|| origin_main_absent(&self.paths.workspace)))
     }
 
     /// Whether the workspace has a git marker, including a broken or unreadable one.
@@ -399,6 +408,7 @@ impl Store {
             cache_asks,
             ask_tree: OnceLock::new(),
             answer_branches: OnceLock::new(),
+            main_absent: OnceLock::new(),
         }
     }
 
@@ -713,15 +723,15 @@ fn is_origin_main(source: &TreeSource) -> bool {
 }
 
 /// Whether `origin/main` is confirmed absent in `workspace` (BRO-4317): the folder is no git
-/// checkout, or `origin/main` names no commit and git confirms `refs/remotes/origin/main` does
-/// not exist ([`Tree::ref_absent`]). A ref git cannot read, or a git that does not run, is not absence: the read at
+/// checkout, or `origin/main` names no commit and `git show-ref --exists` (git 2.43, which the
+/// ask overlays need too) says `refs/remotes/origin/main` does not exist. A ref git cannot read, or a git that does not run, is not absence: the read at
 /// `origin/main` then reports its error instead of a working tree that looks healthy.
 pub fn origin_main_absent(workspace: &Path) -> bool {
     if std::fs::symlink_metadata(workspace.join(".git")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return true;
     }
     let tree = Tree::resolved(workspace.to_path_buf(), TreeSource::GitRev("origin/main".into()));
-    tree.commit.is_none() && tree.ref_absent("refs/remotes/origin/main") == Ok(true)
+    tree.commit.is_none() && tree.has_ref("refs/remotes/origin/main") == Ok(false)
 }
 
 pub(crate) fn ask_ledger_of(rel: &str, text: &str) -> Result<AskLedger, String> {

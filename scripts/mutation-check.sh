@@ -390,12 +390,8 @@ mutate $doctor '            if sha == REGISTRY_SHA256 {' '            if true {'
 mutate $paths '        if home.is_some_and(|h| same_dir(dir, h)) {' '        if false {'
 mutate $paths '        if std::fs::symlink_metadata(&default).is_ok() {' '        if false {'
 mutate $cli '    paths.auto_tree = cli.tree.is_none() && paths.workspace_origin == WorkspaceOrigin::Project;' '    paths.auto_tree = paths.workspace_origin == WorkspaceOrigin::Project;'
-mutate $store '    tree.commit.is_none() && tree.ref_absent("refs/remotes/origin/main") == Ok(true)' '    tree.commit.is_none()'
-mutate $tree '            .map_err(|e| e.to_string())?;
-        if !output.status.success() || !output.stderr.is_empty() {
-            return Err(format!("`{name}` does not read: {}"' '            .map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err(format!("`{name}` does not read: {}"'
+mutate $store '    tree.commit.is_none() && tree.has_ref("refs/remotes/origin/main") == Ok(false)' '    tree.commit.is_none()'
+mutate $tree '    let out = git_command(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;' '    let out = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;'
 mutate $store '            && !(self.paths.workspace_origin == WorkspaceOrigin::Project' '            && !(true'
 mutate crates/cli/src/init.rs '        && same(root, home)' '        && false'
 mutate crates/cli/src/init.rs '            _ => bail!("both {} exist: the registry reads neither until one is removed", found.join(" and ")),' '            _ => (name, PathBuf::from(&found[0]), "kept"),'

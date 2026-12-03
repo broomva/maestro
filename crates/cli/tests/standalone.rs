@@ -318,3 +318,16 @@ fn a_legacy_loops_folder_is_not_where_loops_are_read() {
     assert_eq!(loops["state"], "created", "{v}");
     assert!(m.project.join(REPO_DIR).join("loops/.gitkeep").is_file());
 }
+
+#[test]
+fn init_finds_the_checkout_whatever_git_discovery_the_caller_set() {
+    let m = machine();
+    let deep = m.project.join("src/deep");
+    // A caller's ceiling would stop git below the checkout; init runs git without it.
+    let v = json(maestro(&m.home, &deep).env("GIT_CEILING_DIRECTORIES", m.project.join("src")).arg("init"));
+    assert_eq!(
+        std::path::Path::new(v["workspace"].as_str().unwrap()).canonicalize().unwrap(),
+        m.project.canonicalize().unwrap()
+    );
+    assert!(!deep.join(REPO_DIR).exists());
+}
