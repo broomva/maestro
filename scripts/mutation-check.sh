@@ -429,9 +429,10 @@ mutate crates/cli/src/init.rs '    if bounds.is_home(root) {' '    if false {'
 mutate crates/cli/src/init.rs '    if bounds.holds_machine_root(root) {
         bail!(' '    if false {
         bail!('
-mutate crates/cli/src/init.rs '                if bounds.holds_machine_root(root) {
-                    let _ = std::fs::remove_dir(&current_dir);' '                if false {
-                    let _ = std::fs::remove_dir(&current_dir);'
+mutate crates/cli/src/init.rs '            if bounds.holds_machine_root(root) {
+                let undo' '            if false {
+                let undo'
+mutate crates/cli/src/init.rs '                    match std::fs::remove_dir(&current_dir) {' '                    match Ok::<(), std::io::Error>(()) {'
 mutate $paths '        return x.dev() == y.dev() && x.ino() == y.ino();' '        return false;'
 mutate $paths '            Ok(m) if m.file_type().is_symlink() && p.canonicalize().is_err() => {' '            Ok(m) if false => {'
 mutate $paths "    let home = record.rsplit(':').nth(1)?;" "    let home = record.split(':').nth(5)?;"

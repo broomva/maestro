@@ -102,17 +102,26 @@ pub fn run(root: &Path, paths: &Paths, bounds: &Bounds) -> Result<Value> {
     let mut rows = Vec::new();
     for (name, rel, state) in plan {
         if state == "created" {
-            if !folder(&current_dir)? {
+            let created = !folder(&current_dir)? && {
                 std::fs::create_dir(&current_dir)?;
-                // Now that it exists, an alias of a machine root (a symlink that resolved, a case
-                // alias) is the same file: take it back before anything is written inside.
-                if bounds.holds_machine_root(root) {
-                    let _ = std::fs::remove_dir(&current_dir);
-                    bail!(
-                        "{}/.broomva is a machine root, not a workspace: run `maestro init` inside a project folder",
-                        root.display()
-                    );
-                }
+                true
+            };
+            // Now that it exists, an alias of a machine root (a symlink that resolved, a case
+            // alias) is the same file: checked again before anything is written inside, and
+            // taken back if init made it.
+            if bounds.holds_machine_root(root) {
+                let undo = if created {
+                    match std::fs::remove_dir(&current_dir) {
+                        Ok(()) => String::new(),
+                        Err(e) => format!(" (and {} could not be removed: {e})", current_dir.display()),
+                    }
+                } else {
+                    String::new()
+                };
+                bail!(
+                    "{}/.broomva is a machine root, not a workspace{undo}: run `maestro init` inside a project folder",
+                    root.display()
+                );
             }
             let dir = root.join(&rel);
             std::fs::create_dir(&dir)?;
