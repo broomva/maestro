@@ -35,6 +35,10 @@ pub struct Paths {
     pub ledger_landing: bool,
     /// Where [`Paths::workspace`] came from.
     pub workspace_origin: WorkspaceOrigin,
+    /// Read the working tree instead of `origin/main` when `origin/main` is confirmed absent: set
+    /// for a [`WorkspaceOrigin::Project`] read with no tree asked for. [`crate::Store::new`] decides
+    /// each time it is built, so a long-lived server follows the project's first fetch (BRO-4317).
+    pub auto_tree: bool,
 }
 
 /// Where the workspace root came from (BRO-4317).
@@ -133,6 +137,7 @@ impl Paths {
             owner_dir: crate::passkey::owner_dir(),
             ledger_landing: true,
             workspace_origin: if explicit { WorkspaceOrigin::Explicit } else { WorkspaceOrigin::Env },
+            auto_tree: false,
         })
     }
 
@@ -152,7 +157,7 @@ impl Paths {
             paths.workspace_origin = WorkspaceOrigin::Default;
             return Ok(paths);
         }
-        let (root, origin) = match project_root(cwd, home().as_deref()) {
+        let (root, origin) = match project_root(cwd, effective_home().as_deref()) {
             Some(project) => (project, WorkspaceOrigin::Project),
             None => (default, WorkspaceOrigin::Missing),
         };
@@ -176,6 +181,7 @@ impl Paths {
             owner_dir: root.join("maestro-owner"),
             ledger_landing: false,
             workspace_origin: WorkspaceOrigin::Explicit,
+            auto_tree: false,
         }
     }
 
@@ -221,6 +227,19 @@ pub fn project_root(cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+/// The home the registry resolves: `HOME`, or the password database's when `HOME` is unset or
+/// empty. Home is never a project and never a workspace, whichever of the two names it.
+pub fn effective_home() -> Option<PathBuf> {
+    effective_home_from(std::env::var_os("HOME"))
+}
+
+fn effective_home_from(var: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    match var.filter(|v| !v.is_empty()) {
+        Some(v) => Some(PathBuf::from(v)),
+        None => std::env::home_dir(),
+    }
+}
+
 fn home() -> Option<PathBuf> {
     env_path("HOME")
 }
@@ -238,7 +257,16 @@ fn configured_work_root(file: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::project_root;
+    use super::{effective_home_from, project_root};
+
+    #[test]
+    fn an_unset_or_empty_home_is_the_accounts_home() {
+        let account = std::env::home_dir();
+        assert!(account.is_some());
+        assert_eq!(effective_home_from(None), account);
+        assert_eq!(effective_home_from(Some("".into())), account);
+        assert_eq!(effective_home_from(Some("/x".into())), Some("/x".into()));
+    }
 
     #[test]
     fn the_nearest_marked_folder_below_home_is_the_project() {

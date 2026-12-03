@@ -15,10 +15,14 @@ use std::process::Command;
 /// The workspace folders a snapshot reads, by their registry names.
 pub const WORKSPACE_NAMES: [&str; 3] = ["asks", "initiatives", "loops"];
 
-/// The project `init` sets up: `--workspace`, else the git checkout around `cwd`, else `cwd`.
-pub fn target(flag: Option<&Path>, cwd: &Path) -> PathBuf {
+/// The project `init` sets up: `--workspace`, else the project a snapshot would find from `cwd`
+/// (so a marked subproject is the one set up), else the git checkout around `cwd`, else `cwd`.
+pub fn target(flag: Option<&Path>, cwd: &Path, home: Option<&Path>) -> PathBuf {
     if let Some(dir) = flag {
         return dir.to_path_buf();
+    }
+    if let Some(project) = maestro_store::paths::project_root(cwd, home) {
+        return project;
     }
     Command::new("git")
         .arg("-C")
@@ -27,39 +31,88 @@ pub fn target(flag: Option<&Path>, cwd: &Path) -> PathBuf {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
-        .filter(|p| !p.as_os_str().is_empty())
+        .and_then(|o| {
+            let mut bytes = o.stdout;
+            while bytes.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                bytes.pop();
+            }
+            path_from_bytes(bytes)
+        })
         .unwrap_or_else(|| cwd.to_path_buf())
+}
+
+/// git's path bytes as a path: kept byte for byte on Unix, and only when UTF-8 elsewhere.
+fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
+    if bytes.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(bytes).ok().map(PathBuf::from)
+    }
 }
 
 fn same(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
-/// Create what is missing under `root` and the machine's work root. Returns one row per folder.
-pub fn run(root: &Path, paths: &Paths) -> Result<Value> {
+/// Whether `path` exists, refusing anything but a real folder: a symlink there would put the
+/// folders in another tree (whose ledgers the registry would then refuse to read through it).
+fn folder(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            bail!("{} is a symlink: init writes only into real folders", path.display())
+        }
+        Ok(m) if !m.is_dir() => bail!("{} is not a folder", path.display()),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => bail!("{}: {e}", path.display()),
+    }
+}
+
+/// Create what is missing under `root` and the machine's work root. Every workspace entry is
+/// checked before anything is written. Returns one row per folder.
+pub fn run(root: &Path, paths: &Paths, home: Option<&Path>) -> Result<Value> {
     if !root.is_dir() {
         bail!("{} is not a folder", root.display());
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty())
-        && same(root, Path::new(&home))
+    if let Some(home) = home
+        && same(root, home)
     {
         bail!("the workspace cannot be $HOME ({}): run `maestro init` inside a project folder", root.display());
     }
-    let mut rows = Vec::new();
+    let current_dir = root.join(maestro_store::broomva_paths::REPO_DIR);
+    let legacy_dir = root.join(maestro_store::broomva_paths::REPO_LEGACY_DIR);
+    let has_current = folder(&current_dir)?;
+    let has_legacy = folder(&legacy_dir)?;
+    let mut plan = Vec::new();
     for name in WORKSPACE_NAMES {
-        let legacy = Path::new(maestro_store::broomva_paths::REPO_LEGACY_DIR).join(name);
         let current = Path::new(maestro_store::broomva_paths::REPO_DIR).join(name);
-        let (rel, state) = if root.join(&current).exists() {
-            (current, "kept")
-        } else if root.join(&legacy).exists() {
-            (legacy, "kept")
+        let legacy = Path::new(maestro_store::broomva_paths::REPO_LEGACY_DIR).join(name);
+        let row = if has_current && folder(&root.join(&current))? {
+            (name, current, "kept")
+        } else if has_legacy && folder(&root.join(&legacy))? {
+            (name, legacy, "kept")
         } else {
-            let dir = root.join(&current);
-            std::fs::create_dir_all(&dir)?;
-            std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(".gitkeep"))?;
-            (current, "created")
+            (name, current, "created")
         };
+        plan.push(row);
+    }
+    let mut rows = Vec::new();
+    for (name, rel, state) in plan {
+        if state == "created" {
+            if !folder(&current_dir)? {
+                std::fs::create_dir(&current_dir)?;
+            }
+            let dir = root.join(&rel);
+            std::fs::create_dir(&dir)?;
+            std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(".gitkeep"))?;
+        }
         rows.push(json!({ "name": name, "path": rel.display().to_string(), "state": state }));
     }
     let work = &paths.work_root;
@@ -72,7 +125,6 @@ pub fn run(root: &Path, paths: &Paths) -> Result<Value> {
     rows.push(json!({ "name": "work", "path": work.display().to_string(), "state": state }));
     Ok(json!({ "workspace": root.display().to_string(), "folders": rows }))
 }
-
 /// The human form of [`run`]'s result, with what to do next.
 pub fn print(v: &Value) {
     println!("Maestro init  {}", v["workspace"].as_str().unwrap_or(""));

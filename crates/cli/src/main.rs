@@ -620,16 +620,14 @@ enum Format {
 
 fn store(cli: &Cli) -> Result<Store> {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let paths = Paths::resolve(cli.workspace.clone(), &cwd).map_err(|e| anyhow::anyhow!("the path registry: {e}"))?;
+    let mut paths =
+        Paths::resolve(cli.workspace.clone(), &cwd).map_err(|e| anyhow::anyhow!("the path registry: {e}"))?;
+    // A project found from the current folder, with no tree asked for, reads its working tree
+    // while `origin/main` is confirmed absent (no remote yet), decided again per store (BRO-4317).
+    paths.auto_tree = cli.tree.is_none() && paths.workspace_origin == WorkspaceOrigin::Project;
     let source: TreeSource =
         cli.tree.as_deref().unwrap_or("origin/main").parse().map_err(|e: String| anyhow::anyhow!("--tree: {e}"))?;
-    let store = Store::new(paths, source);
-    // A project found from the current folder, with no tree asked for, that has no `origin/main`
-    // (no remote yet): its working tree is what there is to read (BRO-4317).
-    if cli.tree.is_none() && store.paths.workspace_origin == WorkspaceOrigin::Project && store.tree.commit.is_none() {
-        return Ok(Store::new(store.paths, TreeSource::WorkingTree));
-    }
-    Ok(store)
+    Ok(Store::new(paths, source))
 }
 
 /// Two instances `flow spine --against` does not compare, since they run different definitions:
@@ -1413,9 +1411,10 @@ fn read(cli: &Cli, store: &Store) -> Result<()> {
 /// `maestro init`, in `--workspace` or the project around the current folder.
 fn init_cmd(cli: &Cli) -> Result<()> {
     let cwd = std::env::current_dir()?;
-    let root = init::target(cli.workspace.as_deref(), &cwd);
+    let home = maestro_store::paths::effective_home();
+    let root = init::target(cli.workspace.as_deref(), &cwd, home.as_deref());
     let paths = Paths::from_env_with(Some(root.clone())).map_err(|e| anyhow::anyhow!("the path registry: {e}"))?;
-    let v = init::run(&root, &paths)?;
+    let v = init::run(&root, &paths, home.as_deref())?;
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
@@ -1497,7 +1496,6 @@ fn human_snapshot(v: &Value) {
         .as_object()
         .map(|m| m.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", "))
         .unwrap_or_default();
-    let work = if work.is_empty() && w.is_object() { "no items".to_string() } else { work };
     section("work", work);
     let loops = v["loops"]["data"].as_array().cloned().unwrap_or_default();
     let count = |key: &str| loops.iter().filter(|l| l[key].as_array().is_some_and(|d| !d.is_empty())).count();

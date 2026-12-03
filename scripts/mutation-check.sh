@@ -362,7 +362,8 @@ mutate $page "        match self.tree.strip_prefix(\"git:\").and_then(|t| t.rspl
 # SIGTERM is a clean stop. (The handler-before-readiness order is held by a probabilistic test,
 # sigterm_right_after_the_readiness_line_is_a_clean_stop: under this harness's load the race closes.)
 mutate $cli 'let mut term = signal(SignalKind::terminate())?;' 'let mut term = signal(SignalKind::user_defined1())?;'
-mutate $mcp 'source: store.tree.source,' 'source: store.tree.commit.clone().map_or(store.tree.source, maestro_store::TreeSource::GitRev),'
+mutate $mcp 'source: store.requested.clone(),' 'source: store.tree.commit.clone().map_or(store.requested.clone(), maestro_store::TreeSource::GitRev),'
+mutate $mcp 'source: store.requested.clone(),' 'source: store.tree.source.clone(),'
 mutate $http 'None => Ok(Self::loopback()),' 'None => Self::named("100.64.0.1:7171".parse().unwrap()),'
 mutate $http 'SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_PORT)' 'SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_PORT)'
 
@@ -388,9 +389,11 @@ mutate $doctor '            if sha == REGISTRY_SHA256 {' '            if true {'
 # from the working tree.
 mutate $paths '        if home.is_some_and(|h| same_dir(dir, h)) {' '        if false {'
 mutate $paths '        if std::fs::symlink_metadata(&default).is_ok() {' '        if false {'
-mutate $cli '    if cli.tree.is_none()' '    if true'
+mutate $cli '    paths.auto_tree = cli.tree.is_none() && paths.workspace_origin == WorkspaceOrigin::Project;' '    paths.auto_tree = paths.workspace_origin == WorkspaceOrigin::Project;'
+mutate $store '    tree.commit.is_none() && tree.has_ref("refs/remotes/origin/main") == Ok(false)' '    tree.commit.is_none()'
 mutate $store '            && !(self.paths.workspace_origin == WorkspaceOrigin::Project' '            && !(true'
-mutate crates/cli/src/init.rs '        && same(root, Path::new(&home))' '        && false'
+mutate crates/cli/src/init.rs '        && same(root, home)' '        && false'
+mutate crates/cli/src/init.rs '        Ok(m) if m.file_type().is_symlink() => {' '        Ok(m) if false => {'
 mutate $doctor 'Ok(text) if text == VENDORED_READER => {' 'Ok(_) => {'
 mutate $cli 'if checks.iter().any(|c| c.status != Status::Ok) {' 'if checks.iter().any(|c| c.status == Status::Stale) {'
 # git reads the repo at the root alone: no inherited GIT_DIR, and the root is a top level.

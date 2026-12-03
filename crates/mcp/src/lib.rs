@@ -1304,7 +1304,7 @@ impl MaestroServer {
     pub fn new(store: Store) -> Self {
         Self {
             paths: Arc::new(store.paths),
-            source: store.tree.source,
+            source: store.requested.clone(),
             hosts: Arc::new(maestro_hosts::SurfaceRegistry::from_env()),
             ambient: Ambient::Caller,
             skills: None,

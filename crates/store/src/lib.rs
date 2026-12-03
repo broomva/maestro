@@ -83,6 +83,9 @@ pub struct LedgerFile {
 #[derive(Debug, Clone)]
 pub struct Store {
     pub paths: Paths,
+    /// The tree asked for, before [`Paths::auto_tree`] chose the working tree: what a long-lived
+    /// server builds each request's store from, so the choice is made again every time.
+    pub requested: TreeSource,
     pub tree: Tree,
     /// What the registry's rule needs to know about this store's tree, read once.
     layout: OnceLock<Result<Layout, String>>,
@@ -100,9 +103,16 @@ impl Store {
         if let Ok(abs) = std::path::absolute(&paths.workspace) {
             paths.workspace = views::lexical(&abs);
         }
+        let requested = source.clone();
+        let source = if paths.auto_tree && is_origin_main(&source) && origin_main_absent(&paths.workspace) {
+            TreeSource::WorkingTree
+        } else {
+            source
+        };
         let tree = Tree::resolved(paths.workspace.clone(), source);
         Self {
             paths,
+            requested,
             tree,
             layout: OnceLock::new(),
             cache_asks: false,
@@ -116,6 +126,7 @@ impl Store {
     pub fn read_scope(&self) -> Self {
         Self {
             paths: self.paths.clone(),
+            requested: self.requested.clone(),
             tree: self.tree.clone(),
             layout: OnceLock::new(),
             cache_asks: true,
@@ -135,10 +146,7 @@ impl Store {
     pub fn asks_from_main(&self) -> bool {
         self.reads_worktree()
             && self.has_git_checkout()
-            && !(self.paths.workspace_origin == WorkspaceOrigin::Project
-                && Tree::resolved(self.paths.workspace.clone(), TreeSource::GitRev("origin/main".into()))
-                    .commit
-                    .is_none())
+            && !(self.paths.workspace_origin == WorkspaceOrigin::Project && origin_main_absent(&self.paths.workspace))
     }
 
     /// Whether the workspace has a git marker, including a broken or unreadable one.
@@ -376,6 +384,7 @@ impl Store {
     fn from_tree(paths: Paths, tree: Tree, cache_asks: bool) -> Self {
         Self {
             paths,
+            requested: tree.source.clone(),
             tree,
             layout: OnceLock::new(),
             cache_asks,
@@ -690,6 +699,22 @@ impl Store {
 /// lies in the last `3 * limit + 3` bytes and only those are read, except when no line break
 /// follows the cut: then the tail is the whole file, as `indexOf` giving -1 makes it there.
 /// One ledger's text read as [`Store::asks`] reads each; an entry that does not read is an error.
+fn is_origin_main(source: &TreeSource) -> bool {
+    matches!(source, TreeSource::GitRev(rev) if rev == "origin/main")
+}
+
+/// Whether `origin/main` is confirmed absent in `workspace` (BRO-4317): the folder is no git
+/// checkout, or `origin/main` names no commit and git says `refs/remotes/origin/main` does not
+/// exist. A ref git cannot read, or a git that does not run, is not absence: the read at
+/// `origin/main` then reports its error instead of a working tree that looks healthy.
+pub fn origin_main_absent(workspace: &Path) -> bool {
+    if std::fs::symlink_metadata(workspace.join(".git")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return true;
+    }
+    let tree = Tree::resolved(workspace.to_path_buf(), TreeSource::GitRev("origin/main".into()));
+    tree.commit.is_none() && tree.has_ref("refs/remotes/origin/main") == Ok(false)
+}
+
 pub(crate) fn ask_ledger_of(rel: &str, text: &str) -> Result<AskLedger, String> {
     let doc = yaml::parse(text).map_err(|e| format!("{rel}: {e}"))?.value;
     let (ledger, bad) = AskLedger::from_value(doc).map_err(|e| format!("{rel}: {e}"))?;

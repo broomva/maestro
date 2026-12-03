@@ -198,3 +198,95 @@ fn a_configured_checkout_without_origin_main_still_reads_asks_from_main() {
     assert!(v["asks"]["data"].is_null(), "{v}");
     assert!(!v["initiatives"]["data"].is_null(), "{v}");
 }
+
+#[test]
+fn init_refuses_a_symlinked_workspace_folder_and_writes_nothing() {
+    let m = machine();
+    let elsewhere = m.project.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, m.project.join(REPO_DIR)).unwrap();
+    let o = maestro(&m.home, &m.project).args(["--workspace", m.project.to_str().unwrap(), "init"]).output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is a symlink"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    assert!(!m.home.join(".broomva").exists(), "nothing is written before every entry is checked");
+}
+
+#[test]
+fn init_sets_up_the_marked_subproject_not_the_outer_checkout() {
+    let m = machine();
+    let sub = m.project.join("src");
+    std::fs::create_dir_all(sub.join(REPO_DIR)).unwrap();
+    let v = json(maestro(&m.home, &sub.join("deep")).arg("init"));
+    assert_eq!(
+        std::path::Path::new(v["workspace"].as_str().unwrap()).canonicalize().unwrap(),
+        sub.canonicalize().unwrap()
+    );
+    assert!(sub.join(REPO_DIR).join("asks/.gitkeep").is_file());
+    assert!(!m.project.join(REPO_DIR).exists());
+}
+
+#[test]
+fn a_ref_git_cannot_read_is_an_error_not_a_working_tree() {
+    let m = machine();
+    out(maestro(&m.home, &m.project).arg("init"));
+    std::fs::write(m.project.join(REPO_DIR).join("asks/a.yaml"), ASK).unwrap();
+    git(&m.project, &["add", "-A"]);
+    git(&m.project, &["commit", "-qm", "init"]);
+    std::fs::create_dir_all(m.project.join(".git/refs/remotes/origin")).unwrap();
+    std::fs::write(m.project.join(".git/refs/remotes/origin/main"), "garbage\n").unwrap();
+    let v = json(maestro(&m.home, &m.project).arg("snapshot"));
+    assert!(v["tree"].as_str().unwrap().starts_with("git:origin/main"), "{v}");
+    assert!(v["asks"]["data"].is_null(), "{v}");
+}
+
+#[test]
+fn a_running_server_follows_the_projects_first_fetch() {
+    use std::io::{BufRead as _, Write as _};
+    let m = machine();
+    out(maestro(&m.home, &m.project).arg("init"));
+    std::fs::write(m.project.join(REPO_DIR).join("asks/a.yaml"), ASK).unwrap();
+    let mut child = maestro(&m.home, &m.project)
+        .arg("mcp")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    // A request (Some id) waits for its reply; a notification (None) does not.
+    let mut send = |id: Option<u64>, body: &str| -> Value {
+        writeln!(stdin, "{body}").unwrap();
+        let Some(id) = id else { return Value::Null };
+        loop {
+            let v: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            if v["id"] == id {
+                return v;
+            }
+        }
+    };
+    send(
+        Some(1),
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+    );
+    send(None, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let tree = |v: Value| -> String {
+        let text = v["result"]["content"][0]["text"].as_str().unwrap().to_string();
+        serde_json::from_str::<Value>(&text).unwrap()["tree"].as_str().unwrap().to_string()
+    };
+    let call = r#"{"jsonrpc":"2.0","id":ID,"method":"tools/call","params":{"name":"maestro_snapshot","arguments":{}}}"#;
+    assert_eq!(tree(send(Some(2), &call.replace("ID", "2"))), "worktree");
+    git(&m.project, &["add", "-A"]);
+    git(&m.project, &["commit", "-qm", "init"]);
+    let remote = m.project.parent().unwrap().join("remote.git");
+    git(m.project.parent().unwrap(), &["init", "-q", "--bare", remote.to_str().unwrap()]);
+    git(&m.project, &["remote", "add", "origin", remote.to_str().unwrap()]);
+    git(&m.project, &["push", "-q", "origin", "HEAD:main"]);
+    git(&m.project, &["fetch", "-q", "origin"]);
+    let after = tree(send(Some(3), &call.replace("ID", "3")));
+    drop(send);
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(after.starts_with("git:origin/main@"), "{after}");
+}
