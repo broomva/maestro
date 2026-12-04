@@ -333,3 +333,122 @@ fn init_finds_the_checkout_whatever_git_discovery_the_caller_set() {
     );
     assert!(!deep.join(REPO_DIR).exists());
 }
+
+#[test]
+fn a_machine_root_is_never_set_up_and_a_workspace_above_it_is_found() {
+    // The machine root sits above HOME, as when HOME is moved inside the account's own folder.
+    let tmp = tempfile::tempdir().unwrap();
+    let account = tmp.path().join("account");
+    let machine = account.join(REPO_DIR);
+    std::fs::create_dir_all(machine.join("ledger")).unwrap();
+    let home = account.join(".cache/run/home");
+    let project = account.join(".cache/run/project");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let with_root = |cwd: &std::path::Path| {
+        let mut cmd = maestro(&home, cwd);
+        cmd.env("BROOMVA_HOME", &machine);
+        cmd
+    };
+    let text = out(with_root(&project).arg("snapshot"));
+    assert!(text.contains("No workspace found"), "{text}");
+    let o = with_root(&project).arg("init").output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(project.join(REPO_DIR).join("asks/.gitkeep").is_file());
+    assert!(!machine.join("asks").exists(), "the machine root got a workspace folder");
+    let o = with_root(&project).args(["--workspace", account.to_str().unwrap(), "init"]).output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is a machine root"));
+    // Passed over, not a stop: a workspace above the machine root's folder is still found.
+    std::fs::create_dir_all(tmp.path().join(REPO_LEGACY_DIR)).unwrap();
+    let v = json(with_root(&account.join(".cache")).arg("snapshot"));
+    let found = std::path::Path::new(v["workspace"].as_str().unwrap()).canonicalize().unwrap();
+    assert_eq!(found, tmp.path().canonicalize().unwrap(), "{v}");
+}
+
+#[test]
+fn an_empty_configured_machine_root_is_never_set_up() {
+    let m = machine();
+    // BROOMVA_HOME names the project's .broomva before anything is in it.
+    let o = maestro(&m.home, &m.project).env("BROOMVA_HOME", m.project.join(REPO_DIR)).arg("init").output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is a machine root"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!m.project.join(REPO_DIR).exists());
+}
+
+#[test]
+fn a_work_root_inside_the_project_keeps_it_a_project() {
+    let m = machine();
+    let work = m.project.join(REPO_DIR).join("work");
+    let run = |args: &[&str]| {
+        let mut cmd = maestro(&m.home, &m.project);
+        cmd.env("MAESTRO_WORK_ROOT", &work).args(args);
+        cmd
+    };
+    out(&mut run(&["init"]));
+    assert!(work.is_dir());
+    let v = json(&mut run(&["snapshot"]));
+    assert!(std::path::Path::new(v["workspace"].as_str().unwrap()).ends_with("project"), "{v}");
+    out(&mut run(&["init"]));
+}
+
+/// `maestro init` with BROOMVA_HOME set to `root` refuses and leaves `project` without .broomva.
+fn refused_with_root(m: &Machine, root: &std::path::Path, workspace: &std::path::Path) {
+    let o = maestro(&m.home, &m.project)
+        .env("BROOMVA_HOME", root)
+        .args(["--workspace", workspace.to_str().unwrap(), "init"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "init accepted a machine root: {}", String::from_utf8_lossy(&o.stdout));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is a machine root"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!m.project.join(REPO_DIR).join("asks").exists(), "a workspace folder went into the machine root");
+}
+
+#[test]
+fn init_checks_the_folder_it_writes_through_links_and_aliases() {
+    let m = machine();
+    let scratch = m.project.parent().unwrap();
+    // `link/..` is the project (the link's target's parent), not the folder beside the link.
+    std::fs::create_dir_all(m.project.join("child")).unwrap();
+    std::os::unix::fs::symlink(m.project.join("child"), scratch.join("link")).unwrap();
+    refused_with_root(&m, &m.project.join(REPO_DIR), &scratch.join("link/.."));
+    // A machine root named through a symlink to the project's .broomva before it exists.
+    std::os::unix::fs::symlink(m.project.join(REPO_DIR), scratch.join("root-link")).unwrap();
+    refused_with_root(&m, &scratch.join("root-link"), &m.project);
+    // A dangling symlink whose target only resolves once .broomva exists, and whose text a
+    // textual `..` reads elsewhere: `l` goes three folders down, so `l/../../../.broomva` is the
+    // project's .broomva on disk but two folders up by its text. Caught after creation, on any
+    // volume.
+    std::fs::create_dir_all(m.project.join("b/c/d")).unwrap();
+    std::os::unix::fs::symlink(m.project.join("b/c/d"), m.project.join("l")).unwrap();
+    std::os::unix::fs::symlink(m.project.join("l/../../../").join(REPO_DIR), scratch.join("deep-link")).unwrap();
+    refused_with_root(&m, &scratch.join("deep-link"), &m.project);
+    assert!(!m.project.join(REPO_DIR).exists(), "the .broomva init made was not taken back");
+    // One that resolves only once a child exists (`.broomva/asks/..`): taken back to nothing.
+    std::os::unix::fs::symlink(
+        m.project.join("l/../../../").join(REPO_DIR).join("asks/.."),
+        scratch.join("child-link"),
+    )
+    .unwrap();
+    refused_with_root(&m, &scratch.join("child-link"), &m.project);
+    assert!(!m.project.join(REPO_DIR).exists(), "init left entries in a machine root");
+    // A case alias, on a volume that folds case (macOS by default).
+    let probe = scratch.join("CaseProbe");
+    std::fs::create_dir_all(&probe).unwrap();
+    if scratch.join("caseprobe").exists() {
+        refused_with_root(&m, &m.project.join(REPO_DIR.to_uppercase()), &m.project);
+    }
+}
+
+#[test]
+fn a_configured_machine_root_that_already_holds_the_folders_is_refused() {
+    let m = machine();
+    let root = m.project.join(REPO_DIR);
+    for name in ["asks", "initiatives", "loops"] {
+        std::fs::create_dir_all(root.join(name)).unwrap();
+    }
+    // Every row would be "kept": only the check before any write can refuse it.
+    let o = maestro(&m.home, &m.project).env("BROOMVA_HOME", &root).arg("init").output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is a machine root"), "{}", String::from_utf8_lossy(&o.stderr));
+}

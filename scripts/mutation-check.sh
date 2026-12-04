@@ -414,13 +414,36 @@ mutate $doctor '            if sha == REGISTRY_SHA256 {' '            if true {'
 # Outside the Broomva workspace (BRO-4317): home is never a project, the default or a variable
 # wins over the project, an explicit tree is kept, and only a remote-less project reads its asks
 # from the working tree.
-mutate $paths '        if home.is_some_and(|h| same_dir(dir, h)) {' '        if false {'
 mutate $paths '        if std::fs::symlink_metadata(&default).is_ok() {' '        if false {'
+mutate $paths '        if bounds.is_home(dir) {
+            return None;' '        if false {
+            return None;'
+mutate $paths '        if bounds.holds_machine_root(dir) {
+            continue;' '        if false {
+            continue;'
+mutate $paths '        if bounds.holds_machine_root(dir) {
+            continue;' '        if bounds.holds_machine_root(dir) {
+            return None;'
+mutate $paths '            return Some(real.join(p.strip_prefix(base).ok()?));' '            return (base == p.as_path()).then_some(real);'
+mutate crates/cli/src/init.rs '    if bounds.is_home(root) {' '    if false {'
+mutate crates/cli/src/init.rs '    if bounds.holds_machine_root(root) {
+        bail!(' '    if false {
+        bail!('
+mutate crates/cli/src/init.rs '    if !bounds.holds_machine_root(root) {
+        return Ok(());' '    if true {
+        return Ok(());'
+mutate crates/cli/src/init.rs '        let removed = if path.is_dir() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) };' '        let removed = Ok::<(), std::io::Error>(());'
+mutate $paths '        return x.dev() == y.dev() && x.ino() == y.ino();' '        return false;'
+mutate $paths '            Ok(m) if m.file_type().is_symlink() && p.canonicalize().is_err() => {' '            Ok(m) if false => {'
+mutate $paths "    let home = record.rsplit(':').nth(1)?;" "    let home = record.split(':').nth(5)?;"
+mutate $paths '        let homes: Vec<PathBuf> = [env_home, account].into_iter().flatten().collect();' '        let homes: Vec<PathBuf> = [env_home].into_iter().flatten().collect();'
+mutate $paths '            Err(e) => (None, Some(e)),' '            Err(_) => (None, None),'
+mutate $paths '            Ok(None) => (None, Some("the password database has no home for this account".into())),' '            Ok(None) => (None, None),'
+mutate crates/cli/src/init.rs '    if let Some(reason) = &bounds.lookup_error {' '    if let Some(reason) = None::<&String> {'
 mutate $cli '    paths.auto_tree = cli.tree.is_none() && paths.workspace_origin == WorkspaceOrigin::Project;' '    paths.auto_tree = paths.workspace_origin == WorkspaceOrigin::Project;'
 mutate $store '    tree.has_ref("refs/remotes/origin/main").map(|exists| !exists)' '    Ok(true)'
 mutate $tree '    let out = git_command(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;' '    let out = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;'
 mutate $store '            && !(self.paths.workspace_origin == WorkspaceOrigin::Project' '            && !(true'
-mutate crates/cli/src/init.rs '        && same(root, home)' '        && false'
 mutate crates/cli/src/init.rs '            _ => bail!("both {} exist: the registry reads neither until one is removed", found.join(" and ")),' '            _ => (name, PathBuf::from(&found[0]), "kept"),'
 mutate crates/cli/src/init.rs '        Ok(m) if m.file_type().is_symlink() => {' '        Ok(m) if false => {'
 mutate $doctor 'Ok(text) if text == VENDORED_READER => {' 'Ok(_) => {'
