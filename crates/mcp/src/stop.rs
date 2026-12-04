@@ -61,7 +61,9 @@ use maestro_flow::kernel::events::{StopUnverified, Unblockable, digest};
 use maestro_flow::kernel::stop::{self as kstop, Assessment, Recorded, Refusals};
 use maestro_flow::kernel::{self, KernelError};
 use maestro_flow::{Ledger, Options, Reader};
-use maestro_hosts::{Attributed, IdentityMode, STDIN_SESSION_ID, T3CODE_THREAD_ID, ThreadVars, VarOutcome};
+use maestro_hosts::{
+    Attributed, CODEX_THREAD_ID, IdentityMode, STDIN_SESSION_ID, T3CODE_THREAD_ID, ThreadVars, VarOutcome,
+};
 use maestro_store::{Paths, Store, TreeSource};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -203,9 +205,17 @@ pub fn gate_in_env(paths: &Paths, g: &Gate, input: &[u8]) -> Outcome {
 /// all resolve to that one thread, while its Stop hook's stdin `session_id` is its own Codex
 /// session, which no thread's active provider row carries ([`VarOutcome::Unnamed`]). An id that
 /// several rows carry, or an archived or deleted thread, is not this shape.
+///
+/// The nested Codex process sets `CODEX_THREAD_ID` in its own shells (BRO-4368), so a harness it
+/// starts there inherits both variables: a `claude -p` whose Stop hook reads no stdin id, or another
+/// `codex exec` whose stdin id is its own. That id is the nested process's and no thread's, so
+/// unnamed it is part of the same shape, with or without a stdin id beside it.
 fn nested_in_thread(each: &[(maestro_hosts::ThreadVar, VarOutcome)]) -> bool {
     let unnamed_stdin = |(v, o): &&(maestro_hosts::ThreadVar, VarOutcome)| {
         v.name == STDIN_SESSION_ID && v.native && matches!(o, VarOutcome::Unnamed(_))
+    };
+    let unnamed_codex = |(v, o): &&(maestro_hosts::ThreadVar, VarOutcome)| {
+        v.name == CODEX_THREAD_ID && v.native && matches!(o, VarOutcome::Unnamed(_))
     };
     // The inherited `T3CODE_THREAD_ID` must be among the variables and resolve, with a known
     // environment, to the one thread every other variable names.
@@ -215,8 +225,10 @@ fn nested_in_thread(each: &[(maestro_hosts::ThreadVar, VarOutcome)]) -> bool {
     }) else {
         return false;
     };
-    each.iter().filter(unnamed_stdin).count() == 1
-        && each.iter().all(|e| unnamed_stdin(&e) || matches!(&e.1, VarOutcome::Thread { id: t, .. } if t == id))
+    // The caller's attribution was refused, so one of these is unnamed: a variable that resolved
+    // to another thread, or did not resolve, fails the test below.
+    each.iter()
+        .all(|e| unnamed_stdin(&e) || unnamed_codex(&e) || matches!(&e.1, VarOutcome::Thread { id: t, .. } if t == id))
 }
 
 /// Use the same fail-open code whether the reader or the writer encounters a busy lock.
