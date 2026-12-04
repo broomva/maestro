@@ -3189,11 +3189,13 @@ mutate crates/mcp/src/flows_web.rs 'Work::Node { node, held: true, .. } => Some(
 mutate crates/flow/src/kernel/write.rs '    } else if is_reconcile && pinned_epoch.is_none() {' '    } else if false {'
 mutate crates/flow/src/kernel/fencing.rs '            if let Some(prev) = existing_op {' '            if let Some(prev) = Option::<FencedOpRecord>::None {'
 # BRO-4227: the stop gate skips the owner ask only for a nested `codex exec` inside one T3 thread
-# that owns no flow work. Each guard of that shape, and of the Unnamed proof, is a mutant here.
+# (or, BRO-4368, a harness started from that process's shell) that owns no flow work. Each guard of that shape, and of the Unnamed proof, is a mutant here.
 mutate $gt '        if self.nested && owns_nothing && failed.is_empty() {' '        if owns_nothing && failed.is_empty() {'
 mutate $gt '                    && candidates[0].environment == host_env;' '                    && true;'
 mutate $gt 'VarOutcome::Thread { id, environment: Some(env) } if v.name == T3CODE_THREAD_ID && !v.native => Some((id, env)),' 'VarOutcome::Thread { id, environment: Some(env) } if true => Some((id, env)),'
 mutate $gt '        v.name == STDIN_SESSION_ID && v.native && matches!(o, VarOutcome::Unnamed(_))' '        v.name == STDIN_SESSION_ID && v.native && matches!(o, VarOutcome::Unnamed(_) | VarOutcome::Unresolved(_))'
+# BRO-4368: an unplaced CODEX_THREAD_ID joins that shape only when no provider row carries it.
+mutate $gt '        v.name == CODEX_THREAD_ID && v.native && matches!(o, VarOutcome::Unnamed(_))' '        v.name == CODEX_THREAD_ID && v.native && matches!(o, VarOutcome::Unnamed(_) | VarOutcome::Unresolved(_))'
 mutate $ht '                        Ok(true) | Err(_) => Resolution::Unresolved(why),' '                        Ok(true) => Resolution::Unresolved(why), Err(_) => Resolution::Unnamed(why),'
 mutate $ht '                Read::Unreadable(unread) => return Read::Unreadable(unread),' '                Read::Unreadable(_) => {}'
 mutate $ht '                    _ => return Err("a provider row has no readable native_id".to_string()),' '                    _ => {}'

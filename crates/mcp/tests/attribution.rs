@@ -1140,6 +1140,77 @@ fn stop_gate_nested_reviewer_with_no_owned_work_files_no_alert() {
     assert_eq!(last_kind(&f, &a), "StopUnverified");
 }
 
+/// BRO-4368: Codex also sets `CODEX_THREAD_ID` in the nested process, so its Stop hook carries two
+/// ids of its own that no thread names: that variable and the stdin `session_id`. They are one id
+/// for the `codex exec` itself and two for a subagent of it. Either way the stop is the nested
+/// process's: no owner ask while thread A owns no unfinished instance, and the record and the
+/// alert once it does.
+#[test]
+fn stop_gate_nested_reviewer_carrying_its_own_codex_thread_id_files_no_alert() {
+    for (var, stdin) in [("01a23db5-exec", "01a23db5-exec"), ("01a23db5-exec", "01a23db5-its-subagent")] {
+        let f = fx();
+        let b = f.begin_as((T3V, B));
+        let hosts = f.hosts(ATTRIB, &[(T3V, A), (CXV, var)], Reg::Good, false);
+        let out = gate(&f, &hosts, Harness::Codex, &codex_stop(stdin));
+        allowed(&out);
+        assert!(
+            out.notes.iter().any(|n| n.contains("binding_unavailable: attribution_unresolved")),
+            "{stdin}: {out:?}"
+        );
+        assert!(out.notes.iter().any(|n| n.contains("no alert is filed")), "{stdin}: {out:?}");
+        assert!(out.alerts.is_empty() && out.recorded.is_empty(), "{stdin}: {out:?}");
+        assert_eq!(last_kind(&f, &b), "Started", "another thread's instance is untouched");
+        assert!(!f.ledger().contains("stop-gate-"), "{}", f.ledger());
+        // A now owns an unfinished instance: the same stop is recorded and alerted.
+        let a = f.begin_as((T3V, A));
+        let out = gate(&f, &hosts, Harness::Codex, &codex_stop(stdin));
+        allowed(&out);
+        assert_eq!(out.alerts.len(), 1, "{stdin}: {out:?}");
+        assert_eq!(last_kind(&f, &a), "StopUnverified");
+    }
+}
+
+/// BRO-4368: only a `CODEX_THREAD_ID` that no provider row carries is the nested process's own. One
+/// that two rows carry, or that an archived or deleted thread carries, is some thread's id, so the
+/// stop is alerted even when the inherited thread owns nothing. So is one that names another live
+/// thread.
+#[test]
+fn stop_gate_codex_thread_id_that_some_thread_carries_still_alerts() {
+    for var in ["native-dup", "native-archived", "native-deleted", "native-b"] {
+        let f = fx();
+        f.begin_as((T3V, "mcp:dup-1"));
+        let hosts = f.hosts(ATTRIB, &[(T3V, A), (CXV, var)], Reg::Good, false);
+        for (harness, input) in [(Harness::Codex, codex_stop("01a23db5-exec")), (Harness::Claude, claude_stop())] {
+            let out = gate(&f, &hosts, harness, &input);
+            allowed(&out);
+            assert_eq!(out.alerts.len(), 1, "{var}: {out:?}");
+        }
+    }
+}
+
+/// BRO-4368, as it happened on 2026-12-03: the nested reviewer ran `claude -p` from its own shell.
+/// That Claude process inherits thread A's `T3CODE_THREAD_ID` and the reviewer's `CODEX_THREAD_ID`,
+/// and a Claude Stop hook reads no stdin id. It is as nested as the reviewer: no owner ask while A
+/// owns no unfinished instance, and the record and the alert once it does.
+#[test]
+fn stop_gate_claude_started_by_a_nested_reviewer_files_no_alert() {
+    let f = fx();
+    let b = f.begin_as((T3V, B));
+    let hosts = f.hosts(ATTRIB, &[(T3V, A), (CXV, "01a23db5-exec")], Reg::Good, false);
+    let out = gate(&f, &hosts, Harness::Claude, &claude_stop());
+    allowed(&out);
+    assert!(out.notes.iter().any(|n| n.contains("CODEX_THREAD_ID does not name one live T3 thread")), "{out:?}");
+    assert!(out.notes.iter().any(|n| n.contains("no alert is filed")), "{out:?}");
+    assert!(out.alerts.is_empty() && out.recorded.is_empty(), "{out:?}");
+    assert_eq!(last_kind(&f, &b), "Started", "another thread's instance is untouched");
+    assert!(!f.ledger().contains("stop-gate-"), "{}", f.ledger());
+    let a = f.begin_as((T3V, A));
+    let out = gate(&f, &hosts, Harness::Claude, &claude_stop());
+    allowed(&out);
+    assert_eq!(out.alerts.len(), 1, "{out:?}");
+    assert_eq!(last_kind(&f, &a), "StopUnverified");
+}
+
 /// BRO-4227 review: an ambiguous stdin id (two provider rows carry it) is not a nested process,
 /// so the stop is alerted even when the inherited thread owns nothing: the owner could be either
 /// duplicate thread, and one of them has work.

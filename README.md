@@ -680,7 +680,11 @@ session named, it binds the stop through `T3CODE_THREAD_ID` (Claude) or the stdi
 (Codex) as an attributed write does: no variable lets the stop through silently, and a binding
 that is unavailable (variables that disagree or do not resolve, a registry that does not read)
 lets it through, records `StopUnverified` on each candidate thread's unfinished instances, and
-files the alert. Nothing in
+files the alert. One case files none: a process nested in a T3 thread (a `codex exec` an agent
+starts there, or a harness started from that process's shell) carries the thread's
+`T3CODE_THREAD_ID` beside a Codex id of its own that no thread ever carried, the stdin
+`session_id` or `CODEX_THREAD_ID`. When that thread owns no unfinished instance, the stop can
+leave no flow work, so it goes through with a note. Nothing in
 this repository wires it into real settings; `--check-install` reports whether a file does.
 
 | Harness | Stop hook | Blocks a stop | The gate |
