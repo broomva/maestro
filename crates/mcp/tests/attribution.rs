@@ -1173,7 +1173,7 @@ fn stop_gate_nested_reviewer_carrying_its_own_codex_thread_id_files_no_alert() {
 /// BRO-4368: only a `CODEX_THREAD_ID` that no provider row carries is the nested process's own. One
 /// that two rows carry, or that an archived or deleted thread carries, is some thread's id, so the
 /// stop is alerted even when the inherited thread owns nothing. So is one that names another live
-/// thread, which is a mismatch.
+/// thread.
 #[test]
 fn stop_gate_codex_thread_id_that_some_thread_carries_still_alerts() {
     for var in ["native-dup", "native-archived", "native-deleted", "native-b"] {

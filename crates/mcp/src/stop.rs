@@ -167,7 +167,8 @@ struct Run<'a> {
     claim: &'a Value,
     gate: &'a Gate,
     out: Outcome,
-    /// The stop is a nested Codex process inside one T3 thread (BRO-4227): see [`nested_in_thread`].
+    /// The stop is a nested process inside one T3 thread, a `codex exec` or a harness started from
+    /// its shell (BRO-4227, BRO-4368): see [`nested_in_thread`].
     nested: bool,
 }
 
@@ -516,9 +517,9 @@ impl Run<'_> {
                 Err(e) => failed.push(format!("the flow ledger ({}: {e})", busy_code(e.code()))),
             }
         }
-        // A nested Codex process inside one T3 thread (see `nested_in_thread`) whose thread owns no
+        // A nested process inside one T3 thread (see `nested_in_thread`) whose thread owns no
         // unfinished instance: no flow work could be left by this stop, so no owner ask
-        // (BRO-4227). Any other refusal, an ambiguous or archived id, a mismatch, a named session
+        // (BRO-4227, BRO-4368). Any other refusal, an ambiguous or archived id, a mismatch, a named session
         // that is another thread, instances not all read, or a record that failed, still alerts.
         if self.nested && owns_nothing && failed.is_empty() {
             let named = candidates.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
