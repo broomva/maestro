@@ -272,31 +272,50 @@ fn same_place(a: &Path, b: &Path) -> bool {
     matches!((settled(a), settled(b)), (Some(x), Some(y)) if x == y)
 }
 
-/// Where a path that may not exist yet would be: made absolute, a dangling symlink followed to
-/// its target (at most 40 hops), its `.` and `..` resolved by the text, then its nearest existing
-/// ancestor resolved (symlinks, and aliases such as macOS's `/var` and `/private/var`) with the
-/// part that does not exist yet kept as written.
+/// Where a path that may not exist yet would be, as the file system resolves it: walked one
+/// component at a time from the root, each symlink followed where it is met (at most 40), and
+/// each `..` applied to the folder the walk is really in, never to the text (`link/..` is the
+/// parent of the link's target). The part that does not exist yet is kept as written.
 fn settled(p: &Path) -> Option<PathBuf> {
-    let mut p = std::path::absolute(p).ok()?;
-    for _ in 0..40 {
-        match std::fs::symlink_metadata(&p) {
-            Ok(m) if m.file_type().is_symlink() && p.canonicalize().is_err() => {
-                let target = std::fs::read_link(&p).ok()?;
-                p = match p.parent() {
-                    Some(parent) if target.is_relative() => parent.join(target),
-                    _ => target,
-                };
+    use std::ffi::OsString;
+    use std::path::Component;
+    // Components still to walk, last first: a symlink met on the way puts its target's in front.
+    fn queue(pending: &mut Vec<OsString>, path: &Path) {
+        for c in path.components().rev() {
+            match c {
+                Component::Normal(name) => pending.push(name.to_os_string()),
+                Component::ParentDir => pending.push(OsString::from("..")),
+                Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
             }
-            _ => break,
         }
     }
-    let p = crate::views::lexical(&p);
-    for base in p.ancestors() {
-        if let Ok(real) = base.canonicalize() {
-            return Some(real.join(p.strip_prefix(base).ok()?));
+    let mut pending = Vec::new();
+    queue(&mut pending, &std::path::absolute(p).ok()?);
+    let mut out = PathBuf::from("/");
+    let mut hops = 0;
+    while let Some(name) = pending.pop() {
+        // `..` steps out of the folder the walk is really in, symlinks already followed.
+        if name == ".." {
+            out.pop();
+            continue;
+        }
+        let next = out.join(&name);
+        match std::fs::symlink_metadata(&next) {
+            Ok(m) if m.file_type().is_symlink() => {
+                hops += 1;
+                if hops > 40 {
+                    return None;
+                }
+                let target = std::fs::read_link(&next).ok()?;
+                if target.is_absolute() {
+                    out = PathBuf::from("/");
+                }
+                queue(&mut pending, &target);
+            }
+            _ => out = next,
         }
     }
-    Some(p)
+    Some(out)
 }
 
 /// The account's home from the password database, for the real user ID, unaffected by `HOME`.
@@ -309,7 +328,9 @@ fn settled(p: &Path) -> Option<PathBuf> {
 /// [`LOOKUP_DEADLINE`].
 pub fn account_home() -> Result<Option<PathBuf>, String> {
     let uid = rustix::process::getuid().as_raw().to_string();
-    let home = |record: &str| passwd_home(record).ok_or_else(|| format!("a malformed password entry: {record:?}"));
+    let macos = cfg!(target_os = "macos");
+    let home =
+        |record: &str| passwd_home(record, macos).ok_or_else(|| format!("a malformed password entry: {record:?}"));
     if cfg!(target_os = "macos") {
         return match lookup("/usr/bin/id", &["-P"])? {
             Some(record) => home(&record).map(Some),
@@ -365,16 +386,25 @@ fn lookup(program: &str, args: &[&str]) -> Result<Option<String>, String> {
 }
 
 /// The home field of a passwd record (`/etc/passwd`, or macOS's `master.passwd` from `id -P`).
-fn passwd_home(record: &str) -> Option<PathBuf> {
+fn passwd_home(record: &str, macos: bool) -> Option<PathBuf> {
     let record = record.lines().next()?;
+    let fields = record.split(':').count();
+    // /etc/passwd and getent: exactly name:passwd:uid:gid:gecos:home:shell. macOS `id -P`:
+    // master.passwd's ten, whose comment field Apple prints verbatim, colons and all, so the home
+    // is read from the end. Any other shape is malformed, never a home.
+    let well_formed = if macos { fields >= 10 } else { fields == 7 };
     let home = record.rsplit(':').nth(1)?;
-    home.starts_with('/').then(|| PathBuf::from(home))
+    (well_formed && home.starts_with('/')).then(|| PathBuf::from(home))
 }
 
 /// The nearest of `cwd` and its ancestors that holds a `.broomva/` or `.control/` folder. A home
 /// ends the search: no project is above or at it. A folder whose `.broomva` is a machine root is
 /// passed over and the search goes on, so a workspace above it is still found.
 pub fn project_root(cwd: &Path, bounds: &Bounds) -> Option<PathBuf> {
+    // A home that could not be read cannot be told from a project: find none (fail closed).
+    if bounds.lookup_error.is_some() {
+        return None;
+    }
     let cwd = std::path::absolute(cwd).ok()?;
     for dir in cwd.ancestors() {
         if bounds.is_home(dir) {
@@ -477,7 +507,11 @@ mod tests {
     #[test]
     fn the_account_home_is_read_from_the_password_database_and_bounds_hold_it() {
         // Whatever HOME says in this process, the account has a home there (macOS and Linux CI).
-        let home = super::account_home().unwrap().unwrap();
+        // A host whose account has no readable entry (some containers) cannot run this check.
+        let Ok(Some(home)) = super::account_home() else {
+            eprintln!("skipped: this host's account has no readable password entry");
+            return;
+        };
         assert!(home.is_absolute());
         let b = Bounds::of_this_process();
         assert!(b.is_home(&home), "{b:?}");
@@ -497,12 +531,40 @@ mod tests {
     }
 
     #[test]
-    fn the_home_is_the_second_to_last_field_whatever_the_comment_holds() {
-        let linux = "me:x:501:20:Me, Room: 3:/home/me:/bin/sh\n";
-        assert_eq!(super::passwd_home(linux), Some("/home/me".into()));
+    fn a_password_record_gives_a_home_only_in_its_own_shape() {
+        assert_eq!(super::passwd_home("me:x:501:20:Me, Room 3:/home/me:/bin/sh\n", false), Some("/home/me".into()));
+        // Six fields (a record missing one), or eight: malformed, never a home.
+        assert_eq!(super::passwd_home("me:x:123:20:/srv/other:/bin/sh", false), None);
+        assert_eq!(super::passwd_home("me:x:123:20:a:b:/home/me:/bin/sh", false), None);
+        assert_eq!(super::passwd_home("me:x:501:20::relative:/bin/sh", false), None);
+        // macOS prints the comment verbatim, colons included: the home is read from the end.
         let macos = "me:********:501:20::0:0:Me: the owner:/Users/me:/bin/zsh\n";
-        assert_eq!(super::passwd_home(macos), Some("/Users/me".into()));
-        assert_eq!(super::passwd_home("me:x:501:20::relative:/bin/sh"), None);
+        assert_eq!(super::passwd_home(macos, true), Some("/Users/me".into()));
+        assert_eq!(super::passwd_home("me:*:501:20:/Users/me:/bin/zsh", true), None);
+    }
+
+    #[test]
+    fn a_home_that_cannot_be_read_finds_no_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("p/.control")).unwrap();
+        let unknown = Bounds { lookup_error: Some("no database".into()), ..Bounds::default() };
+        assert_eq!(project_root(&tmp.path().join("p"), &unknown), None);
+        assert_eq!(project_root(&tmp.path().join("p"), &Bounds::default()), Some(tmp.path().join("p")));
+    }
+
+    #[test]
+    fn a_symlink_is_followed_before_the_parent_step() {
+        // P/.broomva exists; P/link -> Q/child; the machine root names P/link/../.broomva, which
+        // is Q/.broomva on disk (absent), never P's.
+        let tmp = tempfile::tempdir().unwrap();
+        let (p, q) = (tmp.path().join("P"), tmp.path().join("Q"));
+        std::fs::create_dir_all(p.join(".broomva")).unwrap();
+        std::fs::create_dir_all(q.join("child")).unwrap();
+        std::os::unix::fs::symlink(q.join("child"), p.join("link")).unwrap();
+        std::os::unix::fs::symlink(p.join("link/../.broomva"), tmp.path().join("root")).unwrap();
+        let b = Bounds { machine_roots: vec![tmp.path().join("root")], ..Bounds::default() };
+        assert!(!b.holds_machine_root(&p), "P was taken for the machine root by its text");
+        assert!(b.holds_machine_root(&q));
     }
 
     #[test]

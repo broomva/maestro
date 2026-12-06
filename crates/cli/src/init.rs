@@ -124,7 +124,20 @@ pub fn run(root: &Path, paths: &Paths, bounds: &Bounds) -> Result<Value> {
     let state = if work.exists() {
         "kept"
     } else {
+        // Each folder this creates is recorded and checked as the others are: a work root inside
+        // the project's .broomva can be what makes an alias of a machine root resolve.
+        let mut missing = Vec::new();
+        let mut at = work.as_path();
+        while !at.exists() {
+            missing.push(at.to_path_buf());
+            match at.parent() {
+                Some(parent) => at = parent,
+                None => break,
+            }
+        }
         std::fs::create_dir_all(work)?;
+        made.extend(missing.into_iter().rev());
+        recheck(root, bounds, &made)?;
         "created"
     };
     rows.push(json!({ "name": "work", "path": work.display().to_string(), "state": state }));

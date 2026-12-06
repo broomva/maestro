@@ -424,17 +424,36 @@ mutate $paths '        if bounds.holds_machine_root(dir) {
 mutate $paths '        if bounds.holds_machine_root(dir) {
             continue;' '        if bounds.holds_machine_root(dir) {
             return None;'
-mutate $paths '            return Some(real.join(p.strip_prefix(base).ok()?));' '            return (base == p.as_path()).then_some(real);'
 mutate crates/cli/src/init.rs '    if bounds.is_home(root) {' '    if false {'
 mutate crates/cli/src/init.rs '    if bounds.holds_machine_root(root) {
         bail!(' '    if false {
         bail!('
-mutate crates/cli/src/init.rs '    if !bounds.holds_machine_root(root) {
+# The recheck after each entry init creates is reachable only through a case alias (the path
+# walk resolves every symlink before any write), so only a case-folding volume can kill these.
+[ "$(uname -s)" = Darwin ] && mutate crates/cli/src/init.rs '    if !bounds.holds_machine_root(root) {
         return Ok(());' '    if true {
         return Ok(());'
-mutate crates/cli/src/init.rs '        let removed = if path.is_dir() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) };' '        let removed = Ok::<(), std::io::Error>(());'
+[ "$(uname -s)" = Darwin ] && mutate crates/cli/src/init.rs '        let removed = if path.is_dir() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) };' '        let removed = Ok::<(), std::io::Error>(());'
+# BRO-4317 P20 v2.1 round: discovery fails closed on an unread home, `..` follows symlinks,
+# and a password record gives a home only in its own shape.
+mutate $paths '    if bounds.lookup_error.is_some() {
+        return None;
+    }' '    if false {
+        return None;
+    }'
+mutate $paths '        if name == ".." {
+            out.pop();' '        if false {
+            out.pop();'
+mutate $paths '            Ok(m) if m.file_type().is_symlink() => {
+                hops += 1;' '            Ok(m) if false => {
+                hops += 1;'
+mutate $paths '                if target.is_absolute() {
+                    out = PathBuf::from("/");
+                }' '                if false {
+                    out = PathBuf::from("/");
+                }'
+mutate $paths '    let well_formed = if macos { fields >= 10 } else { fields == 7 };' '    let well_formed = true;'
 mutate $paths '        return x.dev() == y.dev() && x.ino() == y.ino();' '        return false;'
-mutate $paths '            Ok(m) if m.file_type().is_symlink() && p.canonicalize().is_err() => {' '            Ok(m) if false => {'
 mutate $paths "    let home = record.rsplit(':').nth(1)?;" "    let home = record.split(':').nth(5)?;"
 mutate $paths '        let homes: Vec<PathBuf> = [env_home, account].into_iter().flatten().collect();' '        let homes: Vec<PathBuf> = [env_home].into_iter().flatten().collect();'
 mutate $paths '            Err(e) => (None, Some(e)),' '            Err(_) => (None, None),'
