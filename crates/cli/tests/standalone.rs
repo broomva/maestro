@@ -402,6 +402,8 @@ fn refused_with_root(m: &Machine, root: &std::path::Path, workspace: &std::path:
     assert!(!o.status.success(), "init accepted a machine root: {}", String::from_utf8_lossy(&o.stdout));
     assert!(String::from_utf8_lossy(&o.stderr).contains("is a machine root"), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(!m.project.join(REPO_DIR).join("asks").exists(), "a workspace folder went into the machine root");
+    // Whatever init made before it saw the machine root is taken back, .broomva included.
+    assert!(!m.project.join(REPO_DIR).exists(), "init left a .broomva behind");
 }
 
 #[test]
@@ -417,8 +419,8 @@ fn init_checks_the_folder_it_writes_through_links_and_aliases() {
     refused_with_root(&m, &scratch.join("root-link"), &m.project);
     // A dangling symlink whose target only resolves once .broomva exists, and whose text a
     // textual `..` reads elsewhere: `l` goes three folders down, so `l/../../../.broomva` is the
-    // project's .broomva on disk but two folders up by its text. Caught after creation, on any
-    // volume.
+    // project's .broomva on disk but two folders up by its text. The path walk follows `l`
+    // before the `..`, so it is caught before anything is written.
     std::fs::create_dir_all(m.project.join("b/c/d")).unwrap();
     std::os::unix::fs::symlink(m.project.join("b/c/d"), m.project.join("l")).unwrap();
     std::os::unix::fs::symlink(m.project.join("l/../../../").join(REPO_DIR), scratch.join("deep-link")).unwrap();
@@ -451,4 +453,44 @@ fn a_configured_machine_root_that_already_holds_the_folders_is_refused() {
     let o = maestro(&m.home, &m.project).env("BROOMVA_HOME", &root).arg("init").output().unwrap();
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("is a machine root"), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn the_machine_root_itself_is_never_set_up() {
+    let m = machine();
+    // BROOMVA_HOME names the project folder itself, not its .broomva.
+    let o = maestro(&m.home, &m.project).env("BROOMVA_HOME", &m.project).arg("init").output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is a machine root"), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!m.project.join(REPO_DIR).exists());
+}
+
+#[test]
+fn a_machine_root_that_cannot_be_read_stops_init() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let m = machine();
+    // BROOMVA_HOME is a link to the project's .broomva behind a folder this process cannot search.
+    let locked = m.project.parent().unwrap().join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::os::unix::fs::symlink(m.project.join(REPO_DIR), locked.join("root")).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let searchable =
+        std::fs::metadata(locked.join("root")).is_ok() || std::fs::symlink_metadata(locked.join("root")).is_ok();
+    let o = maestro(&m.home, &m.project)
+        .env("BROOMVA_HOME", locked.join("root"))
+        .env("MAESTRO_WORK_ROOT", m.project.parent().unwrap().join("work"))
+        .args(["--workspace", m.project.to_str().unwrap(), "init"])
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if searchable {
+        eprintln!("skipped: this process can search a mode-000 folder (root)");
+        return;
+    }
+    assert!(
+        !o.status.success(),
+        "init wrote past a machine root it could not read: {}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    assert!(!m.project.join(REPO_DIR).exists());
 }

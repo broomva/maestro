@@ -219,8 +219,9 @@ impl Paths {
 pub struct Bounds {
     pub homes: Vec<PathBuf>,
     pub machine_roots: Vec<PathBuf>,
-    /// Why the account's home could not be read, if it could not: discovery goes on without it,
-    /// and `maestro init` refuses to write, since it cannot tell a home from a project.
+    /// Why the account's home could not be read, if it could not. Neither discovery nor
+    /// `maestro init` can then tell a home from a project, so discovery finds none and init
+    /// refuses to write.
     pub lookup_error: Option<String>,
 }
 
@@ -256,8 +257,9 @@ impl Bounds {
 
     /// Whether `dir`'s `.broomva` is a machine root.
     pub fn holds_machine_root(&self, dir: &Path) -> bool {
+        // `dir` itself counts: a machine root is never a workspace, by its folder or its own name.
         let folder = dir.join(registry::REPO_DIR);
-        self.machine_roots.iter().any(|m| same_place(&folder, m))
+        self.machine_roots.iter().any(|m| same_place(&folder, m) || same_place(dir, m))
     }
 }
 
@@ -269,7 +271,12 @@ fn same_place(a: &Path, b: &Path) -> bool {
     if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
         return x.dev() == y.dev() && x.ino() == y.ino();
     }
-    matches!((settled(a), settled(b)), (Some(x), Some(y)) if x == y)
+    // A place whose identity cannot be read (no permission, an I/O error) settles to nothing,
+    // and counts as the same: nothing is written there and no project is found there.
+    match (settled(a), settled(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    }
 }
 
 /// Where a path that may not exist yet would be, as the file system resolves it: walked one
@@ -312,7 +319,10 @@ fn settled(p: &Path) -> Option<PathBuf> {
                 }
                 queue(&mut pending, &target);
             }
-            _ => out = next,
+            Ok(_) => out = next,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => out = next,
+            // A component that cannot be read leaves the place unknown, never guessed.
+            Err(_) => return None,
         }
     }
     Some(out)
@@ -329,8 +339,9 @@ fn settled(p: &Path) -> Option<PathBuf> {
 pub fn account_home() -> Result<Option<PathBuf>, String> {
     let uid = rustix::process::getuid().as_raw().to_string();
     let macos = cfg!(target_os = "macos");
-    let home =
-        |record: &str| passwd_home(record, macos).ok_or_else(|| format!("a malformed password entry: {record:?}"));
+    let home = |record: &str| {
+        passwd_home(record, macos, &uid).ok_or_else(|| format!("a malformed or ambiguous password entry: {record:?}"))
+    };
     if cfg!(target_os = "macos") {
         return match lookup("/usr/bin/id", &["-P"])? {
             Some(record) => home(&record).map(Some),
@@ -386,14 +397,22 @@ fn lookup(program: &str, args: &[&str]) -> Result<Option<String>, String> {
 }
 
 /// The home field of a passwd record (`/etc/passwd`, or macOS's `master.passwd` from `id -P`).
-fn passwd_home(record: &str, macos: bool) -> Option<PathBuf> {
-    let record = record.lines().next()?;
-    let fields = record.split(':').count();
+fn passwd_home(record: &str, macos: bool, uid: &str) -> Option<PathBuf> {
+    // One record, for this account: more than one line is ambiguous, never the first one's.
+    let mut lines = record.lines().filter(|l| !l.is_empty());
+    let record = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let fields: Vec<&str> = record.split(':').collect();
     // /etc/passwd and getent: exactly name:passwd:uid:gid:gecos:home:shell. macOS `id -P`:
     // master.passwd's ten, whose comment field Apple prints verbatim, colons and all, so the home
-    // is read from the end. Any other shape is malformed, never a home.
-    let well_formed = if macos { fields >= 10 } else { fields == 7 };
-    let home = record.rsplit(':').nth(1)?;
+    // is read from the end. The uid must be this account's and the gid a number; any other shape
+    // is malformed, never a home.
+    let numeric = |f: &str| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit());
+    let well_formed =
+        (if macos { fields.len() >= 10 } else { fields.len() == 7 }) && fields[2] == uid && numeric(fields[3]);
+    let home = fields[fields.len() - 2];
     (well_formed && home.starts_with('/')).then(|| PathBuf::from(home))
 }
 
@@ -532,15 +551,21 @@ mod tests {
 
     #[test]
     fn a_password_record_gives_a_home_only_in_its_own_shape() {
-        assert_eq!(super::passwd_home("me:x:501:20:Me, Room 3:/home/me:/bin/sh\n", false), Some("/home/me".into()));
+        let home = |r: &str, macos: bool| super::passwd_home(r, macos, "501");
+        assert_eq!(home("me:x:501:20:Me, Room 3:/home/me:/bin/sh\n", false), Some("/home/me".into()));
         // Six fields (a record missing one), or eight: malformed, never a home.
-        assert_eq!(super::passwd_home("me:x:123:20:/srv/other:/bin/sh", false), None);
-        assert_eq!(super::passwd_home("me:x:123:20:a:b:/home/me:/bin/sh", false), None);
-        assert_eq!(super::passwd_home("me:x:501:20::relative:/bin/sh", false), None);
+        assert_eq!(home("me:x:501:20:/srv/other:/bin/sh", false), None);
+        assert_eq!(home("me:x:501:20:a:b:/home/me:/bin/sh", false), None);
+        assert_eq!(home("me:x:501:20::relative:/bin/sh", false), None);
+        // Another account's uid, a uid or gid that is not a number, or two records: not a home.
+        assert_eq!(home("me:x:502:20::/home/me:/bin/sh", false), None);
+        assert_eq!(home("me:x:invalid:invalid::/srv/other:/bin/sh", false), None);
+        assert_eq!(home("me:x:501:staff::/home/me:/bin/sh", false), None);
+        assert_eq!(home("me:x:501:20::/home/me:/bin/sh\nme:x:501:20::/srv/other:/bin/sh\n", false), None);
         // macOS prints the comment verbatim, colons included: the home is read from the end.
         let macos = "me:********:501:20::0:0:Me: the owner:/Users/me:/bin/zsh\n";
-        assert_eq!(super::passwd_home(macos, true), Some("/Users/me".into()));
-        assert_eq!(super::passwd_home("me:*:501:20:/Users/me:/bin/zsh", true), None);
+        assert_eq!(home(macos, true), Some("/Users/me".into()));
+        assert_eq!(home("me:*:501:20:/Users/me:/bin/zsh", true), None);
     }
 
     #[test]

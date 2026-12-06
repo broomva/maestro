@@ -45,7 +45,10 @@ exist, it reads the project you run it in instead: the nearest folder above the 
 holds `.broomva/` or `.control/`. The search ends at a home (`HOME`, or the account's home in the
 password database when `HOME` points elsewhere, as in CI). A folder whose `.broomva` is a machine
 root (`$BROOMVA_HOME`, or a home's `~/.broomva`, existing yet or not) is passed over, and
-`maestro init` refuses it. Where a variable or `~/broomva` names the workspace, nothing changes.
+`maestro init` refuses it. When this account's home cannot be read from the password database
+(a container started under a user ID it has no entry for), discovery finds no project and init
+writes nothing; an existing workspace is still read when `--workspace` or `BROOMVA_WORKSPACE`
+names it. Where a variable or `~/broomva` names the workspace, nothing changes.
 
 ```bash
 cd my-project

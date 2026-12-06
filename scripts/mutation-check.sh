@@ -88,6 +88,15 @@ baseline() {
 
 set +e
 failed=0 killed=0 total=0 seen=0
+# Whether the temporary folder's volume folds case (macOS by default), as the tests' does.
+folds_case() {
+  local d r
+  d=$(mktemp -d) || return 1
+  mkdir "$d/Probe" && [ -d "$d/probe" ]
+  r=$?
+  rm -rf "$d"
+  return $r
+}
 mutate() { # file, old, new[, crash]: the anchor must occur exactly once. `crash` names the one
   # abort that counts as a kill, for a guard whose whole purpose is to prevent it (`stack
   # overflow`): the runtime's own whole line plus the test process's SIGABRT, never a timeout.
@@ -429,11 +438,12 @@ mutate crates/cli/src/init.rs '    if bounds.holds_machine_root(root) {
         bail!(' '    if false {
         bail!('
 # The recheck after each entry init creates is reachable only through a case alias (the path
-# walk resolves every symlink before any write), so only a case-folding volume can kill these.
-[ "$(uname -s)" = Darwin ] && mutate crates/cli/src/init.rs '    if !bounds.holds_machine_root(root) {
+# walk resolves every symlink before any write), so only a case-folding volume can kill these:
+# they run where the temporary folder folds case (macOS by default), as the tests' does.
+folds_case && mutate crates/cli/src/init.rs '    if !bounds.holds_machine_root(root) {
         return Ok(());' '    if true {
         return Ok(());'
-[ "$(uname -s)" = Darwin ] && mutate crates/cli/src/init.rs '        let removed = if path.is_dir() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) };' '        let removed = Ok::<(), std::io::Error>(());'
+folds_case && mutate crates/cli/src/init.rs '        let removed = if path.is_dir() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) };' '        let removed = Ok::<(), std::io::Error>(());'
 # BRO-4317 P20 v2.1 round: discovery fails closed on an unread home, `..` follows symlinks,
 # and a password record gives a home only in its own shape.
 mutate $paths '    if bounds.lookup_error.is_some() {
@@ -452,9 +462,20 @@ mutate $paths '                if target.is_absolute() {
                 }' '                if false {
                     out = PathBuf::from("/");
                 }'
-mutate $paths '    let well_formed = if macos { fields >= 10 } else { fields == 7 };' '    let well_formed = true;'
+mutate $paths '            Err(_) => return None,' '            Err(_) => out = next,'
+mutate $paths '        (Some(x), Some(y)) => x == y,
+        _ => true,' '        (Some(x), Some(y)) => x == y,
+        _ => false,'
+mutate $paths '        self.machine_roots.iter().any(|m| same_place(&folder, m) || same_place(dir, m))' '        self.machine_roots.iter().any(|m| same_place(&folder, m))'
+mutate $paths ' && fields[2] == uid && numeric(fields[3]);' ' && numeric(fields[3]);'
+mutate $paths '    if lines.next().is_some() {
+        return None;
+    }' '    if false {
+        return None;
+    }'
+mutate $paths ' && fields[2] == uid && numeric(fields[3]);' ' && fields[2] == uid;'
 mutate $paths '        return x.dev() == y.dev() && x.ino() == y.ino();' '        return false;'
-mutate $paths "    let home = record.rsplit(':').nth(1)?;" "    let home = record.split(':').nth(5)?;"
+mutate $paths '    let home = fields[fields.len() - 2];' '    let home = fields[fields.len() - 3];'
 mutate $paths '        let homes: Vec<PathBuf> = [env_home, account].into_iter().flatten().collect();' '        let homes: Vec<PathBuf> = [env_home].into_iter().flatten().collect();'
 mutate $paths '            Err(e) => (None, Some(e)),' '            Err(_) => (None, None),'
 mutate $paths '            Ok(None) => (None, Some("the password database has no home for this account".into())),' '            Ok(None) => (None, None),'

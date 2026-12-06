@@ -126,18 +126,26 @@ pub fn run(root: &Path, paths: &Paths, bounds: &Bounds) -> Result<Value> {
     } else {
         // Each folder this creates is recorded and checked as the others are: a work root inside
         // the project's .broomva can be what makes an alias of a machine root resolve.
+        // One folder at a time, outermost first, each recorded and checked before the next, so a
+        // failure part way leaves nothing it made unrecorded.
+        let work = std::path::absolute(work)?;
         let mut missing = Vec::new();
         let mut at = work.as_path();
-        while !at.exists() {
+        while std::fs::symlink_metadata(at).is_err() {
             missing.push(at.to_path_buf());
             match at.parent() {
-                Some(parent) => at = parent,
-                None => break,
+                Some(parent) if !parent.as_os_str().is_empty() => at = parent,
+                _ => break,
             }
         }
-        std::fs::create_dir_all(work)?;
-        made.extend(missing.into_iter().rev());
-        recheck(root, bounds, &made)?;
+        for dir in missing.into_iter().rev() {
+            if let Err(e) = std::fs::create_dir(&dir) {
+                recheck(root, bounds, &made)?;
+                return Err(e.into());
+            }
+            made.push(dir);
+            recheck(root, bounds, &made)?;
+        }
         "created"
     };
     rows.push(json!({ "name": "work", "path": work.display().to_string(), "state": state }));
