@@ -64,8 +64,8 @@ and `.control/rcs-parameters.toml`; also `METALAYER.md`, `.control/policy.yaml` 
 (`.github/workflows/l3-stability.yml`, BRO-3702). It runs bstack's scripts, pinned to one commit, in
 a cleared environment bound to this checkout: `compute-lambda.sh` recomputes the RCS lambda from
 this checkout's `.control/rcs-parameters.toml`, passed by path, and fails on drift, and
-`l3-rate-gate.sh` reports the L3 rate. It runs `scripts/governance-check.py`: `CLAUDE.md` points to
-this file, the shard count above equals the length of the `ci.yml` shard list (3 to 83 shards, the
+`l3-rate-gate.sh` reports the L3 rate. It runs `scripts/governance-check.py`: `CLAUDE.md` imports
+this file on its first line, `README.md` and the files under `docs/` named here exist, the shard count above equals the length of the `ci.yml` shard list (3 to 83 shards, the
 range its selftest models), all eight paths trigger the job and count toward the rate when a commit
 modifies them (the pinned `l3-rate-gate.sh` does not count additions or deletions), and the
 paths `CLAUDE.md` imports or backticks (a token with a slash or a file extension) exist in exact case

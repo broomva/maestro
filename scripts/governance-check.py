@@ -5,9 +5,10 @@
     python3 -I scripts/governance-check.py --selftest        # every case, the runner and completeness
     python3 -I scripts/governance-check.py --mutation-proof  # disable each guard alone
 
-What it checks: CLAUDE.md is a pointer to AGENTS.md whose imports (`@path` alone on a line) and
-backticked paths (a token with a slash or a file extension) exist, in exact case, and trigger the
-job; prose and links in CLAUDE.md are not read. The `mutants` job count AGENTS.md names equals the length of ci.yml's shard list, of 3 to
+What it checks: the first line of CLAUDE.md imports AGENTS.md; CLAUDE.md's imports (`@path` alone on
+a line) and backticked paths (a token with a slash or a file extension) exist, in exact case, and
+trigger the job; prose and links in CLAUDE.md are not read. README.md and the files under docs/
+that AGENTS.md backticks exist. The `mutants` job count AGENTS.md names equals the length of ci.yml's shard list, of 3 to
 83 shards (the range the selftest models); the stability workflow's triggers;
 the rate gate's paths (the pinned l3-rate-gate.sh counts commits that modify one, not additions or
 deletions); the RCS levels; how the workflow fetches and calls the pinned bstack; and
@@ -268,19 +269,24 @@ def at(x, where, *keys):
     return x
 
 
+def backticked(text):
+    """Every backticked token of text with a slash or a file extension."""
+    return [p for p in re.findall(r"`([^` \t\n]+)`", text) if "/" in p or re.search(r"\.[^./]+$", p)]
+
+
 def claude_paths(text):
     """The repository paths CLAUDE.md names: every backticked token with a slash or a file
     extension, whatever the extension, and every import, a line holding only `@path`. Each must be a plain relative path, read the same way by
     git and by GitHub's path filters."""
-    named = re.findall(r"`([^` \t\n]+)`", text) + re.findall(r"^@(\S+)$", text, re.M)
-    paths = list(dict.fromkeys(p for p in named if "/" in p or re.search(r"\.[^./]+$", p)))
+    imports = re.findall(r"^@(\S+)$", text, re.M)
+    paths = list(dict.fromkeys(imports + backticked(text)))
     tests = {f"claude.path.{name}": test for name, test in PLAIN.items()}
     tests["claude.path.printable-ascii"] = lambda p: not (p.isascii() and p.isprintable())
     tests.update({f"claude.path.no-glob.{name}": (lambda c: lambda p: c in p)(c) for name, c in GLOB_CHARS.items()})
     for gid, test in tests.items():
         bad = [p for p in paths if test(p)]
         refuse(gid, bad, lambda: "CLAUDE.md names paths that are not plain repository paths: " + ", ".join(bad))
-    return named, paths
+    return paths
 
 
 def exists_exactly(root, rel):
@@ -300,15 +306,20 @@ def exists_exactly(root, rel):
 
 
 def check_claude_pointer(root):
-    """CLAUDE.md is a pointer file, neither a symlink nor a copy of AGENTS.md, that names
-    `AGENTS.md`, and every backticked path it names exists in exact case."""
+    """CLAUDE.md is a pointer file, neither a symlink nor a copy of AGENTS.md, whose first line
+    imports AGENTS.md (there no comment or code fence can hold it). Every path it imports or
+    backticks exists in exact case, and so do README.md and the files under docs/ AGENTS.md names."""
     refuse("claude.not-symlink", (root / "CLAUDE.md").is_symlink(), "CLAUDE.md is a symlink")
     text = read(root, "CLAUDE.md")
     refuse("claude.not-copy", text == read(root, "AGENTS.md"), "CLAUDE.md is a copy of AGENTS.md")
-    named, paths = claude_paths(text)
-    refuse("claude.names-agents", "AGENTS.md" not in named, "CLAUDE.md does not import or name `AGENTS.md`")
+    paths = claude_paths(text)
+    refuse("claude.imports-agents", text.split("\n", 1)[0] != "@AGENTS.md", "the first line of CLAUDE.md is not `@AGENTS.md`")
     missing = [p for p in paths if not exists_exactly(root, p)]
     refuse("claude.paths-exist", missing, lambda: "CLAUDE.md names paths that do not exist in exact case: " + ", ".join(missing))
+    docs = [p for p in backticked(read(root, "AGENTS.md"))
+            if p == "README.md" or p.startswith("docs/") and not p.endswith("/")]
+    gone = [p for p in docs if not exists_exactly(root, p)]
+    refuse("agents.docs-exist", gone, lambda: "AGENTS.md names documents that do not exist in exact case: " + ", ".join(gone))
     return "points to " + ", ".join(paths)
 
 
@@ -374,7 +385,7 @@ def check_triggers(root):
     refuse("on.paths-no-negation", negated, lambda: "on.pull_request.paths negates " + ", ".join(negated))
     for p in GOVERNANCE_PATHS + CONTRACT_INPUTS:
         refuse(f"trigger.{p}", p not in strings, f"{WORKFLOW} does not run on {p}")
-    named = [p for p in claude_paths(read(root, "CLAUDE.md"))[1] if p not in GOVERNANCE_PATHS + CONTRACT_INPUTS]
+    named = [p for p in claude_paths(read(root, "CLAUDE.md")) if p not in GOVERNANCE_PATHS + CONTRACT_INPUTS]
     missing = [p for p in named if p not in strings]
     refuse("trigger.claude-paths", missing, lambda: f"{WORKFLOW} does not run on " + ", ".join(missing))
     return f"{len(GOVERNANCE_PATHS + CONTRACT_INPUTS) + len(named)} paths run the job"
@@ -543,13 +554,13 @@ class Tree:
             self.levels = [{"id": x["id"], **{p: x[p] for p in LEVEL_PARAMETERS}} for x in data["levels"]]
             self.cached = dict(data["derived"]["lambda"])
             self.patterns = data["gates"]["l3_paths"]["patterns"]
-            self.claude_paths = claude_paths(read(root, "CLAUDE.md"))[1]
+            self.claude_paths = claude_paths(read(root, "CLAUDE.md"))
         except (Broken, KeyError, TypeError, IndexError, StopIteration) as e:
             raise Broken(f"the fixture is built from this checkout's values, which must pass the checks: "
                          f"{type(e).__name__}: {e}")
         self.n = len(self.shards)
         self.phrase = f"after {self.word} `mutants` jobs"
-        self.claude = "Read " + " and ".join(f"`{p}`" for p in self.claude_paths) + ".\n"
+        self.claude = "@AGENTS.md\nRead " + " and ".join(f"`{p}`" for p in self.claude_paths) + ".\n"
 
     def files(self):
         def run_block(text):
@@ -802,15 +813,21 @@ for where, checks, seed in (
 # claude-points-to-agents
 register("claude.not-symlink", ["claude-points-to-agents"], ("CLAUDE.md is a symlink to a separate pointer file", symlink_to_pointer))
 register("claude.not-copy", ["claude-points-to-agents"], ("CLAUDE.md is a copy of an AGENTS.md that names only itself", seq(
-    write("AGENTS.md", lambda t: f"Rules are in `AGENTS.md`, {t.phrase}.\n"),
-    write("CLAUDE.md", lambda t: f"Rules are in `AGENTS.md`, {t.phrase}.\n"))))
-register("claude.names-agents", ["claude-points-to-agents"], ("CLAUDE.md names everything but AGENTS.md", write(
-    "CLAUDE.md", lambda t: "Read " + (" and ".join(f"`{p}`" for p in t.claude_paths if p != "AGENTS.md") or "nothing") + ".\n")))
+    write("AGENTS.md", lambda t: f"@AGENTS.md\nRules are here, {t.phrase}.\n"),
+    write("CLAUDE.md", lambda t: f"@AGENTS.md\nRules are here, {t.phrase}.\n"))))
+register("claude.imports-agents", ["claude-points-to-agents"],
+         ("CLAUDE.md names AGENTS.md and does not import it", write("CLAUDE.md", "Read `AGENTS.md`.\n")),
+         ("CLAUDE.md imports AGENTS.md inside a comment", write("CLAUDE.md", "<!--\n@AGENTS.md\n-->\n")),
+         ("CLAUDE.md imports AGENTS.md inside a code fence", write("CLAUDE.md", "```\n@AGENTS.md\n```\n")))
+register("agents.docs-exist", ["claude-points-to-agents"],
+         ("AGENTS.md names a missing document", append("AGENTS.md", "See `docs/missing.md`.\n")),
+         ("AGENTS.md names a missing README.md", append("AGENTS.md", "See `README.md`.\n")))
 register("claude.paths-exist", ["claude-points-to-agents"],
          *ends(lambda last: ("CLAUDE.md names a missing file", with_fresh(
              "missing.md", lambda p: seq(named(p, last), triggered(p))))),
          ("CLAUDE.md imports a missing file", with_fresh(
              "missing.md", lambda p: seq(append("CLAUDE.md", f"@{p}\n"), triggered(p)))),
+         ("CLAUDE.md imports a missing file with no extension", seq(append("CLAUDE.md", "@MISSING\n"), triggered("MISSING"))),
          ("CLAUDE.md names a missing .txt file", with_fresh("RULES.txt", lambda p: seq(named(p), triggered(p)))),
          ("CLAUDE.md names a file in another case", lambda r, t: seq(
              named(fresh(t, "case.md").upper()), triggered(fresh(t, "case.md").upper()), write(fresh(t, "case.md"), "x\n"))(r, t)))
