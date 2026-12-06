@@ -5,9 +5,9 @@
     python3 -I scripts/governance-check.py --selftest        # every case, the runner and completeness
     python3 -I scripts/governance-check.py --mutation-proof  # disable each guard alone
 
-What it checks: CLAUDE.md is a pointer to AGENTS.md whose backticked paths (a token with a slash
-or a file extension) exist, in exact case, and trigger the job; prose and links in CLAUDE.md are
-not read. The `mutants` job count AGENTS.md names equals the length of ci.yml's shard list, of 3 to
+What it checks: CLAUDE.md is a pointer to AGENTS.md whose imports (`@path` alone on a line) and
+backticked paths (a token with a slash or a file extension) exist, in exact case, and trigger the
+job; prose and links in CLAUDE.md are not read. The `mutants` job count AGENTS.md names equals the length of ci.yml's shard list, of 3 to
 83 shards (the range the selftest models); the stability workflow's triggers;
 the rate gate's paths (the pinned l3-rate-gate.sh counts commits that modify one, not additions or
 deletions); the RCS levels; how the workflow fetches and calls the pinned bstack; and
@@ -270,9 +270,9 @@ def at(x, where, *keys):
 
 def claude_paths(text):
     """The repository paths CLAUDE.md names: every backticked token with a slash or a file
-    extension, whatever the extension. Each must be a plain relative path, read the same way by
+    extension, whatever the extension, and every import, a line holding only `@path`. Each must be a plain relative path, read the same way by
     git and by GitHub's path filters."""
-    named = re.findall(r"`([^` \t\n]+)`", text)
+    named = re.findall(r"`([^` \t\n]+)`", text) + re.findall(r"^@(\S+)$", text, re.M)
     paths = list(dict.fromkeys(p for p in named if "/" in p or re.search(r"\.[^./]+$", p)))
     tests = {f"claude.path.{name}": test for name, test in PLAIN.items()}
     tests["claude.path.printable-ascii"] = lambda p: not (p.isascii() and p.isprintable())
@@ -306,7 +306,7 @@ def check_claude_pointer(root):
     text = read(root, "CLAUDE.md")
     refuse("claude.not-copy", text == read(root, "AGENTS.md"), "CLAUDE.md is a copy of AGENTS.md")
     named, paths = claude_paths(text)
-    refuse("claude.names-agents", "AGENTS.md" not in named, "CLAUDE.md does not point to `AGENTS.md`")
+    refuse("claude.names-agents", "AGENTS.md" not in named, "CLAUDE.md does not import or name `AGENTS.md`")
     missing = [p for p in paths if not exists_exactly(root, p)]
     refuse("claude.paths-exist", missing, lambda: "CLAUDE.md names paths that do not exist in exact case: " + ", ".join(missing))
     return "points to " + ", ".join(paths)
@@ -809,6 +809,8 @@ register("claude.names-agents", ["claude-points-to-agents"], ("CLAUDE.md names e
 register("claude.paths-exist", ["claude-points-to-agents"],
          *ends(lambda last: ("CLAUDE.md names a missing file", with_fresh(
              "missing.md", lambda p: seq(named(p, last), triggered(p))))),
+         ("CLAUDE.md imports a missing file", with_fresh(
+             "missing.md", lambda p: seq(append("CLAUDE.md", f"@{p}\n"), triggered(p)))),
          ("CLAUDE.md names a missing .txt file", with_fresh("RULES.txt", lambda p: seq(named(p), triggered(p)))),
          ("CLAUDE.md names a file in another case", lambda r, t: seq(
              named(fresh(t, "case.md").upper()), triggered(fresh(t, "case.md").upper()), write(fresh(t, "case.md"), "x\n"))(r, t)))

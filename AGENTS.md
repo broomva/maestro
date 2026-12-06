@@ -68,8 +68,8 @@ this checkout's `.control/rcs-parameters.toml`, passed by path, and fails on dri
 this file, the shard count above equals the length of the `ci.yml` shard list (3 to 83 shards, the
 range its selftest models), all eight paths trigger the job and count toward the rate when a commit
 modifies them (the pinned `l3-rate-gate.sh` does not count additions or deletions), and the
-backticked paths in `CLAUDE.md` (a token with a slash or a file extension) exist in exact case and
-trigger it too; prose and links in `CLAUDE.md` are not read. The shard check is count consistency
+paths `CLAUDE.md` imports or backticks (a token with a slash or a file extension) exist in exact case
+and trigger it too; prose and links in `CLAUDE.md` are not read. The shard check is count consistency
 only: whether `ci.yml` actually runs the mutation check (its job and step conditions,
 `MUTANT_SHARD`, `continue-on-error`, the `ci` job's needs) is guarded by the required `ci` check and
 by P20 review of `ci.yml` changes, not by this check. The workspace policy's governance tier needs
