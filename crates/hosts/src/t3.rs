@@ -1412,7 +1412,8 @@ impl T3Registry {
                     thread_id: t.id,
                 }
             }
-            Ok(Resolution::Unresolved(reason)) => T3Destination::Unresolved { reason },
+            // Unnamed is refused as Unresolved is (BRO-4227): neither is an exact open thread.
+            Ok(Resolution::Unresolved(reason) | Resolution::Unnamed(reason)) => T3Destination::Unresolved { reason },
             Err(r) => T3Destination::Unavailable { reason: r.message },
         }
     }
