@@ -449,8 +449,15 @@ fn a_configured_machine_root_that_already_holds_the_folders_is_refused() {
     for name in ["asks", "initiatives", "loops"] {
         std::fs::create_dir_all(root.join(name)).unwrap();
     }
-    // Every row would be "kept": only the check before any write can refuse it.
-    let o = maestro(&m.home, &m.project).env("BROOMVA_HOME", &root).arg("init").output().unwrap();
+    let work = m.home.join(".local/share/maestro/work");
+    std::fs::create_dir_all(&work).unwrap();
+    // Every row (including work) would be "kept": only the check before any write can refuse it.
+    let o = maestro(&m.home, &m.project)
+        .env("BROOMVA_HOME", &root)
+        .env("MAESTRO_WORK_ROOT", &work)
+        .arg("init")
+        .output()
+        .unwrap();
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("is a machine root"), "{}", String::from_utf8_lossy(&o.stderr));
 }
