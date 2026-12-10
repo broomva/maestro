@@ -293,6 +293,7 @@ ow=crates/mcp/src/owner_web.rs
 ans=crates/mcp/src/answers.rs
 sans=crates/store/src/answer.rs
 ledger=crates/store/src/ledger.rs
+mutate $ledger '    if auto_merge_disabled {' '    if false && auto_merge_disabled {'
 mutate $web '    let origin_ok = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) == Some(owner.party.origin.as_str());' '    let origin_ok = true;'
 mutate $web '    let json_ok = !json_body' '    let json_ok = true || !json_body'
 mutate $web '        Ok(o) if request_authority(headers, &o.party).is_some_and(|a| a != o.party.authority) => {' '        Ok(o) if false => {'
