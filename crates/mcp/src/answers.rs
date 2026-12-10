@@ -589,7 +589,7 @@ pub fn wake_with_registry(
     commit: &str,
 ) -> (String, DeliveryStatus) {
     let primary_msg = wake_message(r, commit);
-    let (primary, local_same_as_fallback) = match session {
+    let (primary, local_same_as_fallback) = match session.map(str::trim).filter(|s| !s.is_empty()) {
         None => ("no session is named on the ask".to_string(), false),
         Some(raw) => match t3_target_of(raw) {
             None => (format!("{raw} is not a T3 session"), false),
@@ -630,12 +630,16 @@ pub fn wake_with_registry(
                     }
                 }
                 None => {
-                    let same = fallback_thread.is_some_and(|fb| fb == target.thread);
-                    let out = wake_thread_candidates(candidates, target.thread, &primary_msg);
-                    if out.starts_with("told T3 thread ") {
-                        return (out, DeliveryStatus::PrimaryNotified);
+                    if candidates.is_empty() {
+                        ("no T3 CLI is configured".to_string(), false)
+                    } else {
+                        (
+                            format!(
+                                "T3 registry unavailable to verify destination {raw} (no local T3 registry configured)"
+                            ),
+                            false,
+                        )
                     }
-                    (out, same)
                 }
             },
         },
@@ -1065,18 +1069,48 @@ mod tests {
         let out = wake_with_fallback(&cands, Some("paseo:local/abc"), Some("meta-orch"), &r, "deadbeef");
         assert_eq!(out, "paseo:local/abc is not a T3 session; routed to fallback T3 thread meta-orch");
 
-        // 3. Dead T3 origin -> routed to fallback orchestrator.
-        let out = wake_with_fallback(&cands, Some("t3:env/dead-thread"), Some("meta-orch"), &r, "deadbeef");
+        // 3a. Without a local T3 registry, primary delivery fails closed -> routes to fallback.
+        let (out, status) =
+            wake_with_registry(&cands, None, Some("t3:remote-env/live-thread"), Some("meta-orch"), &r, "deadbeef");
+        assert_eq!(status, DeliveryStatus::FallbackNotified);
+        assert!(
+            out.contains("T3 registry unavailable") && out.contains("routed to fallback T3 thread meta-orch"),
+            "got: {out}"
+        );
+
+        // Verified local T3 registry fixture for cases 3b/4/5.
+        let reg_dir = dir.path().join("t3-reg");
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        std::fs::write(reg_dir.join("environment-id"), "env\n").unwrap();
+        std::fs::write(
+            reg_dir.join("threads.json"),
+            r#"[
+              {"id":"dead-thread","environment_id":"env","cwd":"/tmp","provider":"codex","created_at":"2026-11-20T00:00:00Z","run_id":"r1"},
+              {"id":"live-thread","environment_id":"env","cwd":"/tmp","provider":"codex","created_at":"2026-11-20T00:00:00Z","run_id":"r2"},
+              {"id":"meta-orch","environment_id":"env","cwd":"/tmp","provider":"codex","created_at":"2026-11-20T00:00:00Z","run_id":"r3"}
+            ]"#,
+        )
+        .unwrap();
+        let reg = maestro_hosts::T3Registry::new(&reg_dir);
+
+        // 3b. Dead T3 origin -> routed to fallback orchestrator.
+        let (out, status) =
+            wake_with_registry(&cands, Some(&reg), Some("t3:env/dead-thread"), Some("meta-orch"), &r, "deadbeef");
+        assert_eq!(status, DeliveryStatus::FallbackNotified);
         assert!(out.contains("routed to fallback T3 thread meta-orch"), "got: {out}");
 
-        // 4. Live T3 origin -> wakes origin directly, no fallback.
-        let out = wake_with_fallback(&cands, Some("t3:env/live-thread"), Some("meta-orch"), &r, "deadbeef");
+        // 4. Live T3 origin (including surrounding whitespace) -> wakes origin directly, no fallback.
+        let (out, status) =
+            wake_with_registry(&cands, Some(&reg), Some("  t3:env/live-thread  "), Some("meta-orch"), &r, "deadbeef");
+        assert_eq!(status, DeliveryStatus::PrimaryNotified);
         assert_eq!(out, "told T3 thread live-thread");
 
         // 5. Origin IS the fallback thread and fails -> does not send twice.
         std::fs::write(dir.path().join("fail-meta"), "").unwrap();
         let before = std::fs::read_to_string(&log_file).unwrap().lines().filter(|l| l.starts_with("CALL::")).count();
-        let out = wake_with_fallback(&cands, Some("t3:env/meta-orch"), Some("meta-orch"), &r, "deadbeef");
+        let (out, status) =
+            wake_with_registry(&cands, Some(&reg), Some("t3:env/meta-orch"), Some("meta-orch"), &r, "deadbeef");
+        assert_eq!(status, DeliveryStatus::WrittenOnly);
         assert!(out.starts_with("T3 did not take it"), "got: {out}");
         assert!(!out.contains("fallback T3 thread"), "must not retry fallback when origin is fallback");
         let after = std::fs::read_to_string(&log_file).unwrap().lines().filter(|l| l.starts_with("CALL::")).count();

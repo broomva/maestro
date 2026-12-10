@@ -581,6 +581,48 @@ fn wake_prevents_wrong_target_distinguishes_transport_limitation_and_dedupes_ret
     assert_eq!(woke, format!("told T3 thread {FULL_UUID_A}"));
     assert_eq!(read_targets(), vec![FULL_UUID_A.to_string()]);
 
+    // 3b. Missing registry (e.g. MAESTRO_T3_BIN configured with no discoverable T3 registry)
+    //     NEVER notifies a colliding local thread as PrimaryNotified; fails closed to fallback/WrittenOnly.
+    std::fs::write(&log_file, "").unwrap();
+    let (woke, status) = answers::wake_with_registry(
+        &cands,
+        None,
+        Some(&format!("t3:{LINKED_ENV}/{COLLIDING_ID}")),
+        Some(FALLBACK_THREAD),
+        &sample_receipt,
+        "deadbeef",
+    );
+    assert_eq!(status, DeliveryStatus::FallbackNotified);
+    assert!(woke.contains("T3 registry unavailable"), "{woke}");
+    assert_eq!(read_targets(), vec![FALLBACK_THREAD.to_string()]);
+
+    std::fs::write(&log_file, "").unwrap();
+    let (woke, status) = answers::wake_with_registry(
+        &cands,
+        None,
+        Some(&format!("t3:{LINKED_ENV}/{COLLIDING_ID}")),
+        None,
+        &sample_receipt,
+        "deadbeef",
+    );
+    assert_eq!(status, DeliveryStatus::WrittenOnly);
+    assert!(woke.contains("T3 registry unavailable"), "{woke}");
+    assert!(read_targets().is_empty(), "zero local sends when registry unavailable and no fallback");
+
+    // 3c. Surrounding whitespace on stored origin matches preview trimming (`web::route_for_origin`).
+    std::fs::write(&log_file, "").unwrap();
+    let (woke, status) = answers::wake_with_registry(
+        &cands,
+        Some(&t3_reg),
+        Some(&format!("  t3:{LOCAL_ENV}/{FULL_UUID_A}  ")),
+        Some(FALLBACK_THREAD),
+        &sample_receipt,
+        "deadbeef",
+    );
+    assert_eq!(status, DeliveryStatus::PrimaryNotified);
+    assert_eq!(woke, format!("told T3 thread {FULL_UUID_A}"));
+    assert_eq!(read_targets(), vec![FULL_UUID_A.to_string()]);
+
     // 4. Signed ledger commit integrity + retry dedupe in `answers::apply`.
     let ws = dir.path().join("ans-ws");
     let asks = ws.join(".broomva/asks");
