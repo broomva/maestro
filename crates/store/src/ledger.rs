@@ -44,8 +44,8 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// The open landing PR's number, if one is open.
-fn landing_pr(dir: &Path) -> Result<Option<String>, String> {
-    let out = gh_command(dir)
+fn landing_pr(mut gh: Command) -> Result<Option<String>, String> {
+    let out = gh
         .args([
             "pr",
             "list",
@@ -226,11 +226,14 @@ pub fn commit_and_push(w: &Writer, rel: &str, message: &str, bytes: &[u8]) -> Re
 
 /// Open the landing PR if none is open, and set it to merge when its checks pass.
 pub fn land(w: &Writer) -> String {
-    let dir = &w.checkout;
-    let number = match landing_pr(dir) {
+    land_with_gh(|| gh_command(&w.checkout))
+}
+
+fn land_with_gh(gh: impl Fn() -> Command) -> String {
+    let number = match landing_pr(gh()) {
         Ok(Some(n)) => n,
         Ok(None) => {
-            let out = gh_command(dir)
+            let out = gh()
                 .args([
                     "pr",
                     "create",
@@ -254,7 +257,14 @@ pub fn land(w: &Writer) -> String {
         }
         Err(e) => return format!("no landing PR: {e}"),
     };
-    let merged = gh_command(dir).args(["pr", "merge", &number, "--auto", "--squash"]).output();
+    let auto_merge_disabled = gh()
+        .args(["api", "repos/{owner}/{repo}", "--jq", ".allow_auto_merge"])
+        .output()
+        .is_ok_and(|out| out.status.success() && matches!(serde_json::from_slice::<bool>(&out.stdout), Ok(false)));
+    if auto_merge_disabled {
+        return landing_open(&number);
+    }
+    let merged = gh().args(["pr", "merge", &number, "--auto", "--squash"]).output();
     match merged {
         Ok(o) if o.status.success() => format!("landing PR #{number}, set to merge when its checks pass"),
         Ok(o) => format_auto_merge_error(&number, &String::from_utf8_lossy(&o.stderr)),
@@ -262,10 +272,14 @@ pub fn land(w: &Writer) -> String {
     }
 }
 
+fn landing_open(number: &str) -> String {
+    format!("landing PR #{number} open (auto-merge is disabled on this repository)")
+}
+
 fn format_auto_merge_error(number: &str, stderr: &str) -> String {
     let trimmed = stderr.trim();
     if trimmed.contains("Auto merge is not allowed") {
-        format!("landing PR #{number} open (auto-merge is disabled on this repository)")
+        landing_open(number)
     } else if trimmed.is_empty() {
         format!("landing PR #{number}; auto-merge not set")
     } else {
@@ -276,6 +290,41 @@ fn format_auto_merge_error(number: &str, stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landing_respects_repository_auto_merge_setting() {
+        let gh = r#"
+case "$1 $2" in
+    "pr list") printf '42
+' ;;
+    "api repos/{owner}/{repo}")
+        [ "$3 $4" = "--jq .allow_auto_merge" ] || exit 3
+        case "$MAESTRO_TEST_AUTO_MERGE" in
+            false) printf 'false
+' ;;
+            true) printf 'true
+' ;;
+            unread) printf 'false
+'; exit 1 ;;
+        esac ;;
+    "pr merge")
+        [ "$3 $4 $5" = "42 --auto --squash" ] || exit 4 ;;
+    *) exit 5 ;;
+esac
+"#;
+        for (mode, expected) in [
+            ("false", "landing PR #42 open (auto-merge is disabled on this repository)"),
+            ("true", "landing PR #42, set to merge when its checks pass"),
+            ("unread", "landing PR #42, set to merge when its checks pass"),
+        ] {
+            let run = || {
+                let mut command = Command::new("sh");
+                command.args(["-c", gh, "gh"]).env("MAESTRO_TEST_AUTO_MERGE", mode);
+                command
+            };
+            assert_eq!(land_with_gh(run), expected, "{mode}");
+        }
+    }
 
     #[test]
     fn disabled_auto_merge_formats_without_raw_graphql_noise() {
