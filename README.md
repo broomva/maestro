@@ -42,8 +42,13 @@ builds each target, runs it through `scripts/release-smoke.sh` and publishes the
 Maestro reads a workspace: by `--workspace`, else `BROOMVA_WORKSPACE` (then `MAESTRO_WORKSPACE`,
 then `BSTACK_WORKSPACE`), else `~/broomva`. When none of those is set and `~/broomva` does not
 exist, it reads the project you run it in instead: the nearest folder above the current one that
-holds `.broomva/` or `.control/` (never `$HOME`, whose `~/.broomva` is the machine root). Where a
-variable or `~/broomva` names the workspace, nothing changes.
+holds `.broomva/` or `.control/`. The search ends at a home (`HOME`, or the account's home in the
+password database when `HOME` points elsewhere, as in CI). A folder whose `.broomva` is a machine
+root (`$BROOMVA_HOME`, or a home's `~/.broomva`, existing yet or not) is passed over, and
+`maestro init` refuses it. When this account's home cannot be read from the password database
+(a container started under a user ID it has no entry for), discovery finds no project and init
+writes nothing; an existing workspace is still read when `--workspace` or `BROOMVA_WORKSPACE`
+names it. Where a variable or `~/broomva` names the workspace, nothing changes.
 
 ```bash
 cd my-project

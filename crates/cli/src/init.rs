@@ -8,6 +8,7 @@
 
 use anyhow::{Result, bail};
 use maestro_store::Paths;
+use maestro_store::paths::Bounds;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -16,11 +17,11 @@ pub const WORKSPACE_NAMES: [&str; 3] = ["asks", "initiatives", "loops"];
 
 /// The project `init` sets up: `--workspace`, else the project a snapshot would find from `cwd`
 /// (so a marked subproject is the one set up), else the git checkout around `cwd`, else `cwd`.
-pub fn target(flag: Option<&Path>, cwd: &Path, home: Option<&Path>) -> PathBuf {
+pub fn target(flag: Option<&Path>, cwd: &Path, bounds: &Bounds) -> PathBuf {
     if let Some(dir) = flag {
         return dir.to_path_buf();
     }
-    if let Some(project) = maestro_store::paths::project_root(cwd, home) {
+    if let Some(project) = maestro_store::paths::project_root(cwd, bounds) {
         return project;
     }
     maestro_store::tree::show_toplevel(cwd).and_then(path_from_bytes).unwrap_or_else(|| cwd.to_path_buf())
@@ -42,10 +43,6 @@ fn path_from_bytes(bytes: Vec<u8>) -> Option<PathBuf> {
     }
 }
 
-fn same(a: &Path, b: &Path) -> bool {
-    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
-}
-
 /// Whether `path` exists, refusing anything but a real folder: a symlink there would put the
 /// folders in another tree (whose ledgers the registry would then refuse to read through it).
 fn folder(path: &Path) -> Result<bool> {
@@ -62,14 +59,23 @@ fn folder(path: &Path) -> Result<bool> {
 
 /// Create what is missing under `root` and the machine's work root. Every workspace entry is
 /// checked before anything is written. Returns one row per folder.
-pub fn run(root: &Path, paths: &Paths, home: Option<&Path>) -> Result<Value> {
+pub fn run(root: &Path, paths: &Paths, bounds: &Bounds) -> Result<Value> {
     if !root.is_dir() {
         bail!("{} is not a folder", root.display());
     }
-    if let Some(home) = home
-        && same(root, home)
-    {
+    if let Some(reason) = &bounds.lookup_error {
+        bail!("cannot tell this account's home from a project ({reason}), so init writes nothing");
+    }
+    // Checked and written as one resolved folder: `link/..` is where the link's target sits.
+    let root = &root.canonicalize()?;
+    if bounds.is_home(root) {
         bail!("the workspace cannot be $HOME ({}): run `maestro init` inside a project folder", root.display());
+    }
+    if bounds.holds_machine_root(root) {
+        bail!(
+            "{}/.broomva is a machine root, not a workspace: run `maestro init` inside a project folder",
+            root.display()
+        );
     }
     let current_dir = root.join(maestro_store::broomva_paths::REPO_DIR);
     let legacy_dir = root.join(maestro_store::broomva_paths::REPO_LEGACY_DIR);
@@ -93,15 +99,24 @@ pub fn run(root: &Path, paths: &Paths, home: Option<&Path>) -> Result<Value> {
         };
         plan.push(row);
     }
+    // Everything this run creates, so a machine-root alias found after any step takes it all back.
+    let mut made: Vec<PathBuf> = Vec::new();
     let mut rows = Vec::new();
     for (name, rel, state) in plan {
         if state == "created" {
             if !folder(&current_dir)? {
                 std::fs::create_dir(&current_dir)?;
+                made.push(current_dir.clone());
+                recheck(root, bounds, &made)?;
             }
             let dir = root.join(&rel);
             std::fs::create_dir(&dir)?;
-            std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(".gitkeep"))?;
+            made.push(dir.clone());
+            recheck(root, bounds, &made)?;
+            let keep = dir.join(".gitkeep");
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&keep)?;
+            made.push(keep);
+            recheck(root, bounds, &made)?;
         }
         rows.push(json!({ "name": name, "path": rel.display().to_string(), "state": state }));
     }
@@ -109,12 +124,53 @@ pub fn run(root: &Path, paths: &Paths, home: Option<&Path>) -> Result<Value> {
     let state = if work.exists() {
         "kept"
     } else {
-        std::fs::create_dir_all(work)?;
+        // Each folder this creates is recorded and checked as the others are: a work root inside
+        // the project's .broomva can be what makes an alias of a machine root resolve.
+        // One folder at a time, outermost first, each recorded and checked before the next, so a
+        // failure part way leaves nothing it made unrecorded.
+        let work = std::path::absolute(work)?;
+        let mut missing = Vec::new();
+        let mut at = work.as_path();
+        while std::fs::symlink_metadata(at).is_err() {
+            missing.push(at.to_path_buf());
+            match at.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => at = parent,
+                _ => break,
+            }
+        }
+        for dir in missing.into_iter().rev() {
+            if let Err(e) = std::fs::create_dir(&dir) {
+                recheck(root, bounds, &made)?;
+                return Err(e.into());
+            }
+            made.push(dir);
+            recheck(root, bounds, &made)?;
+        }
         "created"
     };
     rows.push(json!({ "name": "work", "path": work.display().to_string(), "state": state }));
     Ok(json!({ "workspace": root.display().to_string(), "folders": rows }))
 }
+/// Refuses, after taking back everything in `made` (newest first), when `root`'s `.broomva` has
+/// turned out to be a machine root: an alias (a symlink that resolved, a case alias) can name it
+/// only once something init created exists. Checked after every entry init creates.
+fn recheck(root: &Path, bounds: &Bounds, made: &[PathBuf]) -> Result<()> {
+    if !bounds.holds_machine_root(root) {
+        return Ok(());
+    }
+    let mut undo = String::new();
+    for path in made.iter().rev() {
+        let removed = if path.is_dir() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) };
+        if let Err(e) = removed {
+            undo.push_str(&format!(" ({} could not be removed: {e})", path.display()));
+        }
+    }
+    bail!(
+        "{}/.broomva is a machine root, not a workspace{undo}: run `maestro init` inside a project folder",
+        root.display()
+    )
+}
+
 /// The human form of [`run`]'s result, with what to do next.
 pub fn print(v: &Value) {
     println!("Maestro init  {}", v["workspace"].as_str().unwrap_or(""));
@@ -127,4 +183,25 @@ pub fn print(v: &Value) {
     println!("  claude mcp add maestro -- maestro mcp");
     println!("                                   serve it to Claude Code, from this project");
     println!("  git add .broomva && git commit   reads default to origin/main once the project has one");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_home_that_cannot_be_read_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let paths = Paths::under(tmp.path());
+        let bounds = Bounds { lookup_error: Some("no password database".into()), ..Bounds::default() };
+        let err = run(&project, &paths, &bounds).unwrap_err().to_string();
+        assert!(err.contains("no password database"), "{err}");
+        assert!(!project.join(maestro_store::broomva_paths::REPO_DIR).exists());
+        assert!(!paths.work_root.exists());
+        // With the home known, the same call sets the project up.
+        run(&project, &paths, &Bounds::default()).unwrap();
+        assert!(project.join(maestro_store::broomva_paths::REPO_DIR).join("asks/.gitkeep").is_file());
+    }
 }
