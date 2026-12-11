@@ -1413,10 +1413,10 @@ fn read(cli: &Cli, store: &Store) -> Result<()> {
 /// `maestro init`, in `--workspace` or the project around the current folder.
 fn init_cmd(cli: &Cli) -> Result<()> {
     let cwd = std::env::current_dir()?;
-    let home = maestro_store::paths::effective_home();
-    let root = init::target(cli.workspace.as_deref(), &cwd, home.as_deref());
+    let bounds = maestro_store::paths::Bounds::of_this_process();
+    let root = init::target(cli.workspace.as_deref(), &cwd, &bounds);
     let paths = Paths::from_env_with(Some(root.clone())).map_err(|e| anyhow::anyhow!("the path registry: {e}"))?;
-    let v = init::run(&root, &paths, home.as_deref())?;
+    let v = init::run(&root, &paths, &bounds)?;
     if cli.json {
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
