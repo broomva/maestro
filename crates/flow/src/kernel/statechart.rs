@@ -149,6 +149,19 @@ mod tests {
     }
 
     #[test]
+    fn renders_current_nodes_before_any_acceptance() {
+        let status = status(&[("wait", State::Waiting, &[]), ("a\"b\r\nc", State::Ready, &[])]);
+        assert_eq!(
+            render(&spine(Vec::new()), &status),
+            concat!(
+                "stateDiagram-v2\n",
+                "    state \"a#quot;b  c [ready]\" as current_0\n",
+                "    state \"wait [waiting]\" as current_1\n",
+            )
+        );
+    }
+
+    #[test]
     fn renders_linear_accepting_spine() {
         let spine = spine(vec![record("build", &[], None), record("test", &[], None)]);
         let status = status(&[("build", State::Done, &[]), ("test", State::Done, &[])]);

@@ -84,15 +84,13 @@ proptest! {
 
         // Force a successful spend and a conflicting retry even on the shortest shrunk trace.
         // Operations 0..=2 spend expired, superseded and current handles. Operation 3 reclaims.
-        let suffix = [(0, 2, true), (1, 2, true), (0, 2, false), (1, 2, false)];
+        let suffix = [(0, 2, true), (1, 2, true), (0, 2, false), (1, 2, false), (0, 3, false), (1, 3, false)];
         for (i, op, bit) in operations.into_iter().chain(suffix) {
             let (node, handles) = &tokens[i];
             let done = accepted.contains(node);
             if op == 3 {
                 let err = claim(&mut ledger, &owner, &fi, node).unwrap_err();
-                if !done {
-                    prop_assert_eq!(err.code(), "already_claimed");
-                }
+                prop_assert_eq!(err.code(), if done { "not_enabled" } else { "already_claimed" });
             } else {
                 let result = finish(node, &mut ledger, &handles[op as usize], bit);
                 if op < 2 {
