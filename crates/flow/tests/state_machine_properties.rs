@@ -45,6 +45,7 @@ proptest! {
         let owner = agent("property", "marker");
         let fi = start(&mut ledger, &owner, &compile(FLOW).unwrap(), json!({"dir":tmp.path()})).unwrap().instance;
         let mut accepted = Vec::new();
+        let mut choice = None;
         let finish = |node: &str, ledger: &mut Ledger, token: &str, bit: bool| {
             if node == "pick" {
                 choose(ledger, &owner, token, if bit { "left" } else { "right" })
@@ -100,6 +101,9 @@ proptest! {
                 } else {
                     prop_assert!(result.unwrap());
                     accepted.push(*node);
+                    if *node == "pick" {
+                        choice = Some(if bit { "left" } else { "right" });
+                    }
                 }
             }
             let guard = reader.lock().unwrap();
@@ -111,6 +115,15 @@ proptest! {
             prop_assert_eq!(path.records.iter().map(|r| r.node.as_str()).collect::<Vec<_>>(), accepted.clone());
             let chart = project_statechart(&guard, &fi, now).unwrap();
             prop_assert!(chart.contains("pending [ready]"));
+            for (index, name) in accepted.iter().enumerate() {
+                let label = match (*name, choice) {
+                    ("pick", Some(edge)) => format!("pick [done] choice={edge}"),
+                    _ => format!("{name} [done]"),
+                };
+                let declaration = format!("    state \"{label}\" as accepted_{index}");
+                prop_assert!(chart.lines().any(|line| line == declaration));
+            }
+            prop_assert_eq!(chart.matches(" choice=").count(), usize::from(choice.is_some()));
             prop_assert_eq!(chart, project_statechart(&guard, &fi, now).unwrap());
             // The spine coalesces records, so check raw receipts independently.
             let log = guard.log(&fi).unwrap();
