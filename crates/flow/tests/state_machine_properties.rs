@@ -152,7 +152,13 @@ proptest! {
         let tmp = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let out = std::process::Command::new("git")
+                // Inherited Git hook variables can redirect commits to the caller's checkout.
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", tmp.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .current_dir(tmp.path())
+                .args(["-c", "core.hooksPath=/dev/null"])
                 .args(["-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false"])
                 .args(args)
                 .output()
