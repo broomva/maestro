@@ -37,6 +37,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "net
 tokio-util = "0.7"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
 tempfile = "3"
+proptest = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 rustix = { version = "1", features = ["event", "fs", "process"] }
 jaq-core = "3"

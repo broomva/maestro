@@ -66,6 +66,7 @@ mod snapshot;
 pub mod spine;
 #[cfg(test)]
 mod spined;
+pub mod statechart;
 pub mod stop;
 #[cfg(test)]
 mod stopped;
@@ -88,6 +89,7 @@ pub use replay::{
     start, status,
 };
 pub use spine::{DefinitionMismatch, Difference, Side, Spine, SpineRecord, compare, definition_mismatch, spine};
+pub use statechart::project_statechart;
 pub use write::{
     Beat, Choosing, Claim, Completion, DEFAULT_LEASE_SECS, MAX_ARGV, MAX_LEASE_SECS, MAX_OUTPUTS, MAX_TOKEN, PROVIDERS,
     Verdict, abandon, acknowledge_dead_letter, authorize_graph, choose, claim, claim_as, complete, complete_as,
