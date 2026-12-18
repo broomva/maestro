@@ -487,7 +487,10 @@ async fn push_config(State(web): State<Web>, uri: Uri, headers: HeaderMap, body:
         Err(response) => return response,
     };
     let subscribed = match status.endpoint {
-        Some(endpoint) => push.subscribed(&endpoint).await,
+        Some(endpoint) => match push.subscribed(&endpoint).await {
+            Ok(subscribed) => subscribed,
+            Err(_) => return refusal(StatusCode::SERVICE_UNAVAILABLE, "Notification status is unavailable"),
+        },
         None => false,
     };
     json_reply(StatusCode::OK, json!({ "key": push.public_key(), "subscribed": subscribed }))

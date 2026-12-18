@@ -101,12 +101,11 @@ impl Push {
         self.key.public_key()
     }
 
-    pub(crate) async fn subscribed(&self, endpoint: &str) -> bool {
+    pub(crate) async fn subscribed(&self, endpoint: &str) -> rusqlite::Result<bool> {
         self.db
             .lock()
             .await
             .query_row("SELECT EXISTS(SELECT 1 FROM subscription WHERE endpoint = ?1)", [endpoint], |row| row.get(0))
-            .unwrap_or(false)
     }
 
     pub(crate) async fn apply(&self, change: Change, store: &Store) -> Result<(), &'static str> {
@@ -189,8 +188,8 @@ async fn fresh_snapshot(store: &Store) -> Option<Vec<Ask>> {
         "fetch",
         "--quiet",
         "origin",
-        "main",
-        "maestro/ledger",
+        "+refs/heads/main:refs/remotes/origin/main",
+        "+refs/heads/maestro/ledger:refs/remotes/origin/maestro/ledger",
     ]);
     if !tokio::time::timeout(Duration::from_secs(15), git.output()).await.ok()?.ok()?.status.success() {
         return None;
@@ -276,7 +275,7 @@ fn add(db: &mut Connection, sub: &Subscription, snapshot: &[Ask]) -> rusqlite::R
 
 fn enqueue(db: &mut Connection, asks: &[Ask], now: i64) -> rusqlite::Result<()> {
     let tx = db.transaction()?;
-    for ask in asks {
+    for ask in asks.iter().filter(|ask| ask.actionable) {
         tx.execute(
             "INSERT OR IGNORE INTO delivery (endpoint, path, expires, next) SELECT endpoint, ?1, ?2, ?3 FROM subscription",
             params![ask.path, now + LIFETIME.as_secs() as i64, now],
@@ -372,7 +371,7 @@ mod tests {
         let baseline = source.replace("id: merge-now", "id: existing");
         std::fs::write(origin.join(&rel), &baseline).unwrap();
         commit("initial ledger");
-        git(&paths.workspace, &["clone", origin.to_str().unwrap(), "."]).unwrap();
+        git(&paths.workspace, &["clone", "--single-branch", origin.to_str().unwrap(), "."]).unwrap();
         git(&origin, &["checkout", "-b", "maestro/ledger"]).unwrap();
         std::fs::write(origin.join(&rel), &source).unwrap();
         commit("asks: file demo-arc.yaml#merge-now");
@@ -415,6 +414,15 @@ mod tests {
         record(&db, &jobs[0], &asks[1].path, 160, Outcome::Accepted).unwrap();
         enqueue(&mut db, &asks, 200).unwrap();
         assert!(due(&db, &asks[1].path, 200).unwrap().is_empty());
+
+        let mut deferred = ask("deferred");
+        deferred.actionable = false;
+        enqueue(&mut db, std::slice::from_ref(&deferred), 200).unwrap();
+        assert!(due(&db, &deferred.path, 200).unwrap().is_empty());
+        deferred.actionable = true;
+        let actionable_at = 200 + LIFETIME.as_secs() as i64 + 1;
+        enqueue(&mut db, std::slice::from_ref(&deferred), actionable_at).unwrap();
+        assert_eq!(due(&db, &deferred.path, actionable_at).unwrap().len(), 2);
 
         let later = [ask("later")];
         enqueue(&mut db, &later, 210).unwrap();
