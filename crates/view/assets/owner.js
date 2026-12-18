@@ -789,7 +789,9 @@
           await refresh();
           return;
         }
-        if (!config.subscribed && !subscription) {
+        if (!config.subscribed) {
+          // Replace any browser subscription the server no longer knows (404/410 prune or key rotation).
+          if (subscription) await subscription.unsubscribe().catch(() => {});
           // Subscribing from the tap itself lets iOS present the permission prompt.
           subscription = await registration.pushManager.subscribe({
             userVisibleOnly: true, applicationServerKey: unb64u(config.key),

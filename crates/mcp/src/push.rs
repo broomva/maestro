@@ -63,9 +63,9 @@ impl Push {
         store: Store,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
-        let Some(path) = std::env::var_os("MAESTRO_PUSH_KEY_FILE") else { return Ok(None) };
+        let Some(path) = std::env::var_os("MAESTRO_PUSH_KEY_FILE").filter(|v| !v.is_empty()) else { return Ok(None) };
         let contact = std::env::var("MAESTRO_PUSH_CONTACT")?;
-        let key: VapidKey = std::fs::read_to_string(path)?.trim().parse()?;
+        let key: VapidKey = read_private_key(Path::new(&path))?.trim().parse()?;
         webpush::Client::new(key.clone(), &contact)?;
         let push = Self {
             key,
@@ -102,21 +102,25 @@ impl Push {
     }
 
     pub(crate) async fn subscribed(&self, endpoint: &str) -> rusqlite::Result<bool> {
-        self.db
-            .lock()
-            .await
-            .query_row("SELECT EXISTS(SELECT 1 FROM subscription WHERE endpoint = ?1)", [endpoint], |row| row.get(0))
+        self.db.lock().await.query_row(
+            "SELECT EXISTS(SELECT 1 FROM subscription WHERE endpoint = ?1)",
+            [endpoint],
+            |row| row.get(0),
+        )
     }
 
     pub(crate) async fn apply(&self, change: Change, store: &Store) -> Result<(), &'static str> {
-        let mut db = self.db.lock().await;
         match change {
             Change::Unsubscribe { endpoint } => {
-                db.execute("DELETE FROM subscription WHERE endpoint = ?1", [&endpoint])
+                self.db
+                    .lock()
+                    .await
+                    .execute("DELETE FROM subscription WHERE endpoint = ?1", [&endpoint])
                     .map_err(|_| "Could not remove the subscription")?;
             }
             Change::Subscribe { subscription } => {
                 let snapshot = fresh_snapshot(store).await.ok_or("Decisions could not be read. Try again.")?;
+                let mut db = self.db.lock().await;
                 add(&mut db, &subscription, &snapshot).map_err(|_| "Could not save the subscription")?;
             }
         }
@@ -124,21 +128,34 @@ impl Push {
     }
 
     async fn poll(&self, owner: &Owner, store: &Store) -> Result<(), ()> {
-        let mut db = self.db.lock().await;
-        let count: i64 = db.query_row("SELECT count(*) FROM subscription", [], |r| r.get(0)).map_err(|_| ())?;
+        let count: i64 = {
+            let db = self.db.lock().await;
+            db.query_row("SELECT count(*) FROM subscription", [], |r| r.get(0)).map_err(|_| ())?
+        };
         if count == 0 {
             return Ok(());
         }
         let snapshot = fresh_snapshot(store).await.ok_or(())?;
         let in_flight = owner.book.in_flight();
         let now = views::now().as_second();
-        enqueue(&mut db, &snapshot, now).map_err(|_| ())?;
-        // Only still-actionable asks can be retried. The row remains as a deduplication receipt.
-        for ask in snapshot.iter().filter(|ask| ask.actionable && !in_flight.contains(&ask.locator)) {
-            let jobs = due(&db, &ask.path, now).map_err(|_| ())?;
+        let pending: Vec<(String, Vec<Job>)> = {
+            let mut db = self.db.lock().await;
+            enqueue(&mut db, &snapshot, now).map_err(|_| ())?;
+            // Only still-actionable asks can be retried. The row remains as a deduplication receipt.
+            let mut out = Vec::new();
+            for ask in snapshot.iter().filter(|ask| ask.actionable && !in_flight.contains(&ask.locator)) {
+                let jobs = due(&db, &ask.path, now).map_err(|_| ())?;
+                if !jobs.is_empty() {
+                    out.push((ask.path.clone(), jobs));
+                }
+            }
+            out
+        };
+        for (path, jobs) in pending {
             for job in jobs {
-                let result = self.deliver(&job.subscription, &ask.path).await;
-                record(&db, &job, &ask.path, now, result).map_err(|_| ())?;
+                let result = self.deliver(&job.subscription, &path).await;
+                let db = self.db.lock().await;
+                record(&db, &job, &path, now, result).map_err(|_| ())?;
             }
         }
         Ok(())
@@ -219,6 +236,21 @@ fn snapshot(store: &Store) -> Option<Vec<Ask>> {
             })
             .collect(),
     )
+}
+
+fn read_private_key(path: &Path) -> std::io::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = path.symlink_metadata()?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "push key file must be a regular file with mode 0600",
+            ));
+        }
+    }
+    std::fs::read_to_string(path)
 }
 
 fn open(dir: &Path) -> rusqlite::Result<Connection> {
@@ -326,6 +358,19 @@ fn record(db: &Connection, job: &Job, path: &str, now: i64, outcome: Outcome) ->
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn push_key_file_refuses_group_or_world_readable_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vapid.key");
+        std::fs::write(&path, "secret").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_private_key(&path).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_private_key(&path).unwrap(), "secret");
+    }
+
     use super::*;
 
     fn ask(id: &str) -> Ask {
