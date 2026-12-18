@@ -732,4 +732,87 @@
       }
     });
   }
+
+  // Prepare the worker before the tap that asks iOS for permission. Prepare the
+  // challenge before a separate tap so the passkey prompt also has user activation.
+  const pushSettings = document.querySelector("[data-push-settings]");
+  if (pushSettings) {
+    const button = pushSettings.querySelector("[data-push-change]");
+    const status = pushSettings.querySelector("[data-push-status]");
+    let registration, subscription, config, pending;
+    const say = (message) => { status.textContent = message; };
+    const refresh = async () => {
+      pending = null;
+      const standalone = matchMedia("(display-mode: standalone)").matches || navigator.standalone;
+      config = await post("/owner/push/config", {});
+      pushSettings.hidden = false;
+      if (!standalone) {
+        say("Add Maestro to your Home Screen and open it there to enable notifications.");
+        return;
+      }
+      if (!("serviceWorker" in navigator && "PushManager" in window && "Notification" in window)) {
+        say("This device does not support web push.");
+        return;
+      }
+      registration = await navigator.serviceWorker.register("/push-worker.js");
+      registration = await navigator.serviceWorker.ready;
+      subscription = await registration.pushManager.getSubscription();
+      if (subscription) config = await post("/owner/push/config", { endpoint: subscription.endpoint });
+      button.textContent = config.subscribed ? "Disable notifications" : "Enable notifications";
+      button.disabled = false;
+      say(config.subscribed ? "Notifications are on for this device." : "");
+    };
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        if (pending) {
+          const credential = await navigator.credentials.get({
+            publicKey: {
+              challenge: unb64u(pending.challenge),
+              rpId: pending.rp_id,
+              allowCredentials: pending.credentials.map((id) => ({ type: "public-key", id: unb64u(id) })),
+              userVerification: "required",
+              timeout: 120000,
+            },
+          });
+          const response = credential.response;
+          await post("/owner/push/finish", {
+            nonce: pending.nonce,
+            assertion: {
+              credential: b64u(credential.rawId),
+              client_data: b64u(response.clientDataJSON),
+              authenticator_data: b64u(response.authenticatorData),
+              signature: b64u(response.signature),
+            },
+          });
+          if (config.subscribed) await subscription.unsubscribe();
+          await refresh();
+          return;
+        }
+        if (!config.subscribed && !subscription) {
+          // Subscribing from the tap itself lets iOS present the permission prompt.
+          subscription = await registration.pushManager.subscribe({
+            userVisibleOnly: true, applicationServerKey: unb64u(config.key),
+          });
+        }
+        const change = config.subscribed
+          ? { action: "unsubscribe", endpoint: subscription.endpoint }
+          : { action: "subscribe", subscription: subscription.toJSON() };
+        pending = await post("/owner/push/begin", change);
+        button.textContent = config.subscribed ? "Confirm with passkey to disable" : "Confirm with passkey to enable";
+        say("Use your passkey to confirm this change.");
+      } catch (e) {
+        pending = null;
+        button.textContent = config.subscribed ? "Disable notifications" : "Enable notifications";
+        say(Notification.permission === "denied"
+          ? "Allow Maestro notifications in your device settings, then try again."
+          : e.name === "NotAllowedError" ? "Confirmation cancelled. Try again." : e.message);
+      } finally {
+        button.disabled = false;
+      }
+    });
+    refresh().catch((e) => {
+      if (!pushSettings.hidden) say(e.message);
+    });
+  }
 })();

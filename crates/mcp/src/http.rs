@@ -137,11 +137,11 @@ pub async fn serve_server(
     let worker = cancel.child_token();
     let _stop_worker = worker.clone().drop_guard();
     if server.tasks.is_some() {
-        crate::tasks::TaskStore::run(server.clone(), worker);
+        crate::tasks::TaskStore::run(server.clone(), worker.clone());
     }
     let mcp = service(server.clone(), local, cancel.child_token());
     // The owner pages share the listener and its bind rule.
-    let router = crate::web::router(server, local).nest_service(PATH, mcp);
+    let router = crate::web::router_until(server, local, worker).nest_service(PATH, mcp);
     let graceful = axum::serve(listener, router).with_graceful_shutdown(cancel.clone().cancelled_owned());
     tokio::select! {
         done = graceful.into_future() => done,
