@@ -353,22 +353,28 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = maestro_store::Paths::under(dir.path());
         let origin = dir.path().join("origin");
-        let rel = ".control/asks/demo-arc.yaml";
-        let source = include_str!("../../../fixtures/machine/workspace/.control/asks/demo-arc.yaml");
-        std::fs::create_dir_all(origin.join(".control/asks")).unwrap();
+        let candidates = maestro_store::broomva_paths::repo_rels(maestro_store::ASKS).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/machine/workspace");
+        let file = "demo-arc.yaml";
+        let source = candidates
+            .iter()
+            .find_map(|dir| std::fs::read_to_string(fixture.join(dir).join(file)).ok())
+            .expect("fixture ledger");
+        let rel = format!("{}/{file}", candidates[0]);
+        std::fs::create_dir_all(origin.join(&candidates[0])).unwrap();
         std::fs::create_dir(&paths.workspace).unwrap();
         git(&origin, &["init", "-b", "main"]).unwrap();
         let commit = |message: &str| {
-            git(&origin, &["add", rel]).unwrap();
+            git(&origin, &["add", &rel]).unwrap();
             git(&origin, &["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", message])
                 .unwrap();
         };
         let baseline = source.replace("id: merge-now", "id: existing");
-        std::fs::write(origin.join(rel), &baseline).unwrap();
+        std::fs::write(origin.join(&rel), &baseline).unwrap();
         commit("initial ledger");
         git(&paths.workspace, &["clone", origin.to_str().unwrap(), "."]).unwrap();
         git(&origin, &["checkout", "-b", "maestro/ledger"]).unwrap();
-        std::fs::write(origin.join(rel), source).unwrap();
+        std::fs::write(origin.join(&rel), &source).unwrap();
         commit("asks: file demo-arc.yaml#merge-now");
         let store = Store::new(paths, TreeSource::GitRev("origin/main".into()));
         let current = fresh_snapshot(&store).await.unwrap();
@@ -378,7 +384,7 @@ mod tests {
         assert!(current.iter().filter(|ask| ask.actionable).all(|ask| ask.path.ends_with("/merge-now")));
 
         let answered = source.replace("    liveness:", "    answer: merge\n    status: resolved\n    liveness:");
-        std::fs::write(origin.join(rel), answered).unwrap();
+        std::fs::write(origin.join(&rel), answered).unwrap();
         commit("asks: answer demo-arc.yaml#merge-now");
         assert!(!open(&fresh_snapshot(&store).await.unwrap()));
     }
