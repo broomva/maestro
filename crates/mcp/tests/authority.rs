@@ -181,6 +181,8 @@ fn git(root: &std::path::Path, args: &[&str]) -> String {
 fn init_origin(root: &std::path::Path) {
     let ws = root.join("workspace");
     git(&ws, &["init", "-q", "-b", "main"]);
+    // Async Git maintenance can change .git while the write-boundary tests snapshot it.
+    git(&ws, &["config", "maintenance.auto", "false"]);
     git(&ws, &["add", "."]);
     git(&ws, &["commit", "-qm", "seed"]);
     let origin = root.join("origin.git");

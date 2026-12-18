@@ -41,6 +41,7 @@ pub struct Owner {
 
 #[derive(Clone)]
 enum Pending {
+    Push { change: crate::push::Change, challenge: String, at: Instant },
     Enroll { challenge: String, at: Instant },
     Answer { intent: Intent, label: String, session: Option<String>, challenge: String, at: Instant },
 }
@@ -48,7 +49,7 @@ enum Pending {
 impl Pending {
     fn at(&self) -> Instant {
         match self {
-            Pending::Enroll { at, .. } | Pending::Answer { at, .. } => *at,
+            Pending::Enroll { at, .. } | Pending::Answer { at, .. } | Pending::Push { at, .. } => *at,
         }
     }
 }
@@ -257,6 +258,34 @@ impl Owner {
     fn take(&self, nonce: &str) -> Option<Pending> {
         let mut m = self.pending.lock().ok()?;
         m.remove(nonce).filter(|p| p.at().elapsed() < CHALLENGE_TTL)
+    }
+
+    pub(crate) fn push_begin(&self, change: crate::push::Change) -> Result<serde_json::Value, String> {
+        change.validate()?;
+        let keyring = Keyring::load(&self.dir)?;
+        let ids: Vec<&str> =
+            keyring.credentials.iter().filter(|c| c.rp_id == self.party.id).map(|c| c.id.as_str()).collect();
+        if ids.is_empty() {
+            return Err("Set up your passkey first".into());
+        }
+        let nonce = passkey::nonce();
+        let intent = serde_json::json!({ "verb": "push.change", "change": change }).to_string();
+        let challenge = passkey::challenge(&intent, &nonce);
+        let mut pending = self.pending.lock().map_err(|_| "Passkey challenge unavailable")?;
+        pending.retain(|_, entry| entry.at().elapsed() < CHALLENGE_TTL);
+        if pending.values().filter(|entry| matches!(entry, Pending::Push { .. })).count() >= 32 {
+            return Err("Too many pending notification changes. Try again shortly.".into());
+        }
+        pending.insert(nonce.clone(), Pending::Push { change, challenge: challenge.clone(), at: Instant::now() });
+        Ok(serde_json::json!({ "nonce": nonce, "challenge": challenge, "rp_id": self.party.id, "credentials": ids }))
+    }
+
+    pub(crate) fn push_finish(&self, nonce: &str, assertion: &Assertion) -> Result<crate::push::Change, String> {
+        let Some(Pending::Push { change, challenge, .. }) = self.take(nonce) else {
+            return Err("The notification request expired. Try again.".into());
+        };
+        passkey::verify(&self.party, &Keyring::load(&self.dir)?, &challenge, assertion)?;
+        Ok(change)
     }
 
     /// Start setting up a passkey: only while none is enrolled, and only with the setup code.
@@ -490,6 +519,32 @@ mod tests {
             remote: false,
         };
         Owner::new(party(), dir.join("owner"), writer)
+    }
+
+    #[test]
+    fn push_change_needs_its_own_passkey_proof_and_cannot_be_replayed() {
+        use crate::push::Change;
+        let dir = tempfile::tempdir().unwrap();
+        let owner = owner(dir.path());
+        keyring().save(&owner.dir).unwrap();
+        let sub = webpush::UserAgent::generate().subscription("https://web.push.apple.com/test");
+        let begin = owner.push_begin(Change::Subscribe { subscription: sub.clone() }).unwrap();
+        let nonce = begin["nonce"].as_str().unwrap();
+        let challenge = begin["challenge"].as_str().unwrap();
+        assert!(owner.push_finish(nonce, &sign("another action")).is_err());
+        assert!(owner.push_finish(nonce, &sign(challenge)).is_err());
+
+        let begin = owner.push_begin(Change::Subscribe { subscription: sub.clone() }).unwrap();
+        let nonce = begin["nonce"].as_str().unwrap();
+        let assertion = sign(begin["challenge"].as_str().unwrap());
+        let Change::Subscribe { subscription } = owner.push_finish(nonce, &assertion).unwrap() else {
+            panic!("expected signed subscription");
+        };
+        assert_eq!(subscription, sub);
+        assert!(owner.push_finish(nonce, &assertion).is_err());
+
+        let removed = owner.push_begin(Change::Unsubscribe { endpoint: sub.endpoint }).unwrap();
+        assert!(owner.push_finish(removed["nonce"].as_str().unwrap(), &assertion).is_err());
     }
 
     #[tokio::test]

@@ -881,3 +881,43 @@ cursor and gap handling over 20 simulated T3 transitions. The Events pilot's
 live mode runs one scoped poll against a local T3 endpoint with an external
 client credential and records each observation before advancing the cursor.
 Maestro continues to reconcile through its existing T3 source.
+
+### Decision notifications in the installed web app
+
+Web Push is opt-in per installation. When configured, an installation receives a
+generic Maestro notification for a new open ask with options in Decisions. Tapping
+it opens that decision. The sender reads the canonical `main` and `maestro/ledger`
+refs, checks for answers waiting to land, and checks again on retry. Existing asks
+are recorded as a baseline at opt-in. The worker checks about once a minute while
+the daemon is running. Failed deliveries back off for up to an hour, and the push
+service can hold an accepted delivery for five minutes. Maestro keeps a delivery
+receipt per ask and installation and uses the same notification tag for retries.
+
+**Server enablement**
+
+1. Build the reviewed commit with `cargo build --release --locked -p maestro`.
+   Deploy the resulting `target/release/maestro` through the existing HTTPS owner
+   web daemon's binary path. Keep its origin, passkey data and workspace settings.
+2. Generate a VAPID key pair with `web-push generate-vapid-keys --json` (the
+   `web-push` npm CLI). Store just the URL-safe base64 `privateKey` in a private
+   file owned by the daemon account with mode `0600`. Keep the file outside Git.
+   Keep the same key across restarts so installed subscriptions continue to work.
+3. Set `MAESTRO_PUSH_KEY_FILE` to that file's absolute path and
+   `MAESTRO_PUSH_CONTACT` to an operator `mailto:` or HTTPS contact in the
+   daemon's local service environment. The daemon derives the matching public
+   key. Allow outbound HTTPS to the push provider and keep the workspace's
+   existing Git read access. Restart the existing service. Leaving
+   `MAESTRO_PUSH_KEY_FILE` unset disables delivery.
+4. On iOS 16.4 or later, open the HTTPS Maestro origin in Safari and add it to the
+   Home Screen. Open Maestro from the icon. In **Settings**, enroll an owner
+   passkey if needed. Tap **Enable notifications**, allow the iOS prompt, then
+   tap **Confirm with passkey to enable**. To revoke, use **Disable notifications**
+   and confirm with the passkey. Revocation removes the server subscription
+   before asking the browser to unsubscribe it.
+
+For a delivery check, use an isolated workspace/remote, owner state directory,
+HTTPS origin, VAPID key and test installation. Enroll a test passkey and file a
+new ask with options after opting in. Exercise one ask with the app open and
+another with the app closed. Confirm the generic copy and exact decision links,
+then revoke and confirm a later fixture ask produces no push. Real delivery needs
+a device that supports Web Push and can reach the HTTPS owner origin on tap.

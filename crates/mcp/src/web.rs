@@ -28,6 +28,7 @@ struct Web {
     hosts: Arc<Vec<String>>,
     /// The owner's answering, or why the pages offer none.
     owner: Result<crate::owner_web::Owner, String>,
+    push: Option<crate::push::Push>,
 }
 
 /// The environment variable naming the T3 thread answers are drafted in (BRO-3590).
@@ -48,25 +49,52 @@ pub fn answer_thread_from(value: Option<&str>) -> Option<AnswerThread> {
 
 /// The web routes for a listener bound at `local`, answering as the environment configures.
 pub fn router(server: MaestroServer, local: SocketAddr) -> Router {
+    router_until(server, local, tokio_util::sync::CancellationToken::new())
+}
+
+pub(crate) fn router_until(
+    server: MaestroServer,
+    local: SocketAddr,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Router {
     let store = server.store();
     let owner = store
         .rel(maestro_store::ASKS)
         .and_then(|asks| crate::owner_web::Owner::from_env(store.paths.workspace.clone(), asks));
     // Unconfigured, the pages say why they take no answer; the log's first line stays the listener's.
-    router_with(server, local, owner)
+    let push = owner.as_ref().ok().and_then(|owner| {
+        crate::push::Push::start(owner.clone(), store, cancel).unwrap_or_else(|_| {
+            eprintln!("maestro: owner push configuration or database unavailable");
+            None
+        })
+    });
+    router_with_push(server, local, owner, push)
 }
 
 /// The web routes, answering with `owner` when it is configured.
 pub fn router_with(server: MaestroServer, local: SocketAddr, owner: Result<crate::owner_web::Owner, String>) -> Router {
+    router_with_push(server, local, owner, None)
+}
+
+fn router_with_push(
+    server: MaestroServer,
+    local: SocketAddr,
+    owner: Result<crate::owner_web::Owner, String>,
+    push: Option<crate::push::Push>,
+) -> Router {
     let mut hosts = vec!["localhost".to_string(), "127.0.0.1".to_string(), "[::1]".to_string(), host_name(local)];
     if let Ok(o) = &owner {
         hosts.push(o.party.id.clone());
     }
     let files = server.file_pilot;
-    let web = Web { server, hosts: Arc::new(hosts), owner };
+    let web = Web { server, hosts: Arc::new(hosts), owner, push };
     let mut router = Router::new()
         .route("/", get(root))
         .route("/owner", get(owner_page))
+        .route("/owner/push/config", post(push_config))
+        .route("/owner/push/begin", post(push_begin))
+        .route("/owner/push/finish", post(push_finish))
+        .route("/push-worker.js", get(push_worker))
         .route("/owner/enroll/begin", post(enroll_begin))
         .route("/owner/enroll/finish", post(enroll_finish))
         .route("/owner/flow/abandon/begin", post(abandon_begin))
@@ -434,6 +462,83 @@ fn owner_admitted<'w>(
 fn body_of<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
     serde_json::from_slice(body)
         .map_err(|e| refusal(StatusCode::BAD_REQUEST, format!("the request does not read: {e}")))
+}
+
+async fn push_worker(State(web): State<Web>, uri: Uri, headers: HeaderMap) -> Response {
+    if !admitted(&uri, &headers, &web.hosts) {
+        return refused();
+    }
+    with_headers(include_str!("push-worker.js").into_response(), "text/javascript; charset=utf-8")
+}
+
+async fn push_config(State(web): State<Web>, uri: Uri, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if let Err(response) = owner_admitted(&web, &uri, &headers, true) {
+        return response;
+    }
+    let Some(push) = &web.push else {
+        return refusal(StatusCode::SERVICE_UNAVAILABLE, "Notifications are unavailable");
+    };
+    #[derive(serde::Deserialize)]
+    struct Status {
+        endpoint: Option<String>,
+    }
+    let status: Status = match body_of(&body) {
+        Ok(status) => status,
+        Err(response) => return response,
+    };
+    let subscribed = match status.endpoint {
+        Some(endpoint) => match push.subscribed(&endpoint).await {
+            Ok(subscribed) => subscribed,
+            Err(_) => return refusal(StatusCode::SERVICE_UNAVAILABLE, "Notification status is unavailable"),
+        },
+        None => false,
+    };
+    json_reply(StatusCode::OK, json!({ "key": push.public_key(), "subscribed": subscribed }))
+}
+
+async fn push_begin(State(web): State<Web>, uri: Uri, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let owner = match owner_admitted(&web, &uri, &headers, true) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    if web.push.is_none() {
+        return refusal(StatusCode::SERVICE_UNAVAILABLE, "Notifications are unavailable");
+    }
+    let change = match body_of(&body) {
+        Ok(change) => change,
+        Err(response) => return response,
+    };
+    match owner.push_begin(change) {
+        Ok(challenge) => json_reply(StatusCode::OK, challenge),
+        Err(e) => refusal(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn push_finish(State(web): State<Web>, uri: Uri, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let owner = match owner_admitted(&web, &uri, &headers, true) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    let Some(push) = &web.push else {
+        return refusal(StatusCode::SERVICE_UNAVAILABLE, "Notifications are unavailable");
+    };
+    #[derive(serde::Deserialize)]
+    struct Finish {
+        nonce: String,
+        assertion: crate::passkey::Assertion,
+    }
+    let req: Finish = match body_of(&body) {
+        Ok(req) => req,
+        Err(response) => return response,
+    };
+    let change = match owner.push_finish(&req.nonce, &req.assertion) {
+        Ok(change) => change,
+        Err(e) => return refusal(StatusCode::FORBIDDEN, e),
+    };
+    match push.apply(change, &web.server.store()).await {
+        Ok(()) => json_reply(StatusCode::OK, json!({})),
+        Err(e) => refusal(StatusCode::SERVICE_UNAVAILABLE, e),
+    }
 }
 
 async fn owner_page(State(web): State<Web>, uri: Uri, headers: HeaderMap) -> Response {

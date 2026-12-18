@@ -88,6 +88,31 @@ fn assert_page(r: &Reply, what: &str, current: &str) {
 }
 
 #[tokio::test]
+async fn the_push_worker_is_same_origin_and_does_not_cache() {
+    let (addr, cancel) = start(fixture()).await;
+    let host = addr.to_string();
+    let r = send(addr, "GET", "/push-worker.js", &host, &[]).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-type"), Some("text/javascript; charset=utf-8"));
+    assert_eq!(r.header("cache-control"), Some("no-store"));
+    assert!(r.header("content-security-policy").unwrap().contains("worker-src 'self'"));
+    assert_eq!(send(addr, "GET", "/push-worker.js", &host, &[("sec-fetch-site", "cross-site")]).await.status, 403);
+    assert_ne!(
+        send(
+            addr,
+            "POST",
+            "/owner/push/finish",
+            &host,
+            &[("origin", "https://elsewhere.example"), ("content-type", "application/json"), ("x-body", "{}")]
+        )
+        .await
+        .status,
+        200
+    );
+    cancel.cancel();
+}
+
+#[tokio::test]
 async fn each_page_renders_its_block_from_the_ledgers() {
     let (addr, cancel) = start(fixture()).await;
     let host = addr.to_string();

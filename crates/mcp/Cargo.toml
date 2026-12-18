@@ -21,7 +21,7 @@ serde_yaml.workspace = true
 rusqlite.workspace = true
 uuid = "1"
 shlex.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 tokio-util.workspace = true
 axum.workspace = true
 p256.workspace = true
@@ -29,6 +29,9 @@ base64.workspace = true
 getrandom.workspace = true
 sha2.workspace = true
 jiff.workspace = true
+
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+webpush = "0.1"
 
 [lints]
 workspace = true

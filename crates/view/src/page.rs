@@ -117,7 +117,7 @@ pub fn script_hash(text: &str) -> String {
 static WEB_CSP: LazyLock<String> = LazyLock::new(|| {
     let hash = script_hash(OWNER_JS);
     format!(
-        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; script-src 'sha256-{hash}'; connect-src 'self'"
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; script-src 'sha256-{hash}'; connect-src 'self'"
     )
 });
 
@@ -133,8 +133,13 @@ const HEALTH_CSS: &str = include_str!("../assets/health.css");
 const FLOWS_CSS: &str = include_str!("../assets/flows.css");
 
 /// One place in the web pages' navigation: its path and its label.
-pub const WEB_NAV: [(&str, &str); 4] =
-    [("/decisions", "Decisions"), ("/today", "Today"), ("/flows", "Flows"), ("/health", "Health")];
+pub const WEB_NAV: [(&str, &str); 5] = [
+    ("/decisions", "Decisions"),
+    ("/today", "Today"),
+    ("/flows", "Flows"),
+    ("/health", "Health"),
+    ("/owner", "Settings"),
+];
 
 /// What the web pages' header says (BRO-3783), from the same read as the page under it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -301,6 +306,11 @@ pub fn owner(state: &OwnerPage, shell: &Shell) -> String {
                         @for at in when { li class="bv-code" { "Set up " (at) } }
                     }
                     a class="mv-go" href="/decisions" { "Go to decisions" }
+                    section data-push-settings="true" hidden {
+                        h2 { "Decision notifications" }
+                        button class="mv-go" type="button" data-push-change="true" disabled { "Enable notifications" }
+                        p class="mv-answer-status" data-push-status="true" role="status" {}
+                    }
                     section data-abandon-flow="true" {
                         h2 { "Abandon a flow instance" }
                         p { "Enter the instance ID and a reason. This stops its remaining work." }
@@ -314,7 +324,7 @@ pub fn owner(state: &OwnerPage, shell: &Shell) -> String {
             }
         }
     };
-    web(&body.into_string(), "Your passkey", "", shell)
+    web(&body.into_string(), "Settings", "/owner", shell)
 }
 
 /// What the owner page shows.

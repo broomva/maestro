@@ -3292,6 +3292,8 @@ mutate crates/mcp/src/answers.rs 'prior_notified(&w.owner_dir, id)' 'None::<(Str
 mutate crates/mcp/src/answers.rs 'let reg = w.resolved_t3_registry();' 'let reg: Option<maestro_hosts::T3Registry> = None;'
 mutate crates/store/src/delivery.rs 'Some(DeliveryStatus::PrimaryNotified) if inferred == DeliveryStatus::PrimaryNotified => {' 'Some(DeliveryStatus::PrimaryNotified) => {'
 mutate crates/store/src/delivery.rs 'Some(w) if woke_is_fallback(w) => DeliveryStatus::FallbackNotified,' 'Some(_) if false => DeliveryStatus::FallbackNotified,'
+mutate crates/mcp/src/owner_web.rs 'passkey::verify(&self.party, &Keyring::load(&self.dir)?, &challenge, assertion)?;' 'let _ = (challenge, assertion);'
+mutate crates/mcp/src/push.rs '|| !allowed' '|| (!allowed && false)'
 mutate crates/mcp/src/web.rs 'if !raw.starts_with("t3:") {' 'if true {'
 mutate crates/view/src/screens/decision.rs '@if state == AskState::Open {' '@if false {'
 echo "mutation  $killed of $total killed (shard $shard_i/$shard_n of $seen mutants, scope: $scope)"
