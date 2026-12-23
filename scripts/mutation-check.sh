@@ -364,10 +364,12 @@ mutate $ans '    if !done.is_empty() {
         return Ok(done);' '    if false {
         return Ok(done);'
 mutate $sans '    if ask.hash() != hash {' '    if false {'
-mutate $decision '.filter(|_| cx.web.is_none() && state == AskState::Open && landing == Landing::NotSeen && !a.options.is_empty())' '.filter(|_| true)'
+mutate $decision '.filter(|_| {
+        cx.web.is_none() && state == AskState::Open && !expired && landing == Landing::NotSeen && !a.options.is_empty()
+    })' '.filter(|_| true)'
 mutate $sans '    if ask.state() != AskState::Open {' '    if false {'
 mutate $sans '        } else if a.hash() != b.hash() {' '        } else if false {'
-mutate $sans '                && a.answer_option.as_deref() == Some(option)' '                && true'
+mutate $sans '            && a.answer_option.as_deref() == Some(option)' '            && true'
 mutate $page 'aria-current=[(path == current).then_some("page")]' 'aria-current=[(path != current).then_some("page")]'
 # The web decision layout (BRO-3783): calm only when nothing waits by a whole read (owner holds on
 # work included), the shell's lower bounds, unread as "?", encoded links, shared handles never opened.
@@ -764,7 +766,7 @@ mutate $mcp '                            .idempotent(spec.authority == Authority
 # answer bar only on an open ask that has not been answered locally.
 scr=crates/view/src/screens
 mutate $scr/mod.rs 'Some(AskClass::Authority) => Tab::Authority,' ''
-mutate $scr/mod.rs '.filter(|(_, ask)| ask.state() == AskState::Open)' '.filter(|_| true)'
+mutate $scr/mod.rs '.filter(|(_, ask)| ask.is_open_at(views::timestamp_us(cx.at)))' '.filter(|_| true)'
 mutate $scr/mod.rs 'landing: landing(cx, lf, ask),' 'landing: Landing::NotSeen,'
 mutate crates/store/src/views.rs 'if unlanded.errors.iter().any(|e| may_hide(&e.at, &lf.file)) || ambiguous(lf, ask) {' 'if ambiguous(lf, ask) {'
 mutate crates/store/src/views.rs 'if asks.errors.iter().any(|e| e.at != asks.source && may_hide(&e.at, &lf.file)) {' 'if false {'
@@ -829,7 +831,7 @@ mutate $scr/inbox.rs 'let waiting = match cx.snap.asks.data.as_ref().and_then(|c
 mutate $scr/inbox.rs '            @if p.project.is_none() {' '            @if true {'
 mutate $scr/inbox.rs '@if filtered { "Counted for the whole checkout, not this project alone. " }' '@if false { "" }'
 mutate $scr/inbox.rs '(banner(cx, waiting.0, waiting.1, p.project.is_some()))' '(banner(cx, waiting.0, waiting.1, true))'
-mutate $scr/decision.rs '@if state == AskState::Open && landing == Landing::NotSeen && !ambiguous { "Choose one" }' '@if state == AskState::Open { "Choose one" }'
+mutate $scr/decision.rs '@if state == AskState::Open && !expired && landing == Landing::NotSeen && !ambiguous { "Choose one" }' '@if state == AskState::Open { "Choose one" }'
 mutate crates/cli/src/main.rs '    } else if a["unlanded"].is_null() {' '    } else if false {'
 mutate crates/cli/src/main.rs '    let landing = if v["tree"] == "worktree" {' '    let landing = if false {'
 mutate $scr/sources.rs '"url" if https(r) => Some(r.to_string()),' '"url" => Some(r.to_string()),'
@@ -850,10 +852,10 @@ mutate $scr/decision.rs '} @else if state == AskState::Open && landing == Landin
 mutate $scr/decision.rs 'let mut matches: Vec<_> = all().filter(|(_, a)| a.uid.as_deref() == Some(ask_id)).collect();' 'let mut matches: Vec<_> = all().filter(|(_, a)| a.uid.as_deref() == Some(ask_id) || a.id == ask_id).collect();'
 mutate $scr/rich.rs 'Some(JsValue::Num(x)) => Some(js_string(*x)),' 'Some(JsValue::Num(x)) => Some(x.to_string()),'
 mutate $scr/mod.rs '    errors.extend(cx.unlanded().errors.iter().filter(|e| ledger.is_none_or(|l| views::may_hide(&e.at, l))).cloned());' ''
-mutate $scr/decision.rs '            @if state == AskState::Open && landing == Landing::NotSeen {
+mutate $scr/decision.rs '            @if state == AskState::Open && !expired && landing == Landing::NotSeen {
                 @if let Some(d) = &a.default {' '            @if state == AskState::Open {
                 @if let Some(d) = &a.default {'
-mutate $scr/decision.rs '            @if state == AskState::Open && landing == Landing::NotSeen {
+mutate $scr/decision.rs '            @if state == AskState::Open && !expired && landing == Landing::NotSeen {
                 @if let Some(d) = &a.default {' '            @if landing == Landing::NotSeen {
                 @if let Some(d) = &a.default {'
 mutate $scr/decision.rs '            @if ambiguous {' '            @if false {'
@@ -3296,6 +3298,16 @@ mutate crates/mcp/src/owner_web.rs 'passkey::verify(&self.party, &Keyring::load(
 mutate crates/mcp/src/push.rs '|| !allowed' '|| (!allowed && false)'
 mutate crates/mcp/src/web.rs 'if !raw.starts_with("t3:") {' 'if true {'
 mutate crates/view/src/screens/decision.rs '@if state == AskState::Open {' '@if false {'
+# Passkey-signed ask dismiss and expires_at TTL guards.
+mutate $ask 'self.state() == AskState::Open && self.expires_at_us().is_some_and(|exp| exp <= now_us)' 'self.state() == AskState::Open && self.expires_at_us().is_some_and(|exp| exp < now_us)'
+mutate $ask 'self.state() == AskState::Open && self.expires_at_us().is_some_and(|exp| exp <= now_us)' 'false'
+mutate $views '            if ask.is_expired_at(now_us) {' '            if false {'
+mutate crates/mcp/src/push.rs '                        && !ask.is_expired_at(now_us)' '                        && true'
+mutate $ow '        if req.hash != ask.hash() {' '        if false {'
+mutate $ow '        if expect_dismiss && intent.verb != "ask.dismiss" {' '        if false {'
+mutate $ow '        if !expect_dismiss && intent.verb == "ask.dismiss" {' '        if false {'
+mutate $ans '            if r.intent.verb == "ask.dismiss" {' '            if false {'
+
 echo "mutation  $killed of $total killed (shard $shard_i/$shard_n of $seen mutants, scope: $scope)"
 # Every shard has work on the full list; under a scope an empty shard is the point.
 if [ "$total" -eq 0 ]; then

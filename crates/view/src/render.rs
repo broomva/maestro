@@ -541,23 +541,24 @@ pub(crate) fn work_details(w: &maestro_core::work::WorkItem) -> Markup {
     }
 }
 
-fn ask_matches(filter: AskFilter, state: AskState) -> bool {
+fn ask_matches(filter: AskFilter, ask: &maestro_core::ask::Ask, now_us: i64) -> bool {
     match filter {
-        AskFilter::Open => state == AskState::Open,
-        AskFilter::Answered => state == AskState::Answered,
-        AskFilter::Archived => state == AskState::Archived,
+        AskFilter::Open => ask.is_open_at(now_us),
+        AskFilter::Answered => ask.state() == AskState::Answered,
+        AskFilter::Archived => ask.state() == AskState::Archived || ask.is_expired_at(now_us),
         AskFilter::All => true,
     }
 }
 
 fn asks(cx: &Ctx, id: &str, p: &crate::catalog::AsksProps) -> Markup {
     let section = &cx.reads.asks;
+    let now_us = views::timestamp_us(cx.at);
     let list: Vec<_> = section
         .data
         .iter()
         .flatten()
         .flat_map(|lf| lf.ledger.asks.iter().map(move |a| (lf, a)))
-        .filter(|(_, a)| ask_matches(p.state, a.state()))
+        .filter(|(_, a)| ask_matches(p.state, a, now_us))
         .filter(|(_, a)| !p.blocking || a.blocking)
         .filter(|(_, a)| p.project.is_none() || a.project == p.project)
         .collect();
@@ -577,6 +578,12 @@ fn asks(cx: &Ctx, id: &str, p: &crate::catalog::AsksProps) -> Markup {
                         span class="mv-row-meta bv-meta" {
                             (lf.file)
                             @if a.blocking { " · " span data-tone="attention" { "blocking" } }
+                            @if a.is_expired_at(now_us) { " · " span data-tone="warning" { "expired" } }
+                            @else if a.is_open_at(now_us) {
+                                @if let Some(exp) = a.expires_at.as_deref().filter(|_| a.expires_at_us().is_some()) {
+                                    " · expires " (exp)
+                                }
+                            }
                             @if let Some(at) = &a.asked_at { " · " (at) }
                         }
                     }

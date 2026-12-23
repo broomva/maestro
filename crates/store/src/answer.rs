@@ -37,6 +37,18 @@ pub struct Answer<'a> {
     pub at: &'a str,
 }
 
+/// Default `archived_reason` stamped when the owner dismisses an ask without a note.
+pub const DEFAULT_DISMISS_REASON: &str = "dismissed by owner";
+
+/// What the owner recorded when dismissing (archiving) an ask without an answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dismiss<'a> {
+    /// Optional reason; falls back to [`DEFAULT_DISMISS_REASON`] when absent or blank.
+    pub reason: Option<&'a str>,
+    /// RFC 3339, UTC (`...Z`).
+    pub at: &'a str,
+}
+
 /// Why an answer was not written. Every variant leaves the ledger as it was.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
@@ -73,17 +85,22 @@ pub fn find<'l>(ledger: &'l AskLedger, select: &Select) -> Result<&'l Ask, Refus
     }
 }
 
-/// `source` with the ask `select` names answered, if it is open, its entry hash is `hash`, and
-/// `answer.option` is one of its options. `rel` names the ledger in errors.
-pub fn answered(source: &str, rel: &str, select: &Select, hash: &str, answer: &Answer) -> Result<String, Refusal> {
-    let before = crate::ask_ledger_of(rel, source).map_err(Refusal::Unreadable)?;
-    let ask = find(&before, select)?;
+fn open_ask<'l>(before: &'l AskLedger, select: &Select, hash: &str) -> Result<&'l Ask, Refusal> {
+    let ask = find(before, select)?;
     if ask.hash() != hash {
         return Err(Refusal::Changed);
     }
     if ask.state() != AskState::Open {
         return Err(Refusal::NotOpen);
     }
+    Ok(ask)
+}
+
+/// `source` with the ask `select` names answered, if it is open, its entry hash is `hash`, and
+/// `answer.option` is one of its options. `rel` names the ledger in errors.
+pub fn answered(source: &str, rel: &str, select: &Select, hash: &str, answer: &Answer) -> Result<String, Refusal> {
+    let before = crate::ask_ledger_of(rel, source).map_err(Refusal::Unreadable)?;
+    let ask = open_ask(&before, select, hash)?;
     let option = ask
         .options
         .iter()
@@ -103,13 +120,38 @@ pub fn answered(source: &str, rel: &str, select: &Select, hash: &str, answer: &A
     keys.push(("answered_at", answer.at));
     keys.push(("answered_by", answer.by));
 
+    apply_edit(source, select, &keys, &[], |edited| verify(edited, rel, &before, select, &option.id, note))
+}
+
+/// `source` with the ask `select` names dismissed (archived without an answer), if it is open
+/// and its entry hash is `hash`. Stamps `status: "archived"`, `archived_at`, and
+/// `archived_reason` without creating duplicate keys. `rel` names the ledger in errors.
+pub fn dismissed(source: &str, rel: &str, select: &Select, hash: &str, dismiss: &Dismiss) -> Result<String, Refusal> {
+    let before = crate::ask_ledger_of(rel, source).map_err(Refusal::Unreadable)?;
+    let _ = open_ask(&before, select, hash)?;
+    let reason = dismiss.reason.map(str::trim).filter(|n| !n.is_empty()).unwrap_or(DEFAULT_DISMISS_REASON);
+    let keys = [("status", "archived"), ("archived_at", dismiss.at), ("archived_reason", reason)];
+    // An open ask may already carry a non-terminal `status:` (e.g. `status: open`) or a pre-filled
+    // `archived_reason:`; replace single-line scalar occurrences in place so no duplicate key lands.
+    apply_edit(source, select, &keys, &["status", "archived_reason"], |edited| {
+        verify_dismissed(edited, rel, &before, select, dismiss.at, reason)
+    })
+}
+
+fn apply_edit(
+    source: &str,
+    select: &Select,
+    keys: &[(&str, &str)],
+    replaceable: &[&str],
+    check: impl Fn(&str) -> Result<(), Refusal>,
+) -> Result<String, Refusal> {
     let eol = if source.contains("\r\n") { "\r\n" } else { "\n" };
     let items = items(source)?;
-    // The item that holds the ask: the one whose edit makes exactly that ask answered. An item
-    // that does not mention the handle cannot hold it, so only those that do are tried.
+    // The item that holds the ask: the one whose edit makes exactly that ask read back as meant.
+    // An item that does not mention the handle cannot hold it, so only those that do are tried.
     let mut last = None;
     for item in items.iter().filter(|i| source[i.start..i.end].contains(select.handle)) {
-        let edited = match edit(source, item, &keys, eol) {
+        let edited = match edit(source, item, keys, replaceable, eol) {
             Ok(e) => e,
             Err(e) => {
                 // A block that holds the ask and refuses the edit says why; it outranks the
@@ -118,7 +160,7 @@ pub fn answered(source: &str, rel: &str, select: &Select, hash: &str, answer: &A
                 continue;
             }
         };
-        match verify(&edited, rel, &before, select, &option.id, note) {
+        match check(&edited) {
             Ok(()) => return Ok(edited),
             Err(e) => {
                 if !matches!(last, Some(Refusal::Unsupported(_))) {
@@ -131,9 +173,9 @@ pub fn answered(source: &str, rel: &str, select: &Select, hash: &str, answer: &A
 }
 
 /// `source` with `keys` written into `item`: a key the item already holds empty (`null`, `~`,
-/// `""`, `''` or nothing) has that line replaced; every other key is a new line after the item's
-/// last line. A key the item holds with a value refuses.
-fn edit(source: &str, item: &Item, keys: &[(&str, &str)], eol: &str) -> Result<String, Refusal> {
+/// `""`, `''` or nothing), or a single-line scalar key in `replaceable`, has that line replaced;
+/// every other key is a new line after the item's last line. Any other existing value refuses.
+fn edit(source: &str, item: &Item, keys: &[(&str, &str)], replaceable: &[&str], eol: &str) -> Result<String, Refusal> {
     let pad = " ".repeat(item.indent);
     let first = line_start(source, item.start);
     let mut out = String::with_capacity(source.len() + 256);
@@ -161,7 +203,9 @@ fn edit(source: &str, item: &Item, keys: &[(&str, &str)], eol: &str) -> Result<S
                 let nested = lines
                     .get(i + 1)
                     .is_some_and(|n| n.starts_with(&format!("{pad} ")) || n.starts_with(&format!("{pad}-")));
-                if !matches!(value, "" | "null" | "~" | "\"\"" | "''") || (value.is_empty() && nested) {
+                let can_replace = replaceable.contains(k) && !nested && !value.starts_with(['|', '>']);
+                if (!can_replace && !matches!(value, "" | "null" | "~" | "\"\"" | "''")) || (value.is_empty() && nested)
+                {
                     return Err(Refusal::Unsupported(format!("the ask already holds `{k}`")));
                 }
                 let lead = &line[..line.len() - body.len().min(line.len())];
@@ -186,6 +230,30 @@ fn json(v: &str) -> String {
     serde_json::Value::from(v).to_string()
 }
 
+fn verify_one(
+    edited: &str,
+    rel: &str,
+    before: &AskLedger,
+    select: &Select,
+    check_target: impl Fn(&Ask, &Ask) -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
+    let after = crate::ask_ledger_of(rel, edited).map_err(Refusal::Unverified)?;
+    if after.asks.len() != before.asks.len() {
+        return Err(Refusal::Unverified("the number of asks changed".into()));
+    }
+    let target = find(before, select)?;
+    let mut matched = 0;
+    for (b, a) in before.asks.iter().zip(&after.asks) {
+        if std::ptr::eq(b, target) {
+            check_target(b, a)?;
+            matched += 1;
+        } else if a.hash() != b.hash() {
+            return Err(Refusal::Unverified(format!("{} changed", b.handle())));
+        }
+    }
+    if matched == 1 { Ok(()) } else { Err(Refusal::Unverified("the ask was not found again".into())) }
+}
+
 /// The edited text read back: same asks, every other hash unchanged, the one ask answered as meant.
 fn verify(
     edited: &str,
@@ -195,28 +263,44 @@ fn verify(
     option: &str,
     note: Option<&str>,
 ) -> Result<(), Refusal> {
-    let after = crate::ask_ledger_of(rel, edited).map_err(Refusal::Unverified)?;
-    if after.asks.len() != before.asks.len() {
-        return Err(Refusal::Unverified("the number of asks changed".into()));
-    }
-    let target = find(before, select)?;
-    let mut answered = 0;
-    for (b, a) in before.asks.iter().zip(&after.asks) {
-        if std::ptr::eq(b, target) {
-            let ok = a.id == b.id
-                && a.uid == b.uid
-                && a.state() == AskState::Answered
-                && a.answer_option.as_deref() == Some(option)
-                && a.answer_note.as_deref() == note;
-            if !ok {
-                return Err(Refusal::Unverified(format!("{} did not read back answered", b.handle())));
-            }
-            answered += 1;
-        } else if a.hash() != b.hash() {
-            return Err(Refusal::Unverified(format!("{} changed", b.handle())));
+    verify_one(edited, rel, before, select, |b, a| {
+        let ok = a.id == b.id
+            && a.uid == b.uid
+            && a.state() == AskState::Answered
+            && a.answer_option.as_deref() == Some(option)
+            && a.answer_note.as_deref() == note;
+        if !ok {
+            return Err(Refusal::Unverified(format!("{} did not read back answered", b.handle())));
         }
-    }
-    if answered == 1 { Ok(()) } else { Err(Refusal::Unverified("the ask was not found again".into())) }
+        Ok(())
+    })
+}
+
+/// The edited text read back: same asks, every other hash unchanged, the one ask archived as meant
+/// with no answer keys added.
+fn verify_dismissed(
+    edited: &str,
+    rel: &str,
+    before: &AskLedger,
+    select: &Select,
+    at: &str,
+    reason: &str,
+) -> Result<(), Refusal> {
+    verify_one(edited, rel, before, select, |b, a| {
+        let ok = a.id == b.id
+            && a.uid == b.uid
+            && a.state() == AskState::Archived
+            && a.status.as_deref() == Some("archived")
+            && a.extra.get("archived_at").and_then(|v| v.as_str()) == Some(at)
+            && a.extra.get("archived_reason").and_then(|v| v.as_str()) == Some(reason)
+            && a.answer.is_none()
+            && a.answer_option.is_none()
+            && a.answered_at.is_none();
+        if !ok {
+            return Err(Refusal::Unverified(format!("{} did not read back archived", b.handle())));
+        }
+        Ok(())
+    })
 }
 
 /// One block-mapping item of a top-level `asks` or `open_asks` sequence: its byte span, the
@@ -496,5 +580,121 @@ mod real_ledgers {
         }
         eprintln!("answered {ok}; refused {}:\n{}", refused.len(), refused.join("\n"));
         assert!(refused.is_empty());
+    }
+    #[test]
+    fn dismissed_stamps_archived_keys_replaces_existing_status_and_validates_with_ask_ledger() {
+        use crate::answer::{DEFAULT_DISMISS_REASON, Dismiss, Refusal, Select, dismissed};
+        use maestro_core::ask::AskState;
+        let source = "\
+arc: demo-dismiss
+opened: \"2026-12-23\"
+tz: UTC
+lanes: [main]
+asks:
+  - id: q1
+    headline: \"Rotate legacy token?\"
+    ask: \"Should we rotate this old token?\"
+    stakes: \"Invalidates existing integration clients if rotated.\"
+    why_you: \"Irreversible production credential change.\"
+    class: decision
+    gates: [main]
+    exhausted:
+      - \"read: checked config\"
+      - \"default: no reversible default\"
+    blocking: true
+    no_default_because: irreversible
+    preanswerable: false
+    status: open
+    options:
+      - id: yes
+        label: \"Rotate now\"
+        consequence: \"Rotates the token and revokes the old one.\"
+        reversible: false
+      - id: no
+        label: \"Keep current\"
+        consequence: \"Leaves the existing token active.\"
+        reversible: true
+        recommended: true
+  - id: q2
+    headline: \"Keep secondary ask open?\"
+    ask: \"Keep this one untouched?\"
+    stakes: \"Low stakes demo ask.\"
+    why_you: \"Verifies sibling asks remain untouched.\"
+    class: decision
+    gates: [main]
+    exhausted:
+      - \"read: checked\"
+      - \"preauth: none\"
+    blocking: false
+    default: \"skip\"
+    preanswerable: false
+    options:
+      - id: skip
+        label: \"Skip\"
+        consequence: \"Takes no action.\"
+        reversible: true
+        recommended: true
+      - id: run
+        label: \"Run\"
+        consequence: \"Runs the optional step.\"
+        reversible: true
+";
+        let before = crate::ask_ledger_of("demo.yaml", source).unwrap();
+        let q1 = &before.asks[0];
+        let q2_hash = before.asks[1].hash();
+
+        // Wrong hash is rejected.
+        let d = Dismiss { reason: Some("no longer relevant"), at: "2026-12-23T12:30:00Z" };
+        assert_eq!(
+            dismissed(source, "demo.yaml", &Select { handle: "q1" }, "0000000000000000", &d),
+            Err(Refusal::Changed)
+        );
+
+        // Happy path: replaces existing `status: open` in place with zero duplicate keys.
+        let edited = dismissed(source, "demo.yaml", &Select { handle: "q1" }, &q1.hash(), &d).unwrap();
+        assert_eq!(edited.matches("status:").count(), 1, "must not create duplicate status keys:\n{edited}");
+        let after = crate::ask_ledger_of("demo.yaml", &edited).unwrap();
+        assert_eq!(after.asks[0].state(), AskState::Archived);
+        assert_eq!(after.asks[0].status.as_deref(), Some("archived"));
+        assert_eq!(after.asks[0].extra.get("archived_at").and_then(|v| v.as_str()), Some("2026-12-23T12:30:00Z"));
+        assert_eq!(after.asks[0].extra.get("archived_reason").and_then(|v| v.as_str()), Some("no longer relevant"));
+        assert!(after.asks[0].answer.is_none() && after.asks[0].answer_option.is_none());
+        assert_eq!(after.asks[1].hash(), q2_hash, "other asks must stay untouched");
+
+        // Re-dismissing an already archived ask is refused as NotOpen.
+        assert_eq!(
+            dismissed(&edited, "demo.yaml", &Select { handle: "q1" }, &after.asks[0].hash(), &d),
+            Err(Refusal::NotOpen)
+        );
+
+        // Empty/blank reason defaults to "dismissed by owner".
+        let default_d = Dismiss { reason: Some("   "), at: "2026-12-23T12:31:00Z" };
+        let edited_default = dismissed(source, "demo.yaml", &Select { handle: "q2" }, &q2_hash, &default_d).unwrap();
+        let after_default = crate::ask_ledger_of("demo.yaml", &edited_default).unwrap();
+        assert_eq!(
+            after_default.asks[1].extra.get("archived_reason").and_then(|v| v.as_str()),
+            Some(DEFAULT_DISMISS_REASON)
+        );
+
+        // When the parent workspace's ask_ledger.py validator is present, verify 0 validation errors
+        // and that ask_ledger.py treats the dismissed ask as closed (not open).
+        let validator = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../scripts/ask_ledger.py");
+        if validator.is_file() {
+            let tmp = tempfile::tempdir().unwrap();
+            let f = tmp.path().join("demo.yaml");
+            std::fs::write(&f, &edited).unwrap();
+            let out = std::process::Command::new("python3").arg(&validator).arg("validate").arg(&f).output().unwrap();
+            assert!(
+                out.status.success(),
+                "ask_ledger.py validate failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let open_out = std::process::Command::new("python3").arg(&validator).arg("open").arg(&f).output().unwrap();
+            assert!(open_out.status.success());
+            let open_txt = String::from_utf8_lossy(&open_out.stdout);
+            assert!(!open_txt.contains("q1\t"), "dismissed ask q1 must not appear in open asks: {open_txt}");
+            assert!(open_txt.contains("q2\t"), "untouched ask q2 must remain open: {open_txt}");
+        }
     }
 }

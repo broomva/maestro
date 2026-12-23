@@ -212,9 +212,10 @@ pub(crate) fn today(cx: &Ctx, id: &str) -> Markup {
               div class="today-event" {
                 time datetime=(at) { (at.to_zoned(zone.clone()).strftime("%H:%M")) }
                 span { "Filed: " (ask.title()) }
-                // Only an ask still open is one to decide; it links to that ask itself.
-                @if ask.state() == AskState::Open { (decision_link(lf, ask, "Decide")) }
-                @else { span class="today-done" { @if ask.state() == AskState::Answered { "Answered" } @else { "Archived" } } }
+                // Only an ask still open (and not expired) is one to decide; it links to that ask itself.
+                @let now_us = maestro_store::views::timestamp_us(cx.at);
+                @if ask.is_open_at(now_us) { (decision_link(lf, ask, "Decide")) }
+                @else { span class="today-done" { @if ask.state() == AskState::Answered { "Answered" } @else if ask.is_expired_at(now_us) { "Expired" } @else { "Archived" } } }
               }
             }
           }

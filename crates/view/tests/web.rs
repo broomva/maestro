@@ -673,3 +673,113 @@ fn owner_script_matches_flat_receipt_wire_contract() {
     assert!(!js.contains("done.receipt"), "owner.js must not expect nested done.receipt");
     assert!(!js.contains("receipt.landed"), "owner.js must not reference nonexistent receipt.landed");
 }
+
+#[test]
+fn decision_cards_and_queue_handle_expires_at_and_archived_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let asks = dir.path().join("workspace/.broomva/asks");
+    std::fs::create_dir_all(&asks).unwrap();
+    std::fs::write(
+        asks.join("ttl.yaml"),
+        r#"asks:
+  - id: expired-one
+    headline: Expired decision
+    ask: Should have expired
+    blocking: true
+    class: decision
+    expires_at: "2026-10-20T00:00:00Z"
+    options:
+      - id: yes
+        label: Yes
+  - id: future-one
+    headline: Future expiry decision
+    ask: Still open with TTL
+    blocking: true
+    class: decision
+    expires_at: "2026-10-25T15:00:00Z"
+    options:
+      - id: ship
+        label: Ship
+  - id: malformed-one
+    headline: Malformed TTL decision
+    ask: Bad timestamp stays open
+    blocking: true
+    class: decision
+    expires_at: "bogus-date"
+    options:
+      - id: keep
+        label: Keep
+  - id: dismissed-one
+    headline: Dismissed decision
+    ask: Archived by owner
+    blocking: false
+    class: decision
+    status: archived
+    archived_at: "2026-10-22T09:00:00Z"
+    archived_reason: "no longer needed"
+"#,
+    )
+    .unwrap();
+    let store = Store::new(Paths::under(dir.path()), TreeSource::WorkingTree);
+
+    // 1. Decisions queue excludes expired-one, keeps future-one and malformed-one (fail-closed).
+    let q_spec = json!({ "root": "page", "blocks": { "page": { "type": "decisions" } } });
+    let q_val = maestro_view::catalog::validate(&q_spec).unwrap();
+    let (q_rendered, _) = maestro_view::render::render_web(&store, &q_val, at(), maestro_view::render::Owner::Ready);
+    assert!(!q_rendered.html.contains("expired-one"), "expired ask must not appear in open Decisions queue");
+    assert!(q_rendered.html.contains("future-one"), "future-TTL ask must appear in open Decisions queue");
+    assert!(q_rendered.html.contains("malformed-one"), "malformed-TTL ask must fail closed and stay in queue");
+    assert!(
+        q_rendered.html.contains(r#"data-expires-at="2026-10-25T15:00:00Z""#),
+        "future expires_at chip must appear on the Decision card"
+    );
+    assert!(q_rendered.html.contains("Expires "), "expiry label must be rendered");
+    assert!(q_rendered.html.contains(r#"data-dismiss-bar="true""#), "secondary dismiss control must be rendered");
+
+    // 2. Inspecting the expired ask directly surfaces it clearly as expired without an answer bar.
+    let exp_spec = json!({
+        "root": "page",
+        "blocks": { "page": { "type": "decision", "props": { "ledger": "ttl.yaml", "id": "expired-one" } } }
+    });
+    let exp_val = maestro_view::catalog::validate(&exp_spec).unwrap();
+    let (exp_rendered, _) =
+        maestro_view::render::render_web(&store, &exp_val, at(), maestro_view::render::Owner::Ready);
+    assert!(exp_rendered.html.contains(r#"data-expired="true""#), "expired ask must show Expired badge/callout");
+    assert!(exp_rendered.html.contains("No longer waiting for an answer."));
+    assert!(!exp_rendered.html.contains(r#"data-answer-bar="true""#), "expired ask must not offer answer bar");
+
+    // 3. Malformed expires_at stays open and renders no bogus expiry chip.
+    let mal_spec = json!({
+        "root": "page",
+        "blocks": { "page": { "type": "decision", "props": { "ledger": "ttl.yaml", "id": "malformed-one" } } }
+    });
+    let mal_val = maestro_view::catalog::validate(&mal_spec).unwrap();
+    let (mal_rendered, _) =
+        maestro_view::render::render_web(&store, &mal_val, at(), maestro_view::render::Owner::Ready);
+    assert!(mal_rendered.html.contains(r#"data-answer-bar="true""#), "malformed expires_at must remain answerable");
+    assert!(!mal_rendered.html.contains("data-expires-at="), "malformed expires_at must not render expiry chip");
+    assert!(!mal_rendered.html.contains("data-expired="));
+
+    // 4. Archived/dismissed ask renders archived_reason and archived_at cleanly.
+    let arch_spec = json!({
+        "root": "page",
+        "blocks": { "page": { "type": "decision", "props": { "ledger": "ttl.yaml", "id": "dismissed-one" } } }
+    });
+    let arch_val = maestro_view::catalog::validate(&arch_spec).unwrap();
+    let (arch_rendered, _) =
+        maestro_view::render::render_web(&store, &arch_val, at(), maestro_view::render::Owner::Ready);
+    assert!(arch_rendered.html.contains("Archived: "), "{}", arch_rendered.html);
+    assert!(arch_rendered.html.contains("no longer needed"), "{}", arch_rendered.html);
+    assert!(arch_rendered.html.contains("2026-10-22T09:00:00Z"), "{}", arch_rendered.html);
+
+    // 5. Asks block with state=archived surfaces both explicitly archived and expired asks.
+    let list_spec = json!({
+        "root": "page",
+        "blocks": { "page": { "type": "asks", "props": { "state": "archived" } } }
+    });
+    let list_val = maestro_view::catalog::validate(&list_spec).unwrap();
+    let list_rendered = maestro_view::render::render_at(&store, &list_val, at());
+    assert!(list_rendered.html.contains("Expired decision"), "archived asks view must surface expired asks");
+    assert!(list_rendered.html.contains("expired"), "expired ask must be clearly marked");
+    assert!(list_rendered.html.contains("Dismissed decision"));
+}

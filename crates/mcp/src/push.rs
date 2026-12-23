@@ -216,6 +216,11 @@ async fn fresh_snapshot(store: &Store) -> Option<Vec<Ask>> {
 }
 
 fn snapshot(store: &Store) -> Option<Vec<Ask>> {
+    snapshot_at(store, views::now())
+}
+
+fn snapshot_at(store: &Store, at: jiff::Timestamp) -> Option<Vec<Ask>> {
+    let now_us = views::timestamp_us(at);
     let asks = store.asks();
     let ledgers = asks.data.as_ref()?;
     let waiting = views::unlanded(store, ledgers);
@@ -229,6 +234,7 @@ fn snapshot(store: &Store) -> Option<Vec<Ask>> {
                 ledger.ledger.asks.iter().filter_map(|ask| {
                     let path = maestro_view::decision_path(&ledger.file, ask.handle())?;
                     let actionable = ask.state() == AskState::Open
+                        && !ask.is_expired_at(now_us)
                         && !ask.options.is_empty()
                         && views::waits(&asks, &waiting, ledger, ask) == Some(false);
                     Some(Ask { path, locator: (ledger.file.clone(), ask.handle().to_string()), actionable })
@@ -492,5 +498,43 @@ mod tests {
         }
         assert!(Change::Unsubscribe { endpoint: "https://web.push.apple.com/test".into() }.validate().is_ok());
         assert_eq!(URL_SAFE_NO_PAD.decode(VapidKey::generate().public_key()).unwrap().len(), 65);
+    }
+    #[test]
+    fn expired_asks_are_excluded_from_push_while_future_and_malformed_stay_actionable() {
+        let dir = tempfile::tempdir().unwrap();
+        let asks_dir = dir.path().join("workspace/.broomva/asks");
+        std::fs::create_dir_all(&asks_dir).unwrap();
+        std::fs::write(
+            asks_dir.join("push-ttl.yaml"),
+            "\
+asks:
+  - id: past
+    ask: Past ask
+    expires_at: \"2026-12-23T11:00:00Z\"
+    options:
+      - id: ok
+        label: OK
+  - id: future
+    ask: Future ask
+    expires_at: \"2026-12-23T13:00:00Z\"
+    options:
+      - id: ok
+        label: OK
+  - id: malformed
+    ask: Malformed ask
+    expires_at: \"not-a-date\"
+    options:
+      - id: ok
+        label: OK
+",
+        )
+        .unwrap();
+        let store = Store::new(maestro_store::Paths::under(dir.path()), TreeSource::WorkingTree);
+        let at: jiff::Timestamp = "2026-12-23T12:00:00Z".parse().unwrap();
+        let snap = snapshot_at(&store, at).unwrap();
+        let by_id = |id: &str| snap.iter().find(|a| a.locator.1 == id).unwrap().actionable;
+        assert!(!by_id("past"), "expired ask must not be actionable for Web Push");
+        assert!(by_id("future"), "future expires_at ask must remain actionable for Web Push");
+        assert!(by_id("malformed"), "malformed expires_at must fail closed and stay actionable for Web Push");
     }
 }

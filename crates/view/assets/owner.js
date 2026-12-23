@@ -152,7 +152,9 @@
   const summarizeOutcome = (receipt) => {
     const parts = [];
     let warn = false;
-    if (receipt.delivery === "primary_notified") {
+    if (receipt.intent?.verb === "ask.dismiss") {
+      parts.push("Archived · no agent woken");
+    } else if (receipt.delivery === "primary_notified") {
       parts.push("Agent woken");
     } else if (receipt.delivery === "fallback_notified") {
       warn = true;
@@ -425,7 +427,8 @@
 
     const article = document.querySelector("article.mv-decision[data-ledger]");
     const bar = document.querySelector("[data-answer-bar]");
-    if (!article || !bar) return;
+    const dismissBar = document.querySelector("[data-dismiss-bar]");
+    if (!article || (!bar && !dismissBar)) return;
 
     const ac = new AbortController();
     decisionAbort = ac;
@@ -437,10 +440,20 @@
     const askUrl = decisionUrl(ledger, handle);
     const askTitle = article.querySelector(".mv-dtitle")?.textContent?.trim() || handle;
 
-    const go = bar.querySelector("[data-answer=go]");
-    const goText = bar.querySelector(".mv-go-text");
-    const note = bar.querySelector("textarea[name=note]");
-    const status = bar.querySelector(".mv-answer-status");
+    const dismissGo = dismissBar?.querySelector("[data-dismiss=go]");
+    const dismissInput = dismissBar?.querySelector("input[name=dismiss_reason]");
+    const dismissStatus = dismissBar?.querySelector(".mv-dismiss-status");
+    const sayDismiss = (text, tone) => {
+      if (!dismissStatus) return;
+      dismissStatus.textContent = text;
+      if (tone) dismissStatus.dataset.tone = tone;
+      else delete dismissStatus.dataset.tone;
+    };
+
+    const go = bar?.querySelector("[data-answer=go]");
+    const goText = bar?.querySelector(".mv-go-text");
+    const note = bar?.querySelector("textarea[name=note]");
+    const status = bar?.querySelector(".mv-answer-status");
     const radios = [...article.querySelectorAll("input.mv-opt-input")];
     const chosen = () => radios.find((r) => r.checked);
 
@@ -498,34 +511,40 @@
       if (c) schedulePrefetch(0);
     };
 
-    radios.forEach((r) => r.addEventListener("change", refresh, { signal }));
-    note.addEventListener("input", () => {
-      prepared = null;
-      if (chosen()) schedulePrefetch(220);
-    }, { signal });
+    if (bar && go && goText && note) {
+      radios.forEach((r) => r.addEventListener("change", refresh, { signal }));
+      note.addEventListener("input", () => {
+        prepared = null;
+        if (chosen()) schedulePrefetch(220);
+      }, { signal });
 
-    // Number keys pick an option; Cmd or Ctrl with Enter answers.
-    document.addEventListener("keydown", (e) => {
-      if (e.target instanceof HTMLTextAreaElement || (e.target instanceof HTMLInputElement && e.target.type === "text")) {
-        if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !go.disabled) go.click();
-        return;
-      }
-      const n = Number(e.key);
-      if (n >= 1 && n <= radios.length && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        radios[n - 1].checked = true;
-        radios[n - 1].focus();
-        refresh();
-      } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !go.disabled) {
-        go.click();
-      }
-    }, { signal });
+      // Number keys pick an option; Cmd or Ctrl with Enter answers.
+      document.addEventListener("keydown", (e) => {
+        if (e.target instanceof HTMLTextAreaElement || (e.target instanceof HTMLInputElement && e.target.type === "text")) {
+          if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !go.disabled && e.target === note) go.click();
+          return;
+        }
+        const n = Number(e.key);
+        if (n >= 1 && n <= radios.length && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          radios[n - 1].checked = true;
+          radios[n - 1].focus();
+          refresh();
+        } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !go.disabled) {
+          go.click();
+        }
+      }, { signal });
+    }
 
-    refresh();
+    if (bar && go && goText && note) {
+      refresh();
+    }
 
     const lock = (on) => {
       radios.forEach((r) => (r.disabled = on));
-      note.disabled = on;
-      go.disabled = on || !chosen();
+      if (note) note.disabled = on;
+      if (go) go.disabled = on || !chosen();
+      if (dismissInput) dismissInput.disabled = on;
+      if (dismissGo) dismissGo.disabled = on;
     };
 
     const completeWithAssertion = async (begin, cred, c) => {
@@ -578,7 +597,7 @@
       }
     };
 
-    go.addEventListener("click", () => {
+    if (go) go.addEventListener("click", () => {
       const c = chosen();
       if (!c) return;
       if (!window.PublicKeyCredential || !navigator.credentials?.get) {
@@ -617,6 +636,132 @@
           .catch(handleErr);
       }
     }, { signal });
+
+    if (dismissBar && dismissGo && dismissInput) {
+      let preparedDismiss = null;
+      let dismissTimer = null;
+      let dismissSeq = 0;
+
+      const dismissKey = () => JSON.stringify([ledger, handle, hash, dismissInput.value.trim()]);
+
+      const prefetchDismiss = () => {
+        if (!dismissBar.open || !window.PublicKeyCredential) return;
+        const key = dismissKey();
+        if (preparedDismiss && preparedDismiss.key === key && Date.now() - preparedDismiss.at < 50000) return;
+        const seq = ++dismissSeq;
+        post("/owner/dismiss/begin", { ledger, handle, hash, note: dismissInput.value }, signal)
+          .then((begin) => {
+            if (signal.aborted || seq !== dismissSeq) return;
+            if (dismissKey() === key) preparedDismiss = { key, begin, at: Date.now() };
+          })
+          .catch(() => {});
+      };
+
+      const scheduleDismissPrefetch = (delayMs) => {
+        if (dismissTimer) clearTimeout(dismissTimer);
+        if (delayMs === 0) prefetchDismiss();
+        else dismissTimer = setTimeout(prefetchDismiss, delayMs);
+      };
+
+      signal.addEventListener("abort", () => {
+        if (dismissTimer) clearTimeout(dismissTimer);
+      });
+
+      dismissBar.addEventListener("toggle", () => {
+        if (dismissBar.open) scheduleDismissPrefetch(0);
+      }, { signal });
+
+      dismissInput.addEventListener("input", () => {
+        preparedDismiss = null;
+        if (dismissBar.open) scheduleDismissPrefetch(220);
+      }, { signal });
+
+      const completeDismiss = async (begin, cred) => {
+        const r = cred.response;
+        let done;
+        try {
+          done = await post("/owner/dismiss/finish", {
+            nonce: begin.nonce,
+            assertion: {
+              credential: b64u(cred.rawId),
+              client_data: b64u(r.clientDataJSON),
+              authenticator_data: b64u(r.authenticatorData),
+              signature: b64u(r.signature),
+            },
+          });
+        } catch (e) {
+          if (signal.aborted) {
+            renderFailureToast(askTitle, askUrl, e?.message);
+            return;
+          }
+          throw e;
+        }
+        if (!done || !done.id) throw new Error("server returned an incomplete dismiss receipt");
+        const offset = (typeof done.now_ms === "number" ? done.now_ms : Date.now()) - Date.now();
+        renderToast({
+          id: done.id,
+          ledger,
+          handle,
+          title: askTitle,
+          option: "dismiss",
+          optionLabel: "Dismissed without answer",
+          url: askUrl,
+          applies_at_ms: done.applies_at_ms,
+          signed_local_ms: Date.now(),
+          offset,
+        }, done);
+
+        window.__maestroInvalidate?.();
+        if (signal.aborted) return;
+
+        const nextUrl = findNextDecisionUrl(ledger, handle);
+        if (nextUrl && typeof window.__maestroNavigate === "function") {
+          window.__maestroNavigate(nextUrl);
+        } else if (nextUrl) {
+          location.assign(nextUrl);
+        } else {
+          sayDismiss("Dismissed without answer. Saving in background. You can undo from the notification.", "success");
+        }
+      };
+
+      dismissGo.addEventListener("click", () => {
+        if (!window.PublicKeyCredential || !navigator.credentials?.get) {
+          sayDismiss("This browser cannot sign with a passkey.", "danger");
+          return;
+        }
+        const key = dismissKey();
+        const ready = preparedDismiss && preparedDismiss.key === key && Date.now() - preparedDismiss.at < 60000
+          ? preparedDismiss.begin : null;
+        preparedDismiss = null;
+
+        lock(true);
+        sayDismiss("Confirm dismissal with Touch ID or Face ID.", "info");
+
+        const handleErr = (e) => {
+          if (signal.aborted || e?.name === "AbortError") return;
+          lock(false);
+          sayDismiss(e?.name === "NotAllowedError" ? "Cancelled. Nothing was written." : (e?.message || "Could not sign."), "danger");
+          scheduleDismissPrefetch(0);
+        };
+
+        if (ready) {
+          navigator.credentials.get({ publicKey: buildPublicKeyOptions(ready), signal })
+            .then((cred) => {
+              if (!cred) throw new Error("passkey returned no assertion");
+              return completeDismiss(ready, cred);
+            })
+            .catch(handleErr);
+        } else {
+          post("/owner/dismiss/begin", { ledger, handle, hash, note: dismissInput.value }, signal)
+            .then((begin) => navigator.credentials.get({ publicKey: buildPublicKeyOptions(begin), signal })
+              .then((cred) => {
+                if (!cred) throw new Error("passkey returned no assertion");
+                return completeDismiss(begin, cred);
+              }))
+            .catch(handleErr);
+        }
+      }, { signal });
+    }
   };
 
   mountDecision();

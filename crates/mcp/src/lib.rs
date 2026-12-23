@@ -677,13 +677,22 @@ fn dispatch(
         }
         "maestro_asks_list" => {
             let a: AsksArgs = parse(args)?;
-            let want = match a.state.as_deref().unwrap_or("open") {
-                "open" => Some(AskState::Open),
-                "answered" => Some(AskState::Answered),
-                "archived" => Some(AskState::Archived),
-                "all" => None,
+            enum Filter {
+                Open,
+                Answered,
+                Archived,
+                Expired,
+                All,
+            }
+            let filter = match a.state.as_deref().unwrap_or("open") {
+                "open" => Filter::Open,
+                "answered" => Filter::Answered,
+                "archived" => Filter::Archived,
+                "expired" => Filter::Expired,
+                "all" => Filter::All,
                 other => return Err(McpError::invalid_params(format!("unknown ask state `{other}`"), None)),
             };
+            let now_us = views::timestamp_us(views::now());
             let section = store.asks();
             let unlanded = views::unlanded(store, section.data.as_deref().unwrap_or_default());
             // Each row says what `views::waits` decides: null when it is not known, and null when
@@ -695,7 +704,13 @@ fn dispatch(
                 .iter()
                 .flatten()
                 .flat_map(|lf| lf.ledger.asks.iter().map(move |ask| (lf, ask)))
-                .filter(|(_, ask)| want.is_none_or(|w| ask.state() == w))
+                .filter(|(_, ask)| match filter {
+                    Filter::Open => ask.is_open_at(now_us),
+                    Filter::Answered => ask.state() == AskState::Answered,
+                    Filter::Archived => ask.state() == AskState::Archived || ask.is_expired_at(now_us),
+                    Filter::Expired => ask.is_expired_at(now_us),
+                    Filter::All => true,
+                })
                 .filter(|(_, ask)| !a.blocking || ask.blocking)
                 .filter(|(_, ask)| a.project.is_none() || ask.project == a.project)
                 .collect();
@@ -709,6 +724,8 @@ fn dispatch(
                         "id": ask.handle(),
                         "title": ask.title(),
                         "state": ask.state(),
+                        "expired": ask.is_expired_at(now_us),
+                        "expires_at": ask.expires_at,
                         "class": ask.class,
                         "blocking": ask.blocking,
                         "project": ask.project,
@@ -735,9 +752,17 @@ fn dispatch(
             let section = store.asks();
             let (matches, unread) = ask_matches(store, &section, &a.ledger, &a.id);
             match matches.as_slice() {
-                [ask] => Ok(
-                    json!({ "source": section.source, "state": ask.state(), "hash": ask.hash(), "ask": ask, "row": ask.row }),
-                ),
+                [ask] => {
+                    let expired = ask.is_expired_at(views::timestamp_us(views::now()));
+                    Ok(json!({
+                        "source": section.source,
+                        "state": ask.state(),
+                        "expired": expired,
+                        "hash": ask.hash(),
+                        "ask": ask,
+                        "row": ask.row,
+                    }))
+                }
                 [] if !unread.is_empty() => Ok(json!({
                     "source": section.source,
                     "state": "unreadable",

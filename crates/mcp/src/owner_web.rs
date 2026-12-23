@@ -339,6 +339,9 @@ impl Owner {
         if ask.state() != maestro_core::ask::AskState::Open {
             return Err("the ask is no longer open".into());
         }
+        if ask.is_expired_at(maestro_store::views::timestamp_us(maestro_store::views::now())) {
+            return Err("the ask has expired".into());
+        }
         let option = ask.options.iter().find(|o| o.id == req.option).ok_or("that is not one of the ask's options")?;
         if req.note.chars().count() > 2000 {
             return Err("the note is longer than 2000 characters".into());
@@ -361,6 +364,67 @@ impl Owner {
         );
         let matching: Vec<&passkey::Credential> =
             keyring.credentials.iter().filter(|c| c.rp_id == self.party.id).collect();
+        let ids: Vec<&str> = matching.iter().map(|c| c.id.as_str()).collect();
+        let descriptors: Vec<serde_json::Value> = matching
+            .iter()
+            .map(|c| {
+                let transports: Vec<&str> = if c.transports.is_empty() {
+                    vec!["internal"]
+                } else {
+                    c.transports.iter().map(String::as_str).collect()
+                };
+                serde_json::json!({ "id": c.id, "transports": transports })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "nonce": nonce,
+            "challenge": challenge,
+            "rp_id": self.party.id,
+            "credentials": ids,
+            "credential_descriptors": descriptors,
+        }))
+    }
+
+    /// Start a passkey-signed dismiss (archive without answer): the ask must be open with the
+    /// exact entry hash the page showed. Returns the challenge the passkey signs, bound to
+    /// `(verb="ask.dismiss", ledger, handle, hash, optional note)`.
+    pub fn dismiss_begin(&self, store: &maestro_store::Store, req: &DismissBegin) -> Result<serde_json::Value, String> {
+        let keyring = Keyring::load(&self.dir)?;
+        if keyring.credentials.is_empty() {
+            return Err("no passkey is set up yet".into());
+        }
+        let matching: Vec<&passkey::Credential> =
+            keyring.credentials.iter().filter(|c| c.rp_id == self.party.id).collect();
+        if matching.is_empty() {
+            return Err("no passkey is set up for this address".into());
+        }
+        let ledger = store.ask_ledger_overlay(&req.ledger)?.ok_or("no such ledger")?;
+        let ask = maestro_store::answer::find(&ledger, &maestro_store::answer::Select { handle: &req.handle })
+            .map_err(|e| e.to_string())?;
+        if req.hash != ask.hash() {
+            return Err("the ask changed since you opened it; reload to see the new version".into());
+        }
+        if !matches!(ask.state(), maestro_core::ask::AskState::Open) {
+            return Err("the ask is no longer open".into());
+        }
+        if req.note.chars().count() > 2000 {
+            return Err("the reason is longer than 2000 characters".into());
+        }
+        let intent = Intent::dismiss(&req.ledger, &req.handle, &req.hash, Some(&req.note));
+        let nonce = passkey::nonce();
+        let challenge = passkey::challenge(&intent.canonical(), &nonce);
+        self.keep_answer(
+            &nonce,
+            &req.ledger,
+            &req.handle,
+            Pending::Answer {
+                intent,
+                label: "Dismissed without answer".into(),
+                session: None,
+                challenge: challenge.clone(),
+                at: Instant::now(),
+            },
+        );
         let ids: Vec<&str> = matching.iter().map(|c| c.id.as_str()).collect();
         let descriptors: Vec<serde_json::Value> = matching
             .iter()
@@ -414,9 +478,30 @@ impl Owner {
     /// Finish an answer: the assertion must verify over the challenge. The answer is then held for
     /// the undo window and written by a background task.
     pub fn answer_finish(&self, nonce: &str, a: &Assertion, now: jiff::Timestamp) -> Result<Receipt, String> {
+        self.finish_signed(nonce, a, now, false)
+    }
+
+    /// Finish a passkey-signed dismiss: only accepts a challenge begun with [`Self::dismiss_begin`].
+    pub fn dismiss_finish(&self, nonce: &str, a: &Assertion, now: jiff::Timestamp) -> Result<Receipt, String> {
+        self.finish_signed(nonce, a, now, true)
+    }
+
+    fn finish_signed(
+        &self,
+        nonce: &str,
+        a: &Assertion,
+        now: jiff::Timestamp,
+        expect_dismiss: bool,
+    ) -> Result<Receipt, String> {
         let Some(Pending::Answer { intent, label, session, challenge, .. }) = self.take(nonce) else {
             return Err("that answer request expired; answer again".into());
         };
+        if expect_dismiss && intent.verb != "ask.dismiss" {
+            return Err("that request is not a dismiss".into());
+        }
+        if !expect_dismiss && intent.verb == "ask.dismiss" {
+            return Err("that dismiss request must finish on the dismiss endpoint".into());
+        }
         let keyring = Keyring::load(&self.dir)?;
         let cred = passkey::verify(&self.party, &keyring, &challenge, a)?;
         let receipt = Receipt {
@@ -472,6 +557,16 @@ pub struct AnswerBegin {
     pub handle: String,
     pub hash: String,
     pub option: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// What the page sends to start a passkey-signed dismiss (archive without answer).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct DismissBegin {
+    pub ledger: String,
+    pub handle: String,
+    pub hash: String,
     #[serde(default)]
     pub note: String,
 }
@@ -848,5 +943,180 @@ mod tests {
         assert_eq!(parse_thread_id("."), None);
         assert_eq!(parse_thread_id(".."), None);
         assert_eq!(parse_thread_id(""), None);
+    }
+    #[tokio::test]
+    async fn dismiss_passkey_flow_binds_hash_prevents_replay_and_cross_endpoint_misuse() {
+        let d = tempfile::tempdir().unwrap();
+        let o = owner(d.path());
+        keyring().save(&o.dir).unwrap();
+        let asks = o.writer.workspace.join(".broomva/asks");
+        std::fs::create_dir_all(&asks).unwrap();
+        std::fs::write(
+            asks.join("demo.yaml"),
+            "\
+asks:
+  - id: q1
+    headline: Ship?
+    ask: Ship now?
+    options:
+      - id: go
+        label: Go
+  - id: no-opts
+    headline: Optionless ask
+    ask: Open without options
+  - id: old-ttl
+    headline: Expired ask
+    ask: Already expired
+    expires_at: \"2020-01-01T00:00:00Z\"
+    options:
+      - id: go
+        label: Go
+",
+        )
+        .unwrap();
+        let mut paths = maestro_store::Paths::under(d.path());
+        paths.workspace = o.writer.workspace.clone();
+        let store = maestro_store::Store::new(paths, maestro_store::TreeSource::WorkingTree);
+        let ledger = store.ask_ledger("demo.yaml").unwrap().unwrap();
+        let q1 = &ledger.asks[0];
+        let no_opts = &ledger.asks[1];
+        let old_ttl = &ledger.asks[2];
+        let now = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+
+        // 1. Wrong hash rejected.
+        let err = o
+            .dismiss_begin(
+                &store,
+                &DismissBegin {
+                    ledger: "demo.yaml".into(),
+                    handle: "q1".into(),
+                    hash: "badhash".into(),
+                    note: "".into(),
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("changed since you opened it"), "{err}");
+
+        // 2. Happy path dismiss_begin -> sign -> dismiss_finish.
+        let begin = o
+            .dismiss_begin(
+                &store,
+                &DismissBegin {
+                    ledger: "demo.yaml".into(),
+                    handle: "q1".into(),
+                    hash: q1.hash().to_string(),
+                    note: "not needed anymore".into(),
+                },
+            )
+            .unwrap();
+        let nonce = begin["nonce"].as_str().unwrap().to_string();
+        let challenge = begin["challenge"].as_str().unwrap().to_string();
+        let assertion = sign(&challenge);
+
+        // Cross-endpoint rejection: answer_finish refuses a dismiss challenge (and consumes the nonce).
+        let begin2 = o
+            .dismiss_begin(
+                &store,
+                &DismissBegin {
+                    ledger: "demo.yaml".into(),
+                    handle: "q1".into(),
+                    hash: q1.hash().to_string(),
+                    note: "not needed anymore".into(),
+                },
+            )
+            .unwrap();
+        let n2 = begin2["nonce"].as_str().unwrap().to_string();
+        let c2 = begin2["challenge"].as_str().unwrap().to_string();
+        assert!(o.answer_finish(&n2, &sign(&c2), now).is_err(), "answer_finish must refuse ask.dismiss");
+
+        // Finish on dismiss_finish succeeds and binds verb=ask.dismiss + note.
+        let receipt = o.dismiss_finish(&nonce, &assertion, now).unwrap();
+        assert_eq!(receipt.stage, Stage::Signed);
+        assert_eq!(receipt.intent.verb, "ask.dismiss");
+        assert_eq!(receipt.intent.ledger, "demo.yaml");
+        assert_eq!(receipt.intent.handle, "q1");
+        assert_eq!(receipt.intent.hash, q1.hash());
+        assert_eq!(receipt.intent.note.as_deref(), Some("not needed anymore"));
+
+        // 3. Replay of the same nonce/assertion is rejected.
+        assert!(o.dismiss_finish(&nonce, &assertion, now).is_err(), "replayed assertion must fail");
+
+        // 4. An assertion signed over a different challenge (e.g. another ask) is rejected.
+        let begin_other = o
+            .dismiss_begin(
+                &store,
+                &DismissBegin {
+                    ledger: "demo.yaml".into(),
+                    handle: "no-opts".into(),
+                    hash: no_opts.hash().to_string(),
+                    note: String::new(),
+                },
+            )
+            .unwrap();
+        let n_other = begin_other["nonce"].as_str().unwrap().to_string();
+        assert!(
+            o.dismiss_finish(&n_other, &assertion, now).is_err(),
+            "assertion bound to q1 must not verify for no-opts"
+        );
+
+        // 5. Optionless ask can be dismissed cleanly with its own signed challenge.
+        let begin_no_opts = o
+            .dismiss_begin(
+                &store,
+                &DismissBegin {
+                    ledger: "demo.yaml".into(),
+                    handle: "no-opts".into(),
+                    hash: no_opts.hash().to_string(),
+                    note: String::new(),
+                },
+            )
+            .unwrap();
+        let r_no_opts = o
+            .dismiss_finish(
+                begin_no_opts["nonce"].as_str().unwrap(),
+                &sign(begin_no_opts["challenge"].as_str().unwrap()),
+                now,
+            )
+            .unwrap();
+        assert_eq!(r_no_opts.intent.verb, "ask.dismiss");
+        assert_eq!(r_no_opts.intent.note, None);
+
+        // 6. Answer challenge cannot finish on dismiss_finish.
+        let ans_begin = o
+            .answer_begin(
+                &store,
+                &AnswerBegin {
+                    ledger: "demo.yaml".into(),
+                    handle: "q1".into(),
+                    hash: q1.hash().to_string(),
+                    option: "go".into(),
+                    note: String::new(),
+                },
+            )
+            .unwrap();
+        assert!(
+            o.dismiss_finish(
+                ans_begin["nonce"].as_str().unwrap(),
+                &sign(ans_begin["challenge"].as_str().unwrap()),
+                now,
+            )
+            .is_err(),
+            "dismiss_finish must refuse ask.answer"
+        );
+
+        // 7. Expired ask is refused by answer_begin.
+        let exp_err = o
+            .answer_begin(
+                &store,
+                &AnswerBegin {
+                    ledger: "demo.yaml".into(),
+                    handle: "old-ttl".into(),
+                    hash: old_ttl.hash().to_string(),
+                    option: "go".into(),
+                    note: String::new(),
+                },
+            )
+            .unwrap_err();
+        assert!(exp_err.contains("expired"), "{exp_err}");
     }
 }
