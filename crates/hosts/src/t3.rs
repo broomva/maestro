@@ -1144,13 +1144,13 @@ impl T3Registry {
             parent_id: raw.parent_id,
             providers: raw.providers,
             provider_drivers: raw.provider_drivers,
-            pending_permissions,
-            unread_permissions,
-            pending_questions,
             title: raw.title,
             branch: raw.branch,
             worktree_path: raw.worktree_path,
             pull_requests: decode_pull_requests(raw.pull_requests),
+            pending_permissions,
+            unread_permissions,
+            pending_questions,
         }
     }
 

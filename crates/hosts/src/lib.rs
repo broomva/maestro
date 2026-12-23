@@ -1618,7 +1618,7 @@ impl SurfaceRegistry {
         // The one boundary (BRO-3846): every configured surface's read failure becomes an unread
         // source here: a registry missing, inaccessible or disconnected, or an entry that does not
         // read. A surface with no registry configured has nothing to read and adds nothing.
-        let mut permissions = PermissionNeeds::default();
+        let mut report = PermissionNeeds::default();
         let mut sessions = Vec::new();
         let (project, since) = (project.map(str::to_string), since.map(str::to_string));
         let mut questions: Vec<Need> = Vec::new();
@@ -1639,7 +1639,7 @@ impl SurfaceRegistry {
                     .iter()
                     .map(|p| p.to_need(&sref, project.clone(), since.clone()))
                     .collect();
-                permissions.needs.extend(session_needs.iter().cloned());
+                report.needs.extend(session_needs.iter().cloned());
                 sessions.push(LiveSession {
                     session: sref,
                     cwd: agent.cwd,
@@ -1671,7 +1671,7 @@ impl SurfaceRegistry {
                     .map(|p| p.to_need(&sref, project.clone(), since.clone()))
                     .collect();
                 questions.extend(thread_questions.iter().cloned());
-                permissions.needs.extend(thread_perms.iter().cloned());
+                report.needs.extend(thread_perms.iter().cloned());
                 let mut session_needs = thread_perms;
                 session_needs.extend(thread_questions);
                 let harness = thread.session_harness().or_else(|| thread.harness()).map(|h| h.as_str().to_string());
@@ -1698,7 +1698,7 @@ impl SurfaceRegistry {
                     .iter()
                     .map(|p| p.to_need(&sref, project.clone(), since.clone()))
                     .collect();
-                permissions.needs.extend(session_needs.iter().cloned());
+                report.needs.extend(session_needs.iter().cloned());
                 sessions.push(LiveSession {
                     session: sref,
                     cwd: session.cwd,
@@ -1711,9 +1711,9 @@ impl SurfaceRegistry {
                 });
             }
         }
-        permissions.needs.extend(questions);
-        permissions.unreadable = unread;
-        LiveContextReport { sessions, permissions }
+        report.needs.extend(questions);
+        report.unreadable = unread;
+        LiveContextReport { sessions, permissions: report }
     }
 }
 
