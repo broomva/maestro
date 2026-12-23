@@ -45,8 +45,86 @@
     setTimeout(() => { toastAnnouncer.textContent = msg; }, 0);
   };
 
-  const renderFailureToast = (titleText, url, message) => {
+  // toast:begin
+  const isDismissAction = (meta, receipt) =>
+    meta?.verb === "ask.dismiss" || receipt?.intent?.verb === "ask.dismiss";
+
+  const isWrittenSettled = (meta, receipt) => {
+    if (!receipt || receipt.stage !== "written") return false;
+    if (isDismissAction(meta, receipt)) return Boolean(receipt.landing);
+    return Boolean(receipt.woke && receipt.landing);
+  };
+
+  const failureToastCopy = (titleText, message, isDismiss) => {
+    const fallback = isDismiss ? "Dismissal failed." : "Answer submission failed.";
+    const detail = message || fallback;
+    return {
+      title: isDismiss ? `Could not dismiss · ${titleText}` : `Could not submit · ${titleText}`,
+      sub: detail,
+      announce: isDismiss ? `Could not dismiss ask: ${detail}` : `Could not submit answer: ${detail}`,
+    };
+  };
+
+  const toastInitialCopy = (meta) => {
+    if (isDismissAction(meta)) {
+      const name = meta.title || meta.handle || "ask";
+      return {
+        title: `Dismissing · ${name}`,
+        sub: "Archiving in 8s...",
+        announce: `Dismissing ${name}. Archiving in 8 seconds. Undo is available.`,
+      };
+    }
+    return {
+      title: `Answered · ${meta.optionLabel || meta.option || "saved"}`,
+      sub: "Saving in 8s...",
+      announce: `Answered ${meta.optionLabel || meta.option || ""}. Saving in 8 seconds. Undo is available.`,
+    };
+  };
+
+  const summarizeOutcome = (receipt) => {
+    const parts = [];
+    let warn = false;
+    if (receipt.intent?.verb === "ask.dismiss") {
+      parts.push("Archived · no agent woken");
+    } else if (receipt.delivery === "primary_notified") {
+      parts.push("Agent woken");
+    } else if (receipt.delivery === "fallback_notified") {
+      warn = true;
+      parts.push("Routed to fallback orchestrator");
+    } else if (receipt.woke) {
+      const w = receipt.woke;
+      if (w.startsWith("told T3 thread")) parts.push("Agent woken");
+      else if (w.includes("routed to fallback T3 thread")) {
+        warn = true;
+        parts.push("Routed to fallback orchestrator");
+      } else if (w === "no session is named on the ask") {
+        // Omit noise when no session was attached.
+      } else {
+        warn = true;
+        parts.push(w);
+      }
+    }
+    if (receipt.landing) {
+      const l = receipt.landing;
+      const pr = l.match(/landing PR #(\d+)/);
+      if (l === "local only (not pushed)") parts.push("Saved locally");
+      else if (pr && l.includes("set to merge")) parts.push(`PR #${pr[1]} queued`);
+      else if (pr && l.includes("auto-merge is disabled")) parts.push(`PR #${pr[1]} open`);
+      else if (pr) {
+        warn = true;
+        parts.push(l);
+      } else {
+        warn = true;
+        parts.push(l);
+      }
+    }
+    return { text: parts.join(" · "), warn };
+  };
+  // toast:end
+
+  const renderFailureToast = (titleText, url, message, isDismiss = false) => {
     if (!toastHost) return;
+    const text = failureToastCopy(titleText, message, isDismiss);
     const el = document.createElement("div");
     el.className = "mv-toast";
     el.dataset.tone = "fail";
@@ -56,10 +134,10 @@
     copy.className = "mv-toast-copy";
     const title = document.createElement("p");
     title.className = "mv-toast-title";
-    title.textContent = `Could not submit · ${titleText}`;
+    title.textContent = text.title;
     const sub = document.createElement("p");
     sub.className = "mv-toast-sub";
-    sub.textContent = message || "Answer submission failed.";
+    sub.textContent = text.sub;
     copy.append(title, sub);
     const close = document.createElement("button");
     close.type = "button";
@@ -79,7 +157,7 @@
     }
     el.append(head, actions);
     toastHost.append(el);
-    announceToast(`Could not submit answer: ${message || "Answer submission failed."}`);
+    announceToast(text.announce);
   };
 
   const loadStored = () => {
@@ -149,44 +227,6 @@
     }
   };
 
-  const summarizeOutcome = (receipt) => {
-    const parts = [];
-    let warn = false;
-    if (receipt.delivery === "primary_notified") {
-      parts.push("Agent woken");
-    } else if (receipt.delivery === "fallback_notified") {
-      warn = true;
-      parts.push("Routed to fallback orchestrator");
-    } else if (receipt.woke) {
-      const w = receipt.woke;
-      if (w.startsWith("told T3 thread")) parts.push("Agent woken");
-      else if (w.includes("routed to fallback T3 thread")) {
-        warn = true;
-        parts.push("Routed to fallback orchestrator");
-      } else if (w === "no session is named on the ask") {
-        // Omit noise when no session was attached.
-      } else {
-        warn = true;
-        parts.push(w);
-      }
-    }
-    if (receipt.landing) {
-      const l = receipt.landing;
-      const pr = l.match(/landing PR #(\d+)/);
-      if (l === "local only (not pushed)") parts.push("Saved locally");
-      else if (pr && l.includes("set to merge")) parts.push(`PR #${pr[1]} queued`);
-      else if (pr && l.includes("auto-merge is disabled")) parts.push(`PR #${pr[1]} open`);
-      else if (pr) {
-        warn = true;
-        parts.push(l);
-      } else {
-        warn = true;
-        parts.push(l);
-      }
-    }
-    return { text: parts.join(" · "), warn };
-  };
-
   const renderToast = (meta, initialReceipt) => {
     if (!toastHost) return null;
     const el = document.createElement("div");
@@ -197,13 +237,14 @@
     head.className = "mv-toast-head";
     const copy = document.createElement("div");
     copy.className = "mv-toast-copy";
+    const initCopy = toastInitialCopy(meta);
     const title = document.createElement("p");
     title.className = "mv-toast-title";
-    title.textContent = `Answered · ${meta.optionLabel || meta.option || "saved"}`;
+    title.textContent = initCopy.title;
     const sub = document.createElement("p");
     sub.className = "mv-toast-sub";
     sub.setAttribute("aria-live", "off");
-    sub.textContent = "Saving in 8s...";
+    sub.textContent = initCopy.sub;
     copy.append(title, sub);
 
     const close = document.createElement("button");
@@ -228,7 +269,7 @@
 
     el.append(head, actions, bar);
     toastHost.append(el);
-    announceToast(`Answered ${meta.optionLabel || meta.option || ""}. Saving in 8 seconds. Undo is available.`);
+    announceToast(initCopy.announce);
 
     const state = { el, meta, settled: false, dismissed: false };
     activeToasts.set(meta.id, state);
@@ -264,13 +305,18 @@
       sub.textContent = "Undoing...";
       try {
         await post("/owner/answer/undo", { id: meta.id });
+        const isDismiss = isDismissAction(meta, initialReceipt);
         state.settled = true;
         if (meta.ledger && meta.handle) inFlightKeys.delete(askKey(meta.ledger, meta.handle));
         saveStored();
         el.dataset.tone = "warn";
-        title.textContent = "Answer undone";
+        title.textContent = isDismiss ? "Dismissal undone" : "Answer undone";
         sub.textContent = "Nothing was written to the ledger.";
-        announceToast("Answer undone. Nothing was written to the ledger.");
+        announceToast(
+          isDismiss
+            ? "Dismissal undone. Nothing was written to the ledger."
+            : "Answer undone. Nothing was written to the ledger.",
+        );
         addOpenLink("Return to decision");
         window.__maestroInvalidate?.();
         syncPendingUi();
@@ -284,10 +330,13 @@
       let receipt = initialReceipt || { id: meta.id, stage: "signed", applies_at_ms: meta.applies_at_ms };
       const started = Date.now();
       for (let i = 0; i < 240 && !state.dismissed; i++) {
+        const isDismiss = isDismissAction(meta, receipt);
         if (receipt.stage === "signed") {
           const leftMs = Math.max(0, receipt.applies_at_ms - (Date.now() + (meta.offset || 0)));
           const leftSec = Math.ceil(leftMs / 1000);
-          sub.textContent = leftSec > 0 ? `Saving in ${leftSec}s · ${meta.title || meta.handle}` : "Writing to ledger...";
+          sub.textContent = isDismiss
+            ? (leftSec > 0 ? `Archiving in ${leftSec}s · ${meta.title || meta.handle}` : "Archiving in ledger...")
+            : (leftSec > 0 ? `Saving in ${leftSec}s · ${meta.title || meta.handle}` : "Writing to ledger...");
           bar.style.transform = `scaleX(${Math.max(0, Math.min(1, leftMs / windowMs))})`;
           if (leftSec === 0) {
             undo.remove();
@@ -295,16 +344,22 @@
         } else if (receipt.stage === "applying") {
           el.dataset.tone = "pending";
           actions.replaceChildren();
-          sub.textContent = `Writing to ledger... ${meta.title || ""}`.trim();
+          sub.textContent = isDismiss
+            ? `Archiving in ledger... ${meta.title || ""}`.trim()
+            : `Writing to ledger... ${meta.title || ""}`.trim();
           bar.style.transform = "scaleX(0.12)";
         } else if (receipt.stage === "written") {
-          const done = Boolean(receipt.woke && receipt.landing);
+          const done = isWrittenSettled(meta, receipt);
           const { text, warn } = summarizeOutcome(receipt);
           el.dataset.tone = warn ? "warn" : "ok";
-          title.textContent = `Saved · ${meta.optionLabel || receipt.label || "answered"}`;
+          title.textContent = isDismiss
+            ? `Dismissed · ${meta.title || meta.handle || "archived"}`
+            : `Saved · ${meta.optionLabel || receipt.label || "answered"}`;
           sub.textContent = done
-            ? (text || "Written to maestro/ledger.")
-            : (text ? `${text} · finishing...` : "Written to ledger · waking agent...");
+            ? (text || (isDismiss ? "Archived in maestro/ledger." : "Written to maestro/ledger."))
+            : (text
+                ? `${text} · finishing...`
+                : (isDismiss ? "Archived in ledger · finishing..." : "Written to ledger · waking agent..."));
           actions.replaceChildren();
           if (done) {
             state.settled = true;
@@ -316,7 +371,11 @@
             saveStored();
             window.__maestroInvalidate?.();
             syncPendingUi();
-            announceToast(`Saved ${meta.optionLabel || receipt.label || "answer"}. ${text || ""}`.trim());
+            announceToast(
+              isDismiss
+                ? `Dismissed ${meta.title || meta.handle || "ask"}. ${text || ""}`.trim()
+                : `Saved ${meta.optionLabel || receipt.label || "answer"}. ${text || ""}`.trim(),
+            );
             if (!warn) setTimeout(() => { if (!state.dismissed) dismiss(); }, 6000);
             return;
           }
@@ -325,9 +384,13 @@
           if (meta.ledger && meta.handle) inFlightKeys.delete(askKey(meta.ledger, meta.handle));
           saveStored();
           el.dataset.tone = "warn";
-          title.textContent = "Answer undone";
+          title.textContent = isDismiss ? "Dismissal undone" : "Answer undone";
           sub.textContent = "Nothing was written to the ledger.";
-          announceToast("Answer undone. Nothing was written to the ledger.");
+          announceToast(
+            isDismiss
+              ? "Dismissal undone. Nothing was written to the ledger."
+              : "Answer undone. Nothing was written to the ledger.",
+          );
           addOpenLink("Return to decision");
           window.__maestroInvalidate?.();
           syncPendingUi();
@@ -337,9 +400,13 @@
           if (meta.ledger && meta.handle) inFlightKeys.delete(askKey(meta.ledger, meta.handle));
           saveStored();
           el.dataset.tone = "fail";
-          title.textContent = "Could not write answer";
+          title.textContent = isDismiss ? "Could not dismiss ask" : "Could not write answer";
           sub.textContent = receipt.error || "Write failed.";
-          announceToast(`Could not write answer: ${receipt.error || "Write failed."}`);
+          announceToast(
+            isDismiss
+              ? `Could not dismiss ask: ${receipt.error || "Write failed."}`
+              : `Could not write answer: ${receipt.error || "Write failed."}`,
+          );
           addOpenLink("Review decision");
           window.__maestroInvalidate?.();
           syncPendingUi();
@@ -425,7 +492,8 @@
 
     const article = document.querySelector("article.mv-decision[data-ledger]");
     const bar = document.querySelector("[data-answer-bar]");
-    if (!article || !bar) return;
+    const dismissBar = document.querySelector("[data-dismiss-bar]");
+    if (!article || (!bar && !dismissBar)) return;
 
     const ac = new AbortController();
     decisionAbort = ac;
@@ -437,10 +505,20 @@
     const askUrl = decisionUrl(ledger, handle);
     const askTitle = article.querySelector(".mv-dtitle")?.textContent?.trim() || handle;
 
-    const go = bar.querySelector("[data-answer=go]");
-    const goText = bar.querySelector(".mv-go-text");
-    const note = bar.querySelector("textarea[name=note]");
-    const status = bar.querySelector(".mv-answer-status");
+    const dismissGo = dismissBar?.querySelector("[data-dismiss=go]");
+    const dismissInput = dismissBar?.querySelector("input[name=dismiss_reason]");
+    const dismissStatus = dismissBar?.querySelector(".mv-dismiss-status");
+    const sayDismiss = (text, tone) => {
+      if (!dismissStatus) return;
+      dismissStatus.textContent = text;
+      if (tone) dismissStatus.dataset.tone = tone;
+      else delete dismissStatus.dataset.tone;
+    };
+
+    const go = bar?.querySelector("[data-answer=go]");
+    const goText = bar?.querySelector(".mv-go-text");
+    const note = bar?.querySelector("textarea[name=note]");
+    const status = bar?.querySelector(".mv-answer-status");
     const radios = [...article.querySelectorAll("input.mv-opt-input")];
     const chosen = () => radios.find((r) => r.checked);
 
@@ -498,34 +576,40 @@
       if (c) schedulePrefetch(0);
     };
 
-    radios.forEach((r) => r.addEventListener("change", refresh, { signal }));
-    note.addEventListener("input", () => {
-      prepared = null;
-      if (chosen()) schedulePrefetch(220);
-    }, { signal });
+    if (bar && go && goText && note) {
+      radios.forEach((r) => r.addEventListener("change", refresh, { signal }));
+      note.addEventListener("input", () => {
+        prepared = null;
+        if (chosen()) schedulePrefetch(220);
+      }, { signal });
 
-    // Number keys pick an option; Cmd or Ctrl with Enter answers.
-    document.addEventListener("keydown", (e) => {
-      if (e.target instanceof HTMLTextAreaElement || (e.target instanceof HTMLInputElement && e.target.type === "text")) {
-        if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !go.disabled) go.click();
-        return;
-      }
-      const n = Number(e.key);
-      if (n >= 1 && n <= radios.length && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        radios[n - 1].checked = true;
-        radios[n - 1].focus();
-        refresh();
-      } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !go.disabled) {
-        go.click();
-      }
-    }, { signal });
+      // Number keys pick an option; Cmd or Ctrl with Enter answers.
+      document.addEventListener("keydown", (e) => {
+        if (e.target instanceof HTMLTextAreaElement || (e.target instanceof HTMLInputElement && e.target.type === "text")) {
+          if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !go.disabled && e.target === note) go.click();
+          return;
+        }
+        const n = Number(e.key);
+        if (n >= 1 && n <= radios.length && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          radios[n - 1].checked = true;
+          radios[n - 1].focus();
+          refresh();
+        } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !go.disabled) {
+          go.click();
+        }
+      }, { signal });
+    }
 
-    refresh();
+    if (bar && go && goText && note) {
+      refresh();
+    }
 
     const lock = (on) => {
       radios.forEach((r) => (r.disabled = on));
-      note.disabled = on;
-      go.disabled = on || !chosen();
+      if (note) note.disabled = on;
+      if (go) go.disabled = on || !chosen();
+      if (dismissInput) dismissInput.disabled = on;
+      if (dismissGo) dismissGo.disabled = on;
     };
 
     const completeWithAssertion = async (begin, cred, c) => {
@@ -578,7 +662,7 @@
       }
     };
 
-    go.addEventListener("click", () => {
+    if (go) go.addEventListener("click", () => {
       const c = chosen();
       if (!c) return;
       if (!window.PublicKeyCredential || !navigator.credentials?.get) {
@@ -617,6 +701,133 @@
           .catch(handleErr);
       }
     }, { signal });
+
+    if (dismissBar && dismissGo && dismissInput) {
+      let preparedDismiss = null;
+      let dismissTimer = null;
+      let dismissSeq = 0;
+
+      const dismissKey = () => JSON.stringify([ledger, handle, hash, dismissInput.value.trim()]);
+
+      const prefetchDismiss = () => {
+        if (!dismissBar.open || !window.PublicKeyCredential) return;
+        const key = dismissKey();
+        if (preparedDismiss && preparedDismiss.key === key && Date.now() - preparedDismiss.at < 50000) return;
+        const seq = ++dismissSeq;
+        post("/owner/dismiss/begin", { ledger, handle, hash, note: dismissInput.value }, signal)
+          .then((begin) => {
+            if (signal.aborted || seq !== dismissSeq) return;
+            if (dismissKey() === key) preparedDismiss = { key, begin, at: Date.now() };
+          })
+          .catch(() => {});
+      };
+
+      const scheduleDismissPrefetch = (delayMs) => {
+        if (dismissTimer) clearTimeout(dismissTimer);
+        if (delayMs === 0) prefetchDismiss();
+        else dismissTimer = setTimeout(prefetchDismiss, delayMs);
+      };
+
+      signal.addEventListener("abort", () => {
+        if (dismissTimer) clearTimeout(dismissTimer);
+      });
+
+      dismissBar.addEventListener("toggle", () => {
+        if (dismissBar.open) scheduleDismissPrefetch(0);
+      }, { signal });
+
+      dismissInput.addEventListener("input", () => {
+        preparedDismiss = null;
+        if (dismissBar.open) scheduleDismissPrefetch(220);
+      }, { signal });
+
+      const completeDismiss = async (begin, cred) => {
+        const r = cred.response;
+        let done;
+        try {
+          done = await post("/owner/dismiss/finish", {
+            nonce: begin.nonce,
+            assertion: {
+              credential: b64u(cred.rawId),
+              client_data: b64u(r.clientDataJSON),
+              authenticator_data: b64u(r.authenticatorData),
+              signature: b64u(r.signature),
+            },
+          });
+        } catch (e) {
+          if (signal.aborted) {
+            renderFailureToast(askTitle, askUrl, e?.message, true);
+            return;
+          }
+          throw e;
+        }
+        if (!done || !done.id) throw new Error("server returned an incomplete dismiss receipt");
+        const offset = (typeof done.now_ms === "number" ? done.now_ms : Date.now()) - Date.now();
+        renderToast({
+          id: done.id,
+          verb: "ask.dismiss",
+          ledger,
+          handle,
+          title: askTitle,
+          option: "dismiss",
+          optionLabel: "Dismissed without answer",
+          url: askUrl,
+          applies_at_ms: done.applies_at_ms,
+          signed_local_ms: Date.now(),
+          offset,
+        }, done);
+
+        window.__maestroInvalidate?.();
+        if (signal.aborted) return;
+
+        const nextUrl = findNextDecisionUrl(ledger, handle);
+        if (nextUrl && typeof window.__maestroNavigate === "function") {
+          window.__maestroNavigate(nextUrl);
+        } else if (nextUrl) {
+          location.assign(nextUrl);
+        } else {
+          sayDismiss("Dismissed without answer. Archiving in background. You can undo from the notification.", "success");
+        }
+      };
+
+      dismissGo.addEventListener("click", () => {
+        if (!window.PublicKeyCredential || !navigator.credentials?.get) {
+          sayDismiss("This browser cannot sign with a passkey.", "danger");
+          return;
+        }
+        const key = dismissKey();
+        const ready = preparedDismiss && preparedDismiss.key === key && Date.now() - preparedDismiss.at < 60000
+          ? preparedDismiss.begin : null;
+        preparedDismiss = null;
+
+        lock(true);
+        sayDismiss("Confirm dismissal with Touch ID or Face ID.", "info");
+
+        const handleErr = (e) => {
+          if (signal.aborted || e?.name === "AbortError") return;
+          lock(false);
+          sayDismiss(e?.name === "NotAllowedError" ? "Cancelled. Nothing was written." : (e?.message || "Could not sign."), "danger");
+          scheduleDismissPrefetch(0);
+        };
+
+        if (ready) {
+          navigator.credentials.get({ publicKey: buildPublicKeyOptions(ready), signal })
+            .then((cred) => {
+              if (!cred) throw new Error("passkey returned no assertion");
+              return completeDismiss(ready, cred);
+            })
+            .catch(handleErr);
+        } else {
+          post("/owner/dismiss/begin", { ledger, handle, hash, note: dismissInput.value }, signal)
+            .then((begin) => navigator.credentials.get({ publicKey: buildPublicKeyOptions(begin), signal })
+              .then((cred) => {
+                if (!cred) throw new Error("passkey returned no assertion");
+                return completeDismiss(begin, cred);
+              }))
+            .catch(handleErr);
+        }
+      }, { signal });
+    }
   };
 
   mountDecision();

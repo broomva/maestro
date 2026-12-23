@@ -101,6 +101,8 @@ fn router_with_push(
         .route("/owner/flow/abandon/finish", post(answer_finish))
         .route("/owner/answer/begin", post(answer_begin))
         .route("/owner/answer/finish", post(answer_finish))
+        .route("/owner/dismiss/begin", post(dismiss_begin))
+        .route("/owner/dismiss/finish", post(dismiss_finish))
         .route("/owner/answer/undo", post(answer_undo))
         .route("/owner/answer/{id}", get(answer_receipt))
         .route("/decisions", get(decisions))
@@ -661,6 +663,52 @@ async fn answer_finish(State(web): State<Web>, uri: Uri, headers: HeaderMap, bod
     let owner = owner.clone();
     let done = tokio::task::spawn_blocking(move || owner.answer_finish(&req.nonce, &req.assertion, now)).await;
     let Ok(done) = done else { return refusal(StatusCode::INTERNAL_SERVER_ERROR, "the answer did not finish") };
+    match done {
+        Ok(r) => {
+            let mut v = serde_json::to_value(&r).unwrap_or_default();
+            v["now_ms"] = json!(now.as_millisecond());
+            json_reply(StatusCode::OK, v)
+        }
+        Err(e) => refusal(StatusCode::FORBIDDEN, e),
+    }
+}
+
+async fn dismiss_begin(State(web): State<Web>, uri: Uri, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let owner = match owner_admitted(&web, &uri, &headers, true) {
+        Ok(o) => o.clone(),
+        Err(r) => return r,
+    };
+    let req: crate::owner_web::DismissBegin = match body_of(&body) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let server = web.server.clone();
+    let done = tokio::task::spawn_blocking(move || owner.dismiss_begin(&server.store(), &req)).await;
+    match done {
+        Ok(Ok(v)) => json_reply(StatusCode::OK, v),
+        Ok(Err(e)) => refusal(StatusCode::CONFLICT, e),
+        Err(_) => refusal(StatusCode::INTERNAL_SERVER_ERROR, "the check did not finish"),
+    }
+}
+
+async fn dismiss_finish(State(web): State<Web>, uri: Uri, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let owner = match owner_admitted(&web, &uri, &headers, true) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    #[derive(serde::Deserialize)]
+    struct Req {
+        nonce: String,
+        assertion: crate::passkey::Assertion,
+    }
+    let req: Req = match body_of(&body) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let now = jiff::Timestamp::now();
+    let owner = owner.clone();
+    let done = tokio::task::spawn_blocking(move || owner.dismiss_finish(&req.nonce, &req.assertion, now)).await;
+    let Ok(done) = done else { return refusal(StatusCode::INTERNAL_SERVER_ERROR, "the dismiss did not finish") };
     match done {
         Ok(r) => {
             let mut v = serde_json::to_value(&r).unwrap_or_default();

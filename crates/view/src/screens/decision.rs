@@ -96,8 +96,31 @@ fn tried(entry: &Value) -> (Option<Rung>, String) {
 
 /// The decision's full body. `landing`: whether its answer waits to land (read for open asks).
 /// `ambiguous`: its handle names more than one ask in its ledger, which the owner path refuses.
+fn expiry_label(raw: &str, at: jiff::Timestamp) -> String {
+    let Ok(ts) = raw.trim().parse::<jiff::Timestamp>() else {
+        return raw.to_string();
+    };
+    let utc = ts.strftime("%Y-%m-%d %H:%M UTC").to_string();
+    let delta = ts.as_second() - at.as_second();
+    if delta <= 0 {
+        return utc;
+    }
+    if delta < 60 {
+        format!("in <1m ({utc})")
+    } else if delta < 3600 {
+        format!("in {}m ({utc})", delta / 60)
+    } else if delta <= 172_800 {
+        format!("in {}h ({utc})", delta / 3600)
+    } else {
+        utc
+    }
+}
+
 pub(crate) fn body(cx: &Ctx, lf: &LedgerFile, a: &Ask, landing: Landing, ambiguous: bool) -> Markup {
     let state = a.state();
+    let now_us = maestro_store::views::timestamp_us(cx.at);
+    let expired = a.is_expired_at(now_us);
+    let valid_expiry = a.expires_at.as_deref().filter(|_| a.expires_at_us().is_some());
     // The web page takes the answer in place (BRO-4042): the options become choices.
     let answering = answerable(cx, a, state, landing, ambiguous) == Some(&Owner::Ready);
     let rich = rich::of(a);
@@ -114,9 +137,18 @@ pub(crate) fn body(cx: &Ctx, lf: &LedgerFile, a: &Ask, landing: Landing, ambiguo
                 }
                 @if a.blocking { span class="mv-dchip" data-tone="attention" { "Blocking" } }
                 @else { span class="mv-dchip" data-tone="warning" { "Not blocking" } }
+                @if expired {
+                    span class="mv-dchip" data-tone="warning" data-expired="true" { "Expired" }
+                } @else if state == AskState::Open {
+                    @if let Some(exp) = valid_expiry {
+                        span class="mv-dchip" data-tone="warning" data-expires-at=(exp) {
+                            "Expires " time datetime=(exp) { (expiry_label(exp, cx.at)) }
+                        }
+                    }
+                }
             }
             p class="mv-dtitle" { (a.title()) }
-            @if state == AskState::Open && cx.filed(lf, a) {
+            @if state == AskState::Open && !expired && cx.filed(lf, a) {
                 p class="mv-callout" { "Filed and waiting to land on main." }
             }
             @if a.blocking && !a.gates.is_empty() {
@@ -138,7 +170,7 @@ pub(crate) fn body(cx: &Ctx, lf: &LedgerFile, a: &Ask, landing: Landing, ambiguo
             @if !a.options.is_empty() {
                 // "Choose one" only where the owner path is offered, as the answer bar is.
                 h3 class="mv-label bv-meta" {
-                    @if state == AskState::Open && landing == Landing::NotSeen && !ambiguous { "Choose one" } @else { "Options" }
+                    @if state == AskState::Open && !expired && landing == Landing::NotSeen && !ambiguous { "Choose one" } @else { "Options" }
                 }
                 ol class="mv-dopts" {
                     @for o in &a.options {
@@ -170,7 +202,7 @@ pub(crate) fn body(cx: &Ctx, lf: &LedgerFile, a: &Ask, landing: Landing, ambiguo
                 }
             }
             // What silence does is said only while the ask waits on the owner.
-            @if state == AskState::Open && landing == Landing::NotSeen {
+            @if state == AskState::Open && !expired && landing == Landing::NotSeen {
                 @if let Some(d) = &a.default {
                     p class="mv-callout" data-tone="warning" { "If you don't answer: " bdi { (d) } }
                 } @else if let Some(why) = &a.no_default_because {
@@ -352,10 +384,53 @@ fn delivery_route(route: &crate::render::AnswerRoute) -> Markup {
 }
 
 /// Whether this decision takes the owner's answer on this page: `None` where it does not (the
-/// App, an ask that is not open, waiting to land, unknown or ambiguous, or one with no options).
+/// App, an ask that is not open or expired, waiting to land, unknown or ambiguous, or one with no options).
 fn answerable<'c>(cx: &'c Ctx, a: &Ask, state: AskState, landing: Landing, ambiguous: bool) -> Option<&'c Owner> {
     let owner = cx.web.as_ref()?;
-    (state == AskState::Open && landing == Landing::NotSeen && !ambiguous && !a.options.is_empty()).then_some(owner)
+    let now_us = maestro_store::views::timestamp_us(cx.at);
+    (state == AskState::Open
+        && !a.is_expired_at(now_us)
+        && landing == Landing::NotSeen
+        && !ambiguous
+        && !a.options.is_empty())
+    .then_some(owner)
+}
+
+/// Whether this decision can be dismissed without an answer on this page (works even when the ask
+/// declares no options).
+fn dismissable<'c>(cx: &'c Ctx, a: &Ask, state: AskState, landing: Landing, ambiguous: bool) -> Option<&'c Owner> {
+    let owner = cx.web.as_ref()?;
+    let now_us = maestro_store::views::timestamp_us(cx.at);
+    (state == AskState::Open && !a.is_expired_at(now_us) && landing == Landing::NotSeen && !ambiguous).then_some(owner)
+}
+
+/// Secondary passkey-signed dismiss disclosure: collapsed by default and visually separated from
+/// the primary answer action so it cannot be tapped accidentally.
+fn dismiss_disclosure() -> Markup {
+    html! {
+        details class="mv-dismiss" data-dismiss-bar="true" {
+            summary class="mv-dismiss-toggle" { "Dismiss without answer…" }
+            div class="mv-dismiss-body" {
+                p class="mv-dismiss-hint bv-meta" {
+                    "Archives this ask without sending an answer to any agent thread."
+                }
+                label class="mv-dismiss-reason" {
+                    span class="mv-sr" { "Reason for dismissing (optional)" }
+                    input class="mv-dismiss-input" type="text" name="dismiss_reason" maxlength="2000"
+                        placeholder="Optional reason (defaults to 'dismissed by owner')";
+                }
+                div class="mv-dismiss-row" {
+                    button class="mv-dismiss-go" type="button" data-dismiss="go" {
+                        "Dismiss without answer"
+                    }
+                    p class="mv-answer-how" {
+                        "Signed with your passkey and archived in the ledger. You can undo for 8 seconds."
+                    }
+                }
+                p class="mv-dismiss-status" role="status" aria-live="polite" {}
+            }
+        }
+    }
 }
 
 /// The answer bar of the web page: a note, the answer button that names the chosen option, and
@@ -379,6 +454,7 @@ fn answer_bar(lf: &LedgerFile, a: &Ask, owner: &Owner) -> Markup {
                     }
                 }
                 p class="mv-answer-status" role="status" aria-live="polite" {}
+                (dismiss_disclosure())
             },
             Owner::Enroll => div class="mv-control mv-answerbar mv-answer" {
                 p class="mv-answer-cta" { "Answering here needs your passkey. " a href="/owner" { "Set up your passkey" } " once, on this device." }
@@ -399,15 +475,23 @@ fn answer_bar(lf: &LedgerFile, a: &Ask, owner: &Owner) -> Markup {
 }
 
 fn outcome(cx: &Ctx, lf: &LedgerFile, a: &Ask, state: AskState, landing: Landing) -> Markup {
+    let now_us = maestro_store::views::timestamp_us(cx.at);
+    let expired = a.is_expired_at(now_us);
     if let Some(owner) = answerable(cx, a, state, landing, false) {
         return answer_bar(lf, a, owner);
     }
+    if dismissable(cx, a, state, landing, false) == Some(&Owner::Ready) {
+        return html! {
+            div class="mv-control mv-answerbar mv-answer" {
+                p class="mv-answer-cta" { "This ask declares no options to choose from." }
+                (dismiss_disclosure())
+            }
+        };
+    }
     // Outside the web pages, an open decision opens on the secure page to be answered there.
-    if let Some(origin) = cx
-        .answer_origin
-        .as_deref()
-        .filter(|_| cx.web.is_none() && state == AskState::Open && landing == Landing::NotSeen && !a.options.is_empty())
-    {
+    if let Some(origin) = cx.answer_origin.as_deref().filter(|_| {
+        cx.web.is_none() && state == AskState::Open && !expired && landing == Landing::NotSeen && !a.options.is_empty()
+    }) {
         let url = format!("{origin}/decisions/{}/{}", super::web::segment(&lf.file), super::web::segment(a.handle()));
         return html! {
             div class="mv-control mv-answerbar mv-answer mv-answer-away" {
@@ -441,7 +525,21 @@ fn outcome(cx: &Ctx, lf: &LedgerFile, a: &Ask, state: AskState, landing: Landing
                 @if let Some(at) = &a.answered_at { " · " bdi { (at) } }
             }
         } @else if state == AskState::Archived {
-            p class="mv-callout" { "Archived" @if let Some(s) = &a.status { ": " bdi { (s) } } "." }
+            @let reason = a.extra.get("archived_reason").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            @let at = a.extra.get("archived_at").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+            p class="mv-callout" {
+                "Archived"
+                @if let Some(r) = reason { ": " bdi { (r) } }
+                @else if let Some(s) = &a.status { ": " bdi { (s) } }
+                @if let Some(at) = at { " · " bdi { (at) } }
+                "."
+            }
+        } @else if expired {
+            p class="mv-callout" data-tone="warning" data-expired="true" {
+                "Expired"
+                @if let Some(exp) = &a.expires_at { " at " time datetime=(exp) { (exp) } }
+                ". No longer waiting for an answer."
+            }
         } @else if let Some(t) = cx.answer_thread.as_ref().filter(|_| a.class != Some(AskClass::Idea) && !a.options.is_empty()) {
             (handoff(cx, lf, a, t))
         } @else {

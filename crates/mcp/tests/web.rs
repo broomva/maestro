@@ -384,3 +384,85 @@ async fn without_a_secure_origin_the_decision_says_why_it_takes_no_answer() {
     assert_eq!(r.status, 503);
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn dismiss_web_routes_require_same_origin_json_and_decision_renders_secondary_dismiss_control() {
+    let d = tempfile::tempdir().unwrap();
+    let (addr, cancel, _) = start_owner(d.path(), "http://localhost:7181", true).await;
+
+    // Decision page offers secondary collapsed dismiss control alongside answer bar.
+    let page = send(addr, "GET", "/decisions/demo-arc.yaml/merge-now", "localhost:7181", &[]).await;
+    assert_page(&page, "dismiss control", "/decisions");
+    assert!(page.body.contains(r#"data-dismiss-bar="true""#), "missing dismiss disclosure");
+    assert!(page.body.contains(r#"data-dismiss="go""#), "missing dismiss button");
+    assert!(page.body.contains("Dismiss without answer"), "missing dismiss label");
+
+    let body = r#"{"ledger":"demo-arc.yaml","handle":"merge-now","hash":"stale","note":"skip"}"#;
+    let json = ("Content-Type", "application/json");
+    let mine = ("Origin", "http://localhost:7181");
+    let begin = |h: Vec<(&'static str, &'static str)>| async move {
+        let mut h = h;
+        h.push(("x-body", body));
+        send(addr, "POST", "/owner/dismiss/begin", "localhost:7181", &h).await
+    };
+    assert_eq!(begin(vec![("Origin", "https://evil.example"), json]).await.status, 403);
+    assert_eq!(begin(vec![json]).await.status, 403);
+    assert_eq!(begin(vec![mine, ("Content-Type", "text/plain")]).await.status, 403);
+    let stale = begin(vec![mine, json]).await;
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    assert!(stale.body.contains("changed since you opened it"), "{}", stale.body);
+
+    let fin = r#"{"nonce":"never","assertion":{"credential":"Y3JlZA","client_data":"e30","authenticator_data":"AA","signature":"AA"}}"#;
+    let r = send(addr, "POST", "/owner/dismiss/finish", "localhost:7181", &[mine, json, ("x-body", fin)]).await;
+    assert_eq!(r.status, 403, "{}", r.body);
+    cancel.cancel();
+}
+
+#[test]
+fn mcp_needs_and_asks_list_handle_expires_at_past_future_and_malformed() {
+    let dir = tempfile::tempdir().unwrap();
+    let asks = dir.path().join("workspace/.broomva/asks");
+    std::fs::create_dir_all(&asks).unwrap();
+    std::fs::write(
+        asks.join("ttl.yaml"),
+        "\
+asks:
+  - id: past-ask
+    ask: Past TTL ask
+    blocking: true
+    expires_at: \"2020-01-01T00:00:00Z\"
+  - id: future-ask
+    ask: Future TTL ask
+    blocking: true
+    expires_at: \"2099-01-01T00:00:00Z\"
+  - id: malformed-ask
+    ask: Malformed TTL ask
+    blocking: true
+    expires_at: \"not-valid\"
+",
+    )
+    .unwrap();
+    let store = Store::new(Paths::under(dir.path()), TreeSource::WorkingTree);
+
+    let needs = maestro_mcp::call(&store, "maestro_needs_list", serde_json::json!({})).unwrap();
+    let need_ids: Vec<&str> =
+        needs["data"].as_array().unwrap().iter().filter_map(|n| n["ask"]["id"].as_str()).collect();
+    assert!(!need_ids.contains(&"past-ask"), "expired ask must be excluded from needs_list: {need_ids:?}");
+    assert!(need_ids.contains(&"future-ask"));
+    assert!(need_ids.contains(&"malformed-ask"), "malformed expires_at must fail closed");
+
+    let open = maestro_mcp::call(&store, "maestro_asks_list", serde_json::json!({ "state": "open" })).unwrap();
+    let open_ids: Vec<&str> = open["asks"].as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(open_ids, vec!["future-ask", "malformed-ask"]);
+
+    let archived = maestro_mcp::call(&store, "maestro_asks_list", serde_json::json!({ "state": "archived" })).unwrap();
+    let arch_rows = archived["asks"].as_array().unwrap();
+    assert_eq!(arch_rows.len(), 1);
+    assert_eq!(arch_rows[0]["id"], "past-ask");
+    assert_eq!(arch_rows[0]["expired"], true);
+
+    let expired = maestro_mcp::call(&store, "maestro_asks_list", serde_json::json!({ "state": "expired" })).unwrap();
+    let exp_rows = expired["asks"].as_array().unwrap();
+    assert_eq!(exp_rows.len(), 1);
+    assert_eq!(exp_rows[0]["id"], "past-ask");
+}

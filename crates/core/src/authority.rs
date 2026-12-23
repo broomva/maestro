@@ -57,6 +57,8 @@ impl Principal {
 pub enum OwnerVerb {
     #[serde(rename = "ask.answer")]
     AskAnswer,
+    #[serde(rename = "ask.dismiss")]
+    AskDismiss,
     #[serde(rename = "flow.abandon")]
     AbandonFlow,
     #[serde(rename = "approval.decide")]
@@ -76,8 +78,9 @@ pub enum OwnerVerb {
 }
 
 impl OwnerVerb {
-    pub const ALL: [OwnerVerb; 9] = [
+    pub const ALL: [OwnerVerb; 10] = [
         Self::AskAnswer,
+        Self::AskDismiss,
         Self::AbandonFlow,
         Self::ApprovalDecide,
         Self::WorkVerdict,

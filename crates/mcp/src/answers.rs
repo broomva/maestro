@@ -46,6 +46,18 @@ impl Intent {
         }
     }
 
+    pub fn dismiss(ledger: &str, handle: &str, hash: &str, note: Option<&str>) -> Self {
+        let note = note.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+        Intent {
+            verb: "ask.dismiss".into(),
+            ledger: ledger.into(),
+            handle: handle.into(),
+            hash: hash.into(),
+            option: String::new(),
+            note,
+        }
+    }
+
     pub fn abandon(instance: &str, reason: &str) -> Self {
         Intent {
             verb: "flow.abandon".into(),
@@ -407,15 +419,20 @@ pub fn write(w: &Writer, r: &Receipt, assertion: &Assertion, nonce: &str, by: &s
     let rel = format!("{}/{}", w.asks, r.intent.ledger);
     let path = w.checkout.join(&rel);
     let source = std::fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
-    let answer = maestro_store::answer::Answer {
-        option: &r.intent.option,
-        note: r.intent.note.as_deref(),
-        by,
-        at: &r.signed_at,
-    };
     let select = maestro_store::answer::Select { handle: &r.intent.handle };
-    let edited =
-        maestro_store::answer::answered(&source, &rel, &select, &r.intent.hash, &answer).map_err(|e| e.to_string())?;
+    let is_dismiss = r.intent.verb == "ask.dismiss";
+    let edited = if is_dismiss {
+        let dismiss = maestro_store::answer::Dismiss { reason: r.intent.note.as_deref(), at: &r.signed_at };
+        maestro_store::answer::dismissed(&source, &rel, &select, &r.intent.hash, &dismiss).map_err(|e| e.to_string())?
+    } else {
+        let answer = maestro_store::answer::Answer {
+            option: &r.intent.option,
+            note: r.intent.note.as_deref(),
+            by,
+            at: &r.signed_at,
+        };
+        maestro_store::answer::answered(&source, &rel, &select, &r.intent.hash, &answer).map_err(|e| e.to_string())?
+    };
     // The validator of record has the last word, and without it nothing is written. As Maestro's
     // ask writer does, the answer is refused for any error the ledger did not already have.
     let validate = |text: &str| -> Result<Vec<String>, String> {
@@ -440,14 +457,24 @@ pub fn write(w: &Writer, r: &Receipt, assertion: &Assertion, nonce: &str, by: &s
         ));
     }
     let proof = serde_json::json!({ "intent": r.intent.canonical(), "nonce": nonce, "assertion": assertion });
-    let message = format!(
-        "answers: {}#{} -> {}\n\nThe owner answered with a passkey; Maestro wrote it (BRO-4042).\n\nMaestro-Answer: {}\nMaestro-Owner-Proof: {}\n",
-        r.intent.ledger,
-        r.intent.handle,
-        r.intent.option,
-        r.id,
-        serde_json::to_string(&proof).unwrap_or_default()
-    );
+    let message = if is_dismiss {
+        format!(
+            "answers: dismiss {}#{}\n\nThe owner dismissed this ask without an answer using a passkey; Maestro archived it.\n\nMaestro-Answer: {}\nMaestro-Owner-Proof: {}\n",
+            r.intent.ledger,
+            r.intent.handle,
+            r.id,
+            serde_json::to_string(&proof).unwrap_or_default()
+        )
+    } else {
+        format!(
+            "answers: {}#{} -> {}\n\nThe owner answered with a passkey; Maestro wrote it (BRO-4042).\n\nMaestro-Answer: {}\nMaestro-Owner-Proof: {}\n",
+            r.intent.ledger,
+            r.intent.handle,
+            r.intent.option,
+            r.id,
+            serde_json::to_string(&proof).unwrap_or_default()
+        )
+    };
     maestro_store::ledger::commit_and_push(&w.shared(), &rel, &message, edited.as_bytes())
 }
 
@@ -730,7 +757,12 @@ pub fn apply(w: &Writer, book: &Book, id: &str, assertion: &Assertion, nonce: &s
         Ok(commit) => {
             r.stage = Stage::Written;
             r.commit = Some(commit.clone());
-            if let Some((woke, delivery)) = prior_notified(&w.owner_dir, id) {
+            if r.intent.verb == "ask.dismiss" {
+                // Dismissing closes the ask in the ledger without routing a fake answer into any agent thread.
+                r.delivery = Some(DeliveryStatus::WrittenOnly);
+                book.put(r.clone());
+                let _ = log(&w.owner_dir, &r);
+            } else if let Some((woke, delivery)) = prior_notified(&w.owner_dir, id) {
                 r.woke = Some(woke);
                 r.delivery = Some(delivery);
                 book.put(r.clone());
@@ -1159,5 +1191,51 @@ mod tests {
 
         let logged = std::fs::read_to_string(&log_file).unwrap();
         assert!(logged.contains("Fallback triage:"), "fallback message must carry triage instruction");
+    }
+    #[test]
+    fn dismiss_writes_archived_to_ledger_and_never_wakes_any_t3_thread() {
+        let (_ws, _owner, mut w) = workspace(Some(true));
+        let log_dir = tempfile::tempdir().unwrap();
+        let t3_log = log_dir.path().join("t3-calls.log");
+        let fake_t3 = log_dir.path().join("fake-t3");
+        write_executable(&fake_t3, &format!("#!/bin/sh\necho \"CALLED:$*\" >> '{}'\nexit 0\n", t3_log.display()));
+        w.t3 = Some(T3::Fixed(fake_t3));
+        w.fallback_thread = Some("meta-fallback".into());
+
+        let mut paths = maestro_store::Paths::under(_ws.path());
+        paths.workspace = w.workspace.clone();
+        let ws_store = maestro_store::Store::new(paths.clone(), maestro_store::TreeSource::WorkingTree);
+        let ledger = ws_store.ask_ledger("t.yaml").unwrap().unwrap();
+        let ask_a = &ledger.asks[0];
+        let intent = Intent::dismiss("t.yaml", ask_a.handle(), &ask_a.hash(), Some("superseded by owner"));
+        let mut r = receipt(intent.clone(), 0);
+        r.label = "Dismissed without answer".into();
+        let nonce = crate::passkey::nonce();
+        let challenge = crate::passkey::challenge(&intent.canonical(), &nonce);
+        let assertion = crate::passkey::tests::sign(&challenge);
+
+        let book = Book::default();
+        book.put(r.clone());
+        apply(&w, &book, &r.id, &assertion, &nonce, "owner via passkey", Some("t3:env/thread-1"));
+
+        let final_r = book.get(&r.id).unwrap();
+        assert_eq!(final_r.stage, Stage::Written, "error: {:?}", final_r.error);
+        assert!(final_r.commit.is_some());
+        assert_eq!(final_r.woke, None, "dismiss must never wake origin or fallback T3 thread");
+        assert_eq!(final_r.delivery, Some(DeliveryStatus::WrittenOnly));
+        assert!(!t3_log.exists(), "T3 CLI must never be invoked for ask.dismiss");
+
+        // Verify the committed ledger on maestro/ledger holds archived keys and no answer keys.
+        let commit = final_r.commit.as_deref().unwrap();
+        let mut co_paths = paths;
+        co_paths.workspace = w.checkout.clone();
+        let co_store = maestro_store::Store::new(co_paths, maestro_store::TreeSource::GitRev(commit.into()));
+        let parsed = co_store.ask_ledger("t.yaml").unwrap().unwrap();
+        assert_eq!(parsed.asks[0].state(), maestro_core::ask::AskState::Archived);
+        assert_eq!(parsed.asks[0].status.as_deref(), Some("archived"));
+        assert_eq!(parsed.asks[0].extra.get("archived_reason").and_then(|v| v.as_str()), Some("superseded by owner"));
+        assert_eq!(parsed.asks[0].extra.get("archived_at").and_then(|v| v.as_str()), Some("2026-11-20T23:00:00Z"));
+        assert!(parsed.asks[0].answer.is_none() && parsed.asks[0].answer_option.is_none());
+        assert_eq!(parsed.asks[1].state(), maestro_core::ask::AskState::Open);
     }
 }

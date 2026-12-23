@@ -105,7 +105,7 @@ fn no_tool_maps_to_an_owner_verb() {
         }
         for word in [
             "answer", "approve", "allow", "deny", "dispatch", "verdict", "undo", "review", "decide", "resolve",
-            "withdraw", "archive", "default",
+            "withdraw", "archive", "dismiss", "default",
         ] {
             assert!(!spec.name.split('_').any(|w| w == word), "{} reads as an owner verb", spec.name);
         }

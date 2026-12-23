@@ -25,14 +25,28 @@ pub fn now() -> jiff::Timestamp {
     jiff::Timestamp::now()
 }
 
-/// Holds on the owner from on-disk data: open blocking asks, and queued work only
+/// UTC epoch microseconds for `at`, matching [`maestro_core::ask::Ask::is_expired_at`].
+pub fn timestamp_us(at: jiff::Timestamp) -> i64 {
+    at.as_second().saturating_mul(1_000_000).saturating_add(i64::from(at.subsec_nanosecond() / 1_000))
+}
+
+/// Holds on the owner from on-disk data: open non-expired blocking asks, and queued work only
 /// the owner may start (`onlyYouStart`). Work paused on a permission prompt is a
 /// hold too, but that prompt is live surface state and joins with surface adapters.
 pub fn needs(asks: &[LedgerFile], work: &[WorkItem]) -> Vec<Need> {
+    needs_at(asks, work, now())
+}
+
+/// [`needs`] evaluated at an explicit timestamp `at` for deterministic expiry checks.
+pub fn needs_at(asks: &[LedgerFile], work: &[WorkItem], at: jiff::Timestamp) -> Vec<Need> {
+    let now_us = timestamp_us(at);
     let mut out = Vec::new();
     for lf in asks {
         for ask in &lf.ledger.asks {
             if ask.state() != AskState::Open || !ask.blocking {
+                continue;
+            }
+            if ask.is_expired_at(now_us) {
                 continue;
             }
             let r = AskRef { ledger: lf.file.clone(), id: ask.handle().to_string() };
@@ -406,9 +420,17 @@ pub fn unlanded(store: &Store, _at_rev: &[LedgerFile]) -> Section<Vec<Waiting>> 
 }
 
 pub fn ask_counts(asks: &[LedgerFile]) -> AskCounts {
+    ask_counts_at(asks, now())
+}
+
+/// [`ask_counts`] evaluated at an explicit timestamp `at`: open asks past a valid `expires_at`
+/// are excluded from `open` / `open_blocking` and counted under `archived`.
+pub fn ask_counts_at(asks: &[LedgerFile], at: jiff::Timestamp) -> AskCounts {
+    let now_us = timestamp_us(at);
     let mut c = AskCounts { ledgers: asks.len(), ..Default::default() };
     for ask in asks.iter().flat_map(|l| &l.ledger.asks) {
         match ask.state() {
+            AskState::Open if ask.is_expired_at(now_us) => c.archived += 1,
             AskState::Open => {
                 c.open += 1;
                 c.open_blocking += usize::from(ask.blocking);
@@ -454,6 +476,11 @@ impl Reads {
 
     /// Needs are unknown when the asks are unread, and a lower bound when anything they read is partial.
     pub fn needs(&self) -> Section<Vec<Need>> {
+        self.needs_at(now())
+    }
+
+    /// [`Self::needs`] evaluated at `at`.
+    pub fn needs_at(&self, at: jiff::Timestamp) -> Section<Vec<Need>> {
         let mut errors = self.asks.errors.clone();
         errors.extend(self.work.errors.clone());
         let source = format!("{} + {}", self.asks.source, self.work.source);
@@ -463,7 +490,7 @@ impl Reads {
                 if self.work.data.is_none() && errors.is_empty() {
                     errors.push(maestro_core::SourceError { at: self.work.source.clone(), reason: "unread".into() });
                 }
-                Section::partial(source, needs(asks, self.work.data.as_deref().unwrap_or_default()), errors)
+                Section::partial(source, needs_at(asks, self.work.data.as_deref().unwrap_or_default(), at), errors)
             }
         }
     }
@@ -494,6 +521,7 @@ fn asks_with_unlanded(
     store: &Store,
     asks: &Section<Vec<LedgerFile>>,
     waiting: &Section<Vec<Waiting>>,
+    at: jiff::Timestamp,
 ) -> Section<AskCounts> {
     let whole_tree = asks.errors.is_empty();
     let mut section = asks.as_ref().map(|a| {
@@ -501,7 +529,7 @@ fn asks_with_unlanded(
         // read may hold an answer, or shadow one by its key. Never a bound that may be false.
         let whole = whole_tree && waiting.errors.is_empty();
         let count = waiting.data.as_ref().map(Vec::len).filter(|_| whole && !store.reads_worktree());
-        (AskCounts { unlanded: count, ..ask_counts(a) }, waiting.errors.clone())
+        (AskCounts { unlanded: count, ..ask_counts_at(a, at) }, waiting.errors.clone())
     });
     let local_errors = section.data.as_mut().map(|(_, e)| std::mem::take(e)).unwrap_or_default();
     section.errors.extend(local_errors);
@@ -529,8 +557,8 @@ pub fn snapshot_with_waiting(
         generated_at: at.to_string(),
         workspace: store.paths.workspace.display().to_string(),
         tree: store.tree.label("").trim_end_matches(':').to_string(),
-        needs: reads.needs(),
-        asks: asks_with_unlanded(store, &reads.asks, waiting),
+        needs: reads.needs_at(at),
+        asks: asks_with_unlanded(store, &reads.asks, waiting, at),
         work: reads.work.as_ref().map(|w| work_counts(w)),
         loops: reads.loop_rows(at),
         initiatives: reads.initiatives.as_ref().map(|v| v.iter().filter(|i| i.status.is_live()).cloned().collect()),
@@ -1355,7 +1383,7 @@ pub fn context(store: &Store, mut scope: ContextScope) -> ContextPacket {
             .flatten()
             .flat_map(|lf| lf.ledger.asks.iter().map(move |a| (lf, a)))
             .filter(|(lf, a)| {
-                a.state() == AskState::Open && !a.blocking && in_scope(Some(&lf.file), a.project.as_ref())
+                a.is_open_at(timestamp_us(at)) && !a.blocking && in_scope(Some(&lf.file), a.project.as_ref())
             })
             .map(|(lf, a)| AskBrief { key: format!("ask:{}#{}", lf.file, a.handle()), title: a.title().to_string() })
             .collect()
@@ -1679,5 +1707,47 @@ mod tests {
         let notices = |ticks: TickTail| loop_rows(std::slice::from_ref(&spec), Some(&ticks), now())[0].notices.clone();
         assert_eq!(notices(TickTail::default())[0].kind, NoticeKind::NoTickReceipts);
         assert!(notices(TickTail { ticks: vec![], from: 1 }).is_empty());
+    }
+    #[test]
+    fn expires_at_excludes_past_asks_from_needs_and_counts_while_failing_closed_on_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let asks_dir = dir.path().join("workspace/.broomva/asks");
+        std::fs::create_dir_all(&asks_dir).unwrap();
+        std::fs::write(
+            asks_dir.join("ttl.yaml"),
+            "\
+asks:
+  - id: expired-blocking
+    ask: Expired blocking ask
+    blocking: true
+    expires_at: \"2026-12-23T11:00:00Z\"
+  - id: future-blocking
+    ask: Future blocking ask
+    blocking: true
+    expires_at: \"2026-12-23T13:00:00Z\"
+  - id: malformed-blocking
+    ask: Malformed expires_at blocking ask
+    blocking: true
+    expires_at: \"next-tuesday\"
+  - id: no-ttl-blocking
+    ask: No TTL blocking ask
+    blocking: true
+",
+        )
+        .unwrap();
+        let store = Store::new(crate::Paths::under(dir.path()), crate::TreeSource::WorkingTree);
+        let at: jiff::Timestamp = "2026-12-23T12:00:00Z".parse().unwrap();
+        let reads = Reads::of(&store);
+        let snap = snapshot_of(&store, &reads, at);
+        let need_ids: Vec<&str> =
+            snap.needs.data.as_ref().unwrap().iter().filter_map(|n| n.ask.as_ref().map(|a| a.id.as_str())).collect();
+        assert!(!need_ids.contains(&"expired-blocking"), "past expires_at must be excluded from needs: {need_ids:?}");
+        assert!(need_ids.contains(&"future-blocking"), "future expires_at must remain in needs: {need_ids:?}");
+        assert!(need_ids.contains(&"malformed-blocking"), "malformed expires_at must fail closed: {need_ids:?}");
+        assert!(need_ids.contains(&"no-ttl-blocking"), "absent expires_at must remain in needs: {need_ids:?}");
+        let counts = snap.asks.data.as_ref().unwrap();
+        assert_eq!(counts.open, 3);
+        assert_eq!(counts.open_blocking, 3);
+        assert_eq!(counts.archived, 1);
     }
 }

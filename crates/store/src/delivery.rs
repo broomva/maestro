@@ -152,7 +152,7 @@ impl Store {
                 let valid_id = receipt.id.len() == 16
                     && receipt.id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
                 if !valid_id
-                    || receipt.intent.verb != "ask.answer"
+                    || !matches!(receipt.intent.verb.as_str(), "ask.answer" | "ask.dismiss")
                     || receipt.signed_at.parse::<jiff::Timestamp>().is_err()
                 {
                     return Err(<serde_json::Error as serde::de::Error>::custom(
@@ -162,6 +162,11 @@ impl Store {
                 Ok(receipt)
             });
             match parsed {
+                Ok(receipt) if receipt.intent.verb == "ask.dismiss" => {
+                    // Valid dismissal receipts share the writer's audit log without representing
+                    // an answer delivery; ignore them cleanly so delivery history stays whole.
+                    latest.remove(&receipt.id);
+                }
                 Ok(receipt) => {
                     latest.insert(receipt.id.clone(), (n, receipt));
                 }

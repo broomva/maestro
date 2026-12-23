@@ -31,6 +31,7 @@ step scripts/parity-check.sh
 step scripts/lock-parity.sh
 step scripts/tail-bench.sh
 step bun crates/view/assets/live.test.js
+step bun crates/view/assets/owner.test.js
 step bun test crates/mcp/src/push-worker.test.js
 step scripts/bridge-check.sh
 step scripts/acceptance/host-identity.sh --goldens --mutants --selftest

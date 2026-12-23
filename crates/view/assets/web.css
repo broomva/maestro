@@ -424,3 +424,68 @@ body.mv-web { padding: 0; min-height: 100vh; }
   .mv-toast-close { width: 44px; height: 44px; margin: -6px -6px -6px 0; }
 }
 .mv-owner-keys { margin: 0; padding: 0; list-style: none; font-size: 13px; color: var(--mv-ink3); }
+
+/* Secondary passkey-signed dismiss disclosure: muted and collapsed by default so it cannot be tapped accidentally. */
+.mv-dismiss {
+  margin-top: var(--bv-space-2);
+  padding-top: var(--bv-space-2);
+  border-top: 1px solid var(--mv-line);
+}
+.mv-dismiss-toggle {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--mv-ink3);
+  list-style: none;
+  user-select: none;
+}
+.mv-dismiss-toggle::-webkit-details-marker { display: none; }
+.mv-dismiss-toggle:hover { color: var(--mv-ink2); }
+.mv-dismiss-toggle:focus-visible { outline: 2px solid var(--mv-tide); outline-offset: 2px; border-radius: 4px; }
+.mv-dismiss-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--bv-space-2);
+  margin-top: var(--bv-space-2);
+}
+.mv-dismiss-hint { margin: 0; font-size: 12.5px; color: var(--mv-ink3); }
+.mv-dismiss-reason { display: block; }
+.mv-dismiss-input {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 38px;
+  padding: 6px var(--bv-space-3);
+  border-radius: 8px;
+  border: 1px solid var(--mv-line2);
+  background: var(--mv-sunk);
+  color: var(--mv-ink);
+  font: inherit;
+  font-size: 13.5px;
+}
+.mv-dismiss-input:focus-visible { outline: 2px solid var(--mv-tide); outline-offset: 1px; }
+.mv-dismiss-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--bv-space-2) var(--bv-space-3); }
+.mv-dismiss-go {
+  min-height: 38px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--mv-line2);
+  background: transparent;
+  color: var(--mv-ink2);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.mv-dismiss-go:hover:not(:disabled) { border-color: var(--mv-warn); color: var(--mv-warn); }
+.mv-dismiss-go:focus-visible { outline: 2px solid var(--mv-tide); outline-offset: 2px; }
+.mv-dismiss-go:disabled { opacity: 0.5; cursor: not-allowed; }
+.mv-dismiss-status { margin: 0; font-size: 13px; min-height: 1.2em; color: var(--mv-ink2); }
+.mv-dismiss-status[data-tone="danger"] { color: var(--mv-fail); }
+.mv-dismiss-status[data-tone="success"] { color: var(--mv-ok); }
+@media (max-width: 760px) {
+  .mv-dismiss-toggle, .mv-dismiss-go { min-height: 44px; }
+  .mv-dismiss-input { font-size: 16px; }
+  .mv-dismiss-go { width: 100%; }
+}

@@ -26,7 +26,7 @@ pub(crate) use today::today;
 use crate::catalog::Tab;
 use crate::render::Ctx;
 use maestro_core::Section;
-use maestro_core::ask::{Ask, AskClass, AskState};
+use maestro_core::ask::{Ask, AskClass};
 use maestro_store::{LedgerFile, views};
 
 /// One open ask in the queue.
@@ -152,7 +152,7 @@ pub(crate) fn queue<'a>(cx: &'a Ctx, project: Option<&str>) -> Vec<Group<'a>> {
         .iter()
         .flatten()
         .flat_map(|lf| lf.ledger.asks.iter().map(move |ask| (lf, ask)))
-        .filter(|(_, ask)| ask.state() == AskState::Open)
+        .filter(|(_, ask)| ask.is_open_at(views::timestamp_us(cx.at)))
         .map(|(lf, ask)| Entry {
             lf,
             ask,

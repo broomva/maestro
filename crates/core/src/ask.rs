@@ -150,6 +150,8 @@ pub struct Ask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<AskOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
@@ -396,7 +398,7 @@ pub fn entry_hash(row: &JsValue) -> String {
 }
 
 impl Ask {
-    const KNOWN: [&'static str; 25] = [
+    const KNOWN: [&'static str; 26] = [
         "id",
         "uid",
         "ask",
@@ -415,6 +417,7 @@ impl Ask {
         "project",
         "topics",
         "asked_at",
+        "expires_at",
         "origin",
         "answer",
         "answer_option",
@@ -462,6 +465,7 @@ impl Ask {
             project: t("project"),
             topics: texts_of(map.get("topics")),
             asked_at: t("asked_at"),
+            expires_at: t("expires_at"),
             origin,
             answer: t("answer"),
             answer_option: t("answer_option"),
@@ -485,6 +489,24 @@ impl Ask {
 
     pub fn state(&self) -> AskState {
         state_of(&self.row_value())
+    }
+
+    /// Parsed UTC epoch microseconds for `expires_at`, or `None` when absent or malformed.
+    /// Malformed values fail closed (`None`) so an unparseable timestamp never silently drops
+    /// a blocking ask.
+    pub fn expires_at_us(&self) -> Option<i64> {
+        parse_iso8601_utc_us(self.expires_at.as_deref()?)
+    }
+
+    /// Whether an otherwise open ask has reached or passed a valid `expires_at` timestamp at `now_us`.
+    /// Absent or malformed `expires_at` returns `false` (fail-closed).
+    pub fn is_expired_at(&self, now_us: i64) -> bool {
+        self.state() == AskState::Open && self.expires_at_us().is_some_and(|exp| exp <= now_us)
+    }
+
+    /// Whether this ask is open and not expired at `now_us`.
+    pub fn is_open_at(&self, now_us: i64) -> bool {
+        self.state() == AskState::Open && !self.is_expired_at(now_us)
     }
 
     /// Best one-line title: headline, then ask, then question, then id.
@@ -516,6 +538,64 @@ impl Ask {
     pub fn handle(&self) -> &str {
         self.uid.as_deref().unwrap_or(&self.id)
     }
+}
+
+/// Strict RFC 3339 / ISO-8601 timestamp parser to UTC epoch microseconds.
+/// Accepts `YYYY-MM-DDTHH:MM:SS[.f{1..9}](Z|z|±HH:MM)`. Rejects date-only, missing timezone,
+/// invalid calendar dates, and trailing garbage so malformed values fail closed.
+pub fn parse_iso8601_utc_us(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let b = s.as_bytes();
+    let num = |i: usize, n: usize| -> Option<i64> {
+        let d = b.get(i..i + n)?;
+        d.iter().all(u8::is_ascii_digit).then(|| d.iter().fold(0i64, |a, c| a * 10 + i64::from(c - b'0')))
+    };
+    let at = |i: usize, c: u8| b.get(i) == Some(&c);
+    if !(at(4, b'-') && at(7, b'-') && (at(10, b'T') || at(10, b't')) && at(13, b':') && at(16, b':')) {
+        return None;
+    }
+    let (y, m, d, hh, mm, ss) = (num(0, 4)?, num(5, 2)?, num(8, 2)?, num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    let mut i = 19;
+    let mut us = 0i64;
+    if at(i, b'.') {
+        let n = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if !(1..=9).contains(&n) {
+            return None;
+        }
+        let take = n.min(6);
+        us = num(i + 1, take)? * 10i64.pow(6 - take as u32);
+        i += 1 + n;
+    }
+    let tz = b.get(i..)?;
+    let offset_secs: i64 = match tz {
+        [b'Z'] | [b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let oh = num(i + 1, 2)?;
+            let om = num(i + 4, 2)?;
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let total = oh * 3600 + om * 60;
+            if *sign == b'-' { -total } else { total }
+        }
+        _ => return None,
+    };
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let dim = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=dim[m as usize - 1]).contains(&d) {
+        return None;
+    }
+    if hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    let y0 = y - i64::from(m <= 2);
+    let era = y0.div_euclid(400);
+    let yoe = y0 - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = ((days * 24 + hh) * 60 + mm) * 60 + ss - offset_secs;
+    secs.checked_mul(1_000_000)?.checked_add(us)
 }
 
 impl<'de> Deserialize<'de> for Ask {
@@ -773,5 +853,73 @@ mod tests {
     #[test]
     fn unknown_class_is_kept() {
         assert_eq!(ask(json!({"id":"a","class":"novel"})).class, Some(AskClass::Other("novel".into())));
+    }
+    #[test]
+    fn expires_at_past_future_absent_and_malformed_fail_closed() {
+        let now = parse_iso8601_utc_us("2026-12-23T12:00:00Z").unwrap();
+
+        let mk = |exp: Option<&str>, extra: Option<(&str, &str)>| {
+            let mut m = BTreeMap::new();
+            m.insert("id".into(), JsValue::Str("a1".into()));
+            if let Some(e) = exp {
+                m.insert("expires_at".into(), JsValue::Str(e.into()));
+            }
+            if let Some((k, v)) = extra {
+                m.insert(k.into(), JsValue::Str(v.into()));
+            }
+            Ask::from_row(JsValue::Obj(m)).unwrap()
+        };
+
+        // Absent: backwards-compatible, open and not expired.
+        let absent = mk(None, None);
+        assert_eq!(absent.expires_at, None);
+        assert_eq!(absent.expires_at_us(), None);
+        assert!(!absent.is_expired_at(now));
+        assert!(absent.is_open_at(now));
+
+        // Past & boundary (expires_at <= now): expired.
+        let past = mk(Some("2026-12-23T11:59:59Z"), None);
+        assert_eq!(past.expires_at.as_deref(), Some("2026-12-23T11:59:59Z"));
+        assert!(past.is_expired_at(now));
+        assert!(!past.is_open_at(now));
+
+        let exact = mk(Some("2026-12-23T12:00:00.000000Z"), None);
+        assert!(exact.is_expired_at(now), "expires_at == now must count as expired");
+        assert!(!exact.is_open_at(now));
+
+        // Explicit positive timezone offset (+02:00): 14:00+02:00 == 12:00Z -> expired.
+        let offset_past = mk(Some("2026-12-23T14:00:00+02:00"), None);
+        assert_eq!(offset_past.expires_at_us(), Some(now));
+        assert!(offset_past.is_expired_at(now));
+
+        // Future: still open.
+        let future = mk(Some("2026-12-23T12:00:01Z"), None);
+        assert!(!future.is_expired_at(now));
+        assert!(future.is_open_at(now));
+
+        // Malformed values MUST fail closed (stay open, never silently dropped).
+        for bad in [
+            "",
+            "not-a-timestamp",
+            "2026-12-23",
+            "2026-12-23T12:00:00",
+            "2026-02-30T12:00:00Z",
+            "2026-12-23T25:00:00Z",
+            "2026-12-23T12:00:00+25:00",
+            "2026-12-23T12:00:00Z trailing",
+        ] {
+            let malformed = mk(Some(bad), None);
+            assert_eq!(malformed.expires_at_us(), None, "must reject malformed {bad:?}");
+            assert!(!malformed.is_expired_at(now), "malformed {bad:?} must fail closed (not expired)");
+            assert!(malformed.is_open_at(now), "malformed {bad:?} must stay open");
+        }
+
+        // Already answered / archived ask with past expires_at is not reported as expired-open.
+        let answered = mk(Some("2026-12-23T10:00:00Z"), Some(("answer", "yes")));
+        assert_eq!(answered.state(), AskState::Answered);
+        assert!(!answered.is_expired_at(now));
+        let archived = mk(Some("2026-12-23T10:00:00Z"), Some(("status", "archived")));
+        assert_eq!(archived.state(), AskState::Archived);
+        assert!(!archived.is_expired_at(now));
     }
 }
