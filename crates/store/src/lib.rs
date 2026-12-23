@@ -31,8 +31,8 @@ use maestro_core::plan::PlanGraph;
 use maestro_core::tick::{LedgerEvent, Tick, pair_ticks};
 use maestro_core::work::{Flag, FlagKind, OrchState, WorkFrontmatter, WorkItem, WorkState};
 use maestro_core::{Section, SourceError};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -45,7 +45,7 @@ struct Layout {
 }
 
 pub use paths::{Paths, UNFILED, WorkLayout, WorkspaceOrigin};
-pub use tree::{Tree, TreeSource};
+pub use tree::{Tree, TreeError, TreeSource};
 
 /// The workspace names Maestro reads, as the path registry names them.
 pub const ASKS: &str = "asks";
@@ -614,6 +614,108 @@ impl Store {
         }
     }
 
+    /// Read an optional file from the workspace's repo-control folder (new layout first, legacy
+    /// fallback), refusing when both exist so shadowed files are never silently picked.
+    fn optional_repo_file(&self, filename: &str) -> Result<Option<(String, String)>, (String, String)> {
+        let new_rel = format!("{}/{filename}", broomva_paths::REPO_DIR);
+        let legacy_dir = broomva_paths::repo_rels(PREAUTH)
+            .ok()
+            .and_then(|rels| rels.into_iter().nth(1))
+            .and_then(|p| p.split('/').next().map(str::to_string));
+        let legacy_rel = legacy_dir.map(|d| format!("{d}/{filename}"));
+
+        let read_opt = |rel: &str| -> Result<Option<String>, String> {
+            match self.tree.read(rel) {
+                Ok(text) => Ok(Some(text)),
+                Err(TreeError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(TreeError::Git { stderr, .. })
+                    if stderr.contains("does not exist")
+                        || stderr.contains("Not a valid object name")
+                        || stderr.contains("exists on disk, but not in") =>
+                {
+                    Ok(None)
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        };
+
+        let new_res = read_opt(&new_rel);
+        let legacy_res = match &legacy_rel {
+            Some(rel) => read_opt(rel),
+            None => Ok(None),
+        };
+
+        match (new_res, legacy_res) {
+            (Ok(Some(_)), Ok(Some(_))) => Err((
+                self.tree.label(&new_rel),
+                format!(
+                    "both {new_rel} and {} exist in {}: neither is read until one is removed",
+                    legacy_rel.as_deref().unwrap_or(""),
+                    self.tree.place()
+                ),
+            )),
+            (Ok(Some(text)), Ok(None)) => Ok(Some((self.tree.label(&new_rel), text))),
+            (Ok(None), Ok(Some(text))) => {
+                let rel = legacy_rel.as_deref().unwrap_or(&new_rel);
+                Ok(Some((self.tree.label(rel), text)))
+            }
+            (Ok(None), Ok(None)) => Ok(None),
+            (Err(e), _) => Err((self.tree.label(&new_rel), e)),
+            (_, Err(e)) => Err((self.tree.label(legacy_rel.as_deref().unwrap_or(&new_rel)), e)),
+        }
+    }
+
+    /// Active governance rules from `rules.yaml` in the workspace control folder.
+    /// Absent returns an empty `Ok` section; malformed or shadowed returns `unavailable`.
+    pub fn rules(&self) -> Section<Vec<RuleEntry>> {
+        let Some((label, text)) = (match self.optional_repo_file("rules.yaml") {
+            Ok(opt) => opt,
+            Err((label, reason)) => return Section::unavailable(label, reason),
+        }) else {
+            return Section::ok(self.tree.label("rules.yaml"), Vec::new());
+        };
+        #[derive(Deserialize)]
+        struct RulesDoc {
+            #[serde(default)]
+            rules: Vec<RuleEntry>,
+        }
+        match serde_yaml::from_str::<RulesDoc>(&text) {
+            Ok(doc) => Section::ok(label, doc.rules),
+            Err(e) => Section::unavailable(label, e.to_string()),
+        }
+    }
+
+    /// Open (unresolved) papercuts from the machine ledger (`$BROOMVA_HOME/ledger/papercuts.jsonl`)
+    /// and any optional workspace papercut ledger (`papercuts.jsonl` or `papercuts.yaml`).
+    /// Absent ledgers return empty `Ok`; unreadable or malformed lines surface in `errors`.
+    pub fn papercuts(&self) -> Section<Vec<PapercutRecord>> {
+        let path = self.paths.papercuts_ledger();
+        let label = format!("fs:{}", path.display());
+        let mut errors = Vec::new();
+        let mut raw_events: Vec<RawPapercutEvent> = Vec::new();
+
+        match read_tail(&path, STREAM_TAIL) {
+            Ok((text, _)) => parse_papercut_jsonl(&text, &label, &mut raw_events, &mut errors),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => errors.push(SourceError { at: label.clone(), reason: e.to_string() }),
+        }
+
+        match self.optional_repo_file("papercuts.jsonl") {
+            Ok(Some((ws_label, text))) => parse_papercut_jsonl(&text, &ws_label, &mut raw_events, &mut errors),
+            Ok(None) => {}
+            Err((ws_label, reason)) => errors.push(SourceError { at: ws_label, reason }),
+        }
+
+        match self.optional_repo_file("papercuts.yaml") {
+            Ok(Some((ws_label, text))) => parse_papercut_yaml(&text, &ws_label, &mut raw_events, &mut errors),
+            Ok(None) => {}
+            Err((ws_label, reason)) => errors.push(SourceError { at: ws_label, reason }),
+        }
+
+        let open = reduce_open_papercuts(raw_events);
+        Section::partial(label, open, errors)
+    }
+
     /// Paired ticks from the loops ledger's tail ([`STREAM_TAIL`]), oldest first. A tick that
     /// started before the tail is not read, as the plugin does not read it.
     pub fn ticks(&self) -> Section<TickTail> {
@@ -994,4 +1096,234 @@ mod tests {
         assert_eq!(item.title, "T");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
+}
+
+/// One active rule row from `rules.yaml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleEntry {
+    pub id: String,
+    #[serde(default)]
+    pub rule: String,
+    #[serde(default)]
+    pub level: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub repos: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub enforcer: Option<serde_json::Value>,
+    #[serde(default)]
+    pub target: Option<serde_json::Value>,
+}
+
+/// An open (unresolved) papercut group aggregated from filed/resolved events.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PapercutRecord {
+    pub group: String,
+    pub tool_ref: String,
+    pub signature: String,
+    pub workaround: Option<String>,
+    pub trying: Option<String>,
+    pub happened: Option<String>,
+    pub ran: Option<String>,
+    pub project: Option<String>,
+    pub latest_at: Option<String>,
+    pub sessions: usize,
+}
+
+#[derive(Debug)]
+enum RawPapercutEvent {
+    Filed {
+        group: String,
+        tool_ref: String,
+        signature: String,
+        workaround: Option<String>,
+        trying: Option<String>,
+        happened: Option<String>,
+        ran: Option<String>,
+        project: Option<String>,
+        session: String,
+        at: Option<String>,
+    },
+    Resolved {
+        group: String,
+        tool_ref: Option<String>,
+        signature: Option<String>,
+    },
+}
+
+fn str_field(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(serde_json::Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn decode_papercut_value(v: &serde_json::Value, seq: usize) -> Result<Option<RawPapercutEvent>, String> {
+    let Some(obj) = v.as_object() else {
+        return Err("expected a JSON object".into());
+    };
+    let ev_type = obj.get("type").and_then(serde_json::Value::as_str).unwrap_or("papercut.filed");
+    let at = str_field(obj, &["ts", "at", "timestamp", "created_at"]);
+    let data = obj.get("data").and_then(serde_json::Value::as_object).unwrap_or(obj);
+
+    if ev_type == "papercut.resolved"
+        || obj.get("resolved").and_then(serde_json::Value::as_bool) == Some(true)
+        || str_field(data, &["status"]).as_deref() == Some("resolved")
+    {
+        let tool_ref = str_field(data, &["ref", "tool_ref"]);
+        let signature = str_field(data, &["signature", "normalized"]);
+        let group = str_field(data, &["group"]).unwrap_or_else(|| {
+            format!("{}::{}", tool_ref.as_deref().unwrap_or(""), signature.as_deref().unwrap_or(""))
+        });
+        return Ok(Some(RawPapercutEvent::Resolved { group, tool_ref, signature }));
+    }
+
+    if ev_type != "papercut.filed" && !ev_type.is_empty() {
+        return Ok(None);
+    }
+
+    let Some(tool_ref) = str_field(data, &["ref", "tool_ref"]) else {
+        return Err("papercut missing `ref`".into());
+    };
+    let Some(signature) = str_field(data, &["signature", "normalized"]) else {
+        return Err("papercut missing `signature`".into());
+    };
+    let group = str_field(data, &["group"]).unwrap_or_else(|| format!("{tool_ref}::{signature}"));
+    let session = str_field(data, &["session", "session_id"])
+        .or_else(|| str_field(obj, &["session", "session_id"]))
+        .unwrap_or_else(|| format!("anon-{seq}"));
+    Ok(Some(RawPapercutEvent::Filed {
+        group,
+        tool_ref,
+        signature,
+        workaround: str_field(data, &["instead", "workaround", "fix"]),
+        trying: str_field(data, &["trying"]),
+        happened: str_field(data, &["happened"]),
+        ran: str_field(data, &["ran"]),
+        project: str_field(data, &["project", "repo", "scope"]),
+        session,
+        at: at.or_else(|| str_field(data, &["ts", "at", "filed_at"])),
+    }))
+}
+
+fn parse_papercut_jsonl(text: &str, label: &str, out: &mut Vec<RawPapercutEvent>, errors: &mut Vec<SourceError>) {
+    for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(v) => match decode_papercut_value(&v, out.len()) {
+                Ok(Some(ev)) => out.push(ev),
+                Ok(None) => {}
+                Err(reason) => errors.push(SourceError { at: format!("{label}:{}", n + 1), reason }),
+            },
+            Err(e) => errors.push(SourceError { at: format!("{label}:{}", n + 1), reason: e.to_string() }),
+        }
+    }
+}
+
+fn parse_papercut_yaml(text: &str, label: &str, out: &mut Vec<RawPapercutEvent>, errors: &mut Vec<SourceError>) {
+    let val: serde_json::Value = match serde_yaml::from_str(text) {
+        Ok(v) => v,
+        Err(e) => {
+            errors.push(SourceError { at: label.to_string(), reason: e.to_string() });
+            return;
+        }
+    };
+    let items = match &val {
+        serde_json::Value::Array(a) => a.as_slice(),
+        serde_json::Value::Object(m) => match m.get("papercuts").and_then(serde_json::Value::as_array) {
+            Some(a) => a.as_slice(),
+            None => {
+                errors
+                    .push(SourceError { at: label.to_string(), reason: "expected a list or `papercuts:` key".into() });
+                return;
+            }
+        },
+        serde_json::Value::Null => &[],
+        _ => {
+            errors.push(SourceError { at: label.to_string(), reason: "expected a list or mapping".into() });
+            return;
+        }
+    };
+    for (i, item) in items.iter().enumerate() {
+        match decode_papercut_value(item, out.len()) {
+            Ok(Some(ev)) => out.push(ev),
+            Ok(None) => {}
+            Err(reason) => errors.push(SourceError { at: format!("{label}#{i}"), reason }),
+        }
+    }
+}
+
+fn reduce_open_papercuts(events: Vec<RawPapercutEvent>) -> Vec<PapercutRecord> {
+    use std::collections::{BTreeMap, BTreeSet};
+    struct Acc {
+        record: PapercutRecord,
+        sessions: BTreeSet<String>,
+    }
+    let mut open: BTreeMap<String, Acc> = BTreeMap::new();
+    for ev in events {
+        match ev {
+            RawPapercutEvent::Resolved { group, tool_ref, signature } => {
+                open.remove(&group);
+                if let (Some(r), Some(s)) = (tool_ref, signature) {
+                    open.retain(|_, acc| !(acc.record.tool_ref == r && acc.record.signature == s));
+                }
+            }
+            RawPapercutEvent::Filed {
+                group,
+                tool_ref,
+                signature,
+                workaround,
+                trying,
+                happened,
+                ran,
+                project,
+                session,
+                at,
+            } => {
+                let entry = open.entry(group.clone()).or_insert_with(|| Acc {
+                    record: PapercutRecord {
+                        group,
+                        tool_ref,
+                        signature,
+                        workaround: None,
+                        trying: None,
+                        happened: None,
+                        ran: None,
+                        project: None,
+                        latest_at: None,
+                        sessions: 0,
+                    },
+                    sessions: BTreeSet::new(),
+                });
+                entry.sessions.insert(session);
+                entry.record.sessions = entry.sessions.len();
+                if workaround.is_some() {
+                    entry.record.workaround = workaround;
+                }
+                if trying.is_some() {
+                    entry.record.trying = trying;
+                }
+                if happened.is_some() {
+                    entry.record.happened = happened;
+                }
+                if ran.is_some() {
+                    entry.record.ran = ran;
+                }
+                if project.is_some() {
+                    entry.record.project = project;
+                }
+                if at.as_deref() > entry.record.latest_at.as_deref() {
+                    entry.record.latest_at = at;
+                }
+            }
+        }
+    }
+    let mut out: Vec<PapercutRecord> = open.into_values().map(|a| a.record).collect();
+    out.sort_by(|a, b| b.sessions.cmp(&a.sessions).then_with(|| b.latest_at.cmp(&a.latest_at)));
+    out
 }
