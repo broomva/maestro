@@ -3034,8 +3034,8 @@ mutate $ht '                report.unreadable.push((at, format!("the T3 SQLite d
 mutate $hlb '            unreadable(Surface::T3, listed.unreadable);' ''
 mutate $mcp '            snap.needs.errors.extend(live.errors());' ''
 mutate $mcp '                    section.errors.extend(live.errors());' ''
-mutate $mcp '                    packet.needs_complete = false;' ''
-mutate $mcp '                    packet.degraded.push(format!("{} permission prompts ({n} unread)", surface.as_str()));' ''
+mutate $mcp '        packet.needs_complete = false;' ''
+mutate $mcp '            packet.degraded.push(format!("{} permission prompts ({n} unread)", surface.as_str()));' ''
 # Joint round 6 (BRO-3846, Codex at 2ca2c86): live_permission_report is the one boundary where a
 # configured registry's every read failure (missing, inaccessible, disconnected, a bad entry)
 # becomes an unread source, on every surface; nothing configured is complete.

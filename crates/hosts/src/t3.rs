@@ -83,6 +83,35 @@ pub struct T3Thread {
     /// AskUserQuestion cards waiting for the owner in this thread (BRO-3936).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_questions: Vec<QuestionPrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<T3PullRequest>,
+}
+
+/// A pull request linked to a T3 thread (from `projection_thread_pull_requests` or snapshot).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct T3PullRequest {
+    pub repository: String,
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mergeable: Option<String>,
 }
 
 impl T3Thread {
@@ -254,6 +283,97 @@ struct RawT3Thread {
     /// listed from what is known, its permission prompts included, and the listing reports it.
     #[serde(default)]
     unreadable: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default, alias = "worktreePath")]
+    worktree_path: Option<String>,
+    #[serde(default, alias = "pullRequests")]
+    pull_requests: Vec<RawT3PullRequest>,
+}
+
+#[derive(Deserialize)]
+struct RawT3PullRequest {
+    #[serde(default)]
+    repository: Option<String>,
+    #[serde(default)]
+    number: Option<u64>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default, alias = "headRefName")]
+    branch: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default, alias = "checksState")]
+    checks: Option<String>,
+    #[serde(default, alias = "reviewDecision", alias = "reviewState")]
+    review: Option<String>,
+    #[serde(default, alias = "mergeStateStatus")]
+    mergeable: Option<String>,
+    #[serde(default)]
+    snapshot_json: Option<String>,
+    #[serde(default)]
+    snapshot: Option<Value>,
+}
+
+fn non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn decode_pull_requests(raws: Vec<RawT3PullRequest>) -> Vec<T3PullRequest> {
+    let mut out = Vec::new();
+    for raw in raws {
+        let snap_val =
+            raw.snapshot.or_else(|| raw.snapshot_json.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()));
+        let snap = snap_val.as_ref().and_then(Value::as_object);
+        let repository =
+            raw.repository.or_else(|| snap.and_then(|m| non_empty_str(m.get("repository")))).unwrap_or_default();
+        let Some(number) = raw.number.or_else(|| snap.and_then(|m| m.get("number").and_then(Value::as_u64))) else {
+            continue;
+        };
+        if repository.is_empty() {
+            continue;
+        }
+        let is_draft =
+            snap.and_then(|m| m.get("isDraft").or_else(|| m.get("draft")).and_then(Value::as_bool)).unwrap_or(false);
+        let state = raw
+            .state
+            .or_else(|| snap.and_then(|m| non_empty_str(m.get("state"))))
+            .map(|s| s.to_ascii_lowercase())
+            .map(|s| if s == "open" && is_draft { "draft".to_string() } else { s });
+        let title = raw.title.or_else(|| snap.and_then(|m| non_empty_str(m.get("title"))));
+        let branch = raw.branch.or_else(|| {
+            snap.and_then(|m| {
+                non_empty_str(m.get("headRefName"))
+                    .or_else(|| non_empty_str(m.get("branch")))
+                    .or_else(|| non_empty_str(m.get("headBranch")))
+            })
+        });
+        let checks = raw.checks.or_else(|| {
+            snap.and_then(|m| {
+                non_empty_str(m.get("checksState"))
+                    .or_else(|| non_empty_str(m.get("checkState")))
+                    .or_else(|| non_empty_str(m.get("ciState")))
+                    .or_else(|| non_empty_str(m.get("checks")))
+            })
+        });
+        let review = raw.review.or_else(|| {
+            snap.and_then(|m| {
+                non_empty_str(m.get("reviewDecision"))
+                    .or_else(|| non_empty_str(m.get("reviewState")))
+                    .or_else(|| non_empty_str(m.get("review")))
+            })
+        });
+        let mergeable = raw.mergeable.or_else(|| {
+            snap.and_then(|m| non_empty_str(m.get("mergeable")).or_else(|| non_empty_str(m.get("mergeStateStatus"))))
+        });
+        let url = raw.url.or_else(|| snap.and_then(|m| non_empty_str(m.get("url"))));
+        out.push(T3PullRequest { repository, number, url, title, branch, state, checks, review, mergeable });
+    }
+    out
 }
 
 /// How much of a card's first question a need's title carries.
@@ -554,6 +674,32 @@ def main():
             out.append({"id": req["runtime_request_id"], "created_at": req["created_at"], "item_payload_json": item})
         return out
 
+    prs_by_thread = {}
+    if "projection_thread_pull_requests" in tables:
+        prcols = {r["name"] for r in conn.execute("PRAGMA table_info(projection_thread_pull_requests)")}
+        if {"thread_id", "repository", "number"} <= prcols:
+            url_sel = "url" if "url" in prcols else "NULL AS url"
+            snap_sel = "snapshot_json" if "snapshot_json" in prcols else "NULL AS snapshot_json"
+            for pr in conn.execute(
+                f"SELECT thread_id, repository, number, {url_sel}, {snap_sel} FROM projection_thread_pull_requests"
+            ):
+                prs_by_thread.setdefault(pr["thread_id"], []).append({
+                    "repository": pr["repository"],
+                    "number": pr["number"],
+                    "url": pr["url"],
+                    "snapshot_json": pr["snapshot_json"],
+                })
+
+    def pull_requests_of(thread_id, payload):
+        found = list(prs_by_thread.get(thread_id, []))
+        raw_prs = payload.get("pullRequests")
+        if isinstance(raw_prs, list):
+            seen = {(p.get("repository"), p.get("number")) for p in found}
+            for item in raw_prs:
+                if isinstance(item, dict) and (item.get("repository"), item.get("number")) not in seen:
+                    found.append(item)
+        return found
+
     def build_thread(row):
         payload = payload_of(row["payload_json"], f"thread {row['thread_id']}'s payload")
         cwd = payload.get("worktreePath")
@@ -611,6 +757,10 @@ def main():
         model = (ms.get("model") if isinstance(ms, dict) and isinstance(ms.get("model"), str) else None) or (
             payload.get("model") if isinstance(payload.get("model"), str) else None
         )
+        row_title = row["title"] if "title" in row.keys() and isinstance(row["title"], str) and row["title"] else None
+        payload_title = payload.get("title") if isinstance(payload.get("title"), str) and payload.get("title") else None
+        branch = payload.get("branch") if isinstance(payload.get("branch"), str) and payload.get("branch") else None
+        wt_path = payload.get("worktreePath") if isinstance(payload.get("worktreePath"), str) and payload.get("worktreePath") else None
         return {
             "id": row["thread_id"],
             "cwd": cwd,
@@ -627,6 +777,10 @@ def main():
             "settled_at": settled_at,
             "status": run_status,
             "parent_id": parent_id,
+            "title": row_title or payload_title,
+            "branch": branch,
+            "worktree_path": wt_path,
+            "pull_requests": pull_requests_of(row["thread_id"], payload),
             "pending_permissions": [],
             "runtime_requests": runtime_requests_of(row["thread_id"]),
             "pending_questions": pending_questions_of(row["thread_id"]),
@@ -720,8 +874,10 @@ def main():
     if mode == "list":
         out = []
         if "orchestration_v2_projection_threads" in tables:
+            tcols = {r["name"] for r in conn.execute("PRAGMA table_info(orchestration_v2_projection_threads)")}
+            title_sel = "title" if "title" in tcols else "NULL AS title"
             for row in conn.execute(
-                "SELECT rowid AS _rowid, thread_id, project_id, default_provider, created_at, archived_at, deleted_at, payload_json "
+                f"SELECT rowid AS _rowid, thread_id, project_id, {title_sel}, default_provider, created_at, archived_at, deleted_at, payload_json "
                 "FROM orchestration_v2_projection_threads ORDER BY updated_at DESC"
             ):
                 # The listing feeds permission prompts, not identity: it fails open, with a signal.
@@ -759,8 +915,10 @@ def main():
         sys.exit(2)
 
     if "orchestration_v2_projection_threads" in tables:
+        tcols = {r["name"] for r in conn.execute("PRAGMA table_info(orchestration_v2_projection_threads)")}
+        title_sel = "title" if "title" in tcols else "NULL AS title"
         row = conn.execute(
-            "SELECT rowid AS _rowid, thread_id, project_id, default_provider, created_at, archived_at, deleted_at, payload_json "
+            f"SELECT rowid AS _rowid, thread_id, project_id, {title_sel}, default_provider, created_at, archived_at, deleted_at, payload_json "
             "FROM orchestration_v2_projection_threads WHERE thread_id = ?",
             (target_id,),
         ).fetchone()
@@ -986,6 +1144,10 @@ impl T3Registry {
             parent_id: raw.parent_id,
             providers: raw.providers,
             provider_drivers: raw.provider_drivers,
+            title: raw.title,
+            branch: raw.branch,
+            worktree_path: raw.worktree_path,
+            pull_requests: decode_pull_requests(raw.pull_requests),
             pending_permissions,
             unread_permissions,
             pending_questions,
