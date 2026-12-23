@@ -788,4 +788,60 @@ asks:
         .unwrap_err();
         assert!(matches!(err, crate::answer::Refusal::Unverified(_)), "{err:?}");
     }
+
+    #[test]
+    fn dismissed_escapes_notes_with_colons_quotes_backslashes_and_newlines_as_single_line_yaml() {
+        use crate::answer::{Dismiss, Select, dismissed};
+        use maestro_core::ask::AskState;
+
+        let source = "\
+arc: escape-test
+opened: \"2026-12-23\"
+tz: UTC
+lanes: [main]
+asks:
+  - id: q1
+    ask: \"Close with tricky note?\"
+    class: decision
+    gates: [main]
+    exhausted:
+      - \"read: checked\"
+      - \"preauth: none\"
+    blocking: false
+    default: \"skip\"
+    preanswerable: false
+";
+        let before = crate::ask_ledger_of("esc.yaml", source).unwrap();
+        let tricky = "no longer needed: \"outdated\" \\ superseded\nline two: # not a comment";
+        let d = Dismiss { reason: Some(tricky), at: "2026-12-23T16:00:00Z" };
+        let edited = dismissed(source, "esc.yaml", &Select { handle: "q1" }, &before.asks[0].hash(), &d).unwrap();
+
+        // Serialized as a single JSON-quoted YAML line (no raw embedded newline).
+        let reason_lines: Vec<&str> =
+            edited.lines().filter(|l| l.trim_start().starts_with("archived_reason:")).collect();
+        assert_eq!(reason_lines.len(), 1, "expected single archived_reason line:\n{edited}");
+        assert!(
+            reason_lines[0].contains(r#"\"outdated\""#) && reason_lines[0].contains(r"\nline two:"),
+            "archived_reason must be JSON-escaped single-line YAML: {}",
+            reason_lines[0]
+        );
+
+        let after = crate::ask_ledger_of("esc.yaml", &edited).unwrap();
+        assert_eq!(after.asks[0].state(), AskState::Archived);
+        assert_eq!(after.asks[0].extra.get("archived_reason").and_then(|v| v.as_str()), Some(tricky));
+
+        let validator = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../scripts/ask_ledger.py");
+        if validator.is_file() {
+            let tmp = tempfile::tempdir().unwrap();
+            let f = tmp.path().join("esc.yaml");
+            std::fs::write(&f, &edited).unwrap();
+            let out = std::process::Command::new("python3").arg(&validator).arg("validate").arg(&f).output().unwrap();
+            assert!(
+                out.status.success(),
+                "ask_ledger.py validate failed on escaped dismiss note:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }
