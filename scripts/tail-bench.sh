@@ -22,7 +22,7 @@ with open(sys.argv[1], "w") as out:
 PY
 hook() {
   BROOMVA_WORKSPACE=$fx/workspace MAESTRO_WORK_ROOT=$fx/work MAESTRO_FLEET_STATE=$fx/fleet-reconcile \
-    MAESTRO_TREE=worktree BROOMVA_HOME=$1 "$bin" context --format hook --cwd "$fx/workspace/apps/demo"
+    MAESTRO_TREE=worktree BROOMVA_HOME=$1 "$bin" context --format hook --cwd "$fx/workspace"
 }
 # A cut tail claims no missing receipts, so that one line is the only difference allowed.
 receipts='\n- `silent`: the contract names tick receipts and the ledger holds none for this loop'

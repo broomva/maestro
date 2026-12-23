@@ -12,7 +12,7 @@
 
 use maestro_core::ask::AskState;
 use maestro_core::authority::{Authority, Principal};
-use maestro_core::context::ContextScope;
+use maestro_core::context::{ContextPacket, ContextScope, PeerSession, PullRequestBrief};
 use maestro_core::request::RequestKind;
 use maestro_core::work::WorkState;
 use maestro_store::{Store, requests, views};
@@ -153,12 +153,17 @@ pub struct UiPollArgs {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ContextArgs {
-    /// The session's working directory; project and initiative are inferred from it.
+    /// The session's working directory; project, branch and initiative are inferred from it.
     pub cwd: Option<String>,
     pub project: Option<String>,
     pub initiative: Option<String>,
+    /// Optional caller session id or `surface:env/id` so peer collision detection excludes self.
+    pub session: Option<String>,
     /// Maximum holds listed (default 8).
     pub max_needs: Option<usize>,
+    /// Include static standing-rule boilerplate and verbose global hold counts (default false).
+    #[serde(default)]
+    pub verbose: bool,
 }
 
 /// Every agent request names the session making it.
@@ -323,7 +328,7 @@ pub const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "maestro_context",
         title: "Context",
-        description: "The governance context for a session: holds in its scope, its initiative, loops needing attention, unread sources and standing rules, as markdown plus structured data.",
+        description: "Scope-filtered governance context for a session: live peer sessions and collisions, active PRs, in-scope holds, recent owner decisions, standing grants, capacity headroom, papercuts, active rules, initiative and loops, as compact markdown plus structured data. Call when coordinating across parallel lanes, before filing an ask or escalating, or starting multi-file repo work.",
         authority: Authority::Read,
         request: None,
         scope: "read",
@@ -824,20 +829,8 @@ fn dispatch(
         }
         "maestro_context" => {
             let a: ContextArgs = parse(args)?;
-            let mut packet =
-                views::context(store, ContextScope { cwd: a.cwd, project: a.project, initiative: a.initiative });
-            if packet.scope.project.is_none() && packet.scope.initiative.is_none() {
-                let live = hosts.live_permission_report(None, None);
-                let degraded = live.degraded_surfaces();
-                packet.needs.extend(live.needs);
-                if !degraded.is_empty() {
-                    packet.needs_complete = false;
-                }
-                for (surface, n) in degraded {
-                    packet.degraded.push(format!("{} permission prompts ({n} unread)", surface.as_str()));
-                }
-            }
-            let markdown = packet.render_markdown(a.max_needs.unwrap_or(8));
+            let packet = build_context_packet(store, hosts, &a);
+            let markdown = packet.render_markdown_options(a.max_needs.unwrap_or(8), a.verbose);
             Ok(json!({ "markdown": markdown, "packet": packet }))
         }
         flow::START
@@ -936,6 +929,215 @@ impl Presented {
 /// that does not parse is presented all the same: its parse error is the refusal, never `false`.
 pub(crate) fn presented_credential(args: &Value, ambient: Ambient) -> Result<bool, McpError> {
     Presented::read(args, ambient).map(|p| p.credentialed())
+}
+
+const MAX_PEERS: usize = 10;
+const MAX_PULL_REQUESTS: usize = 10;
+
+fn normalize_lexical(path: &str) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for c in std::path::Path::new(path).components() {
+        match c {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_trunk_branch(b: &str) -> bool {
+    matches!(b, "main" | "master")
+}
+
+fn self_session_ids(explicit: Option<&str>) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(s) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        ids.push(s.to_string());
+    }
+    for var in [maestro_hosts::T3CODE_THREAD_ID, maestro_hosts::CODEX_THREAD_ID, "MAESTRO_SESSION_ID"] {
+        if let Ok(v) = std::env::var(var) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && !ids.iter().any(|x| x == trimmed) {
+                ids.push(trimmed.to_string());
+            }
+        }
+    }
+    ids
+}
+
+fn pr_is_open(state: Option<&str>) -> bool {
+    !matches!(state.map(|s| s.to_ascii_lowercase()).as_deref(), Some("merged" | "closed"))
+}
+
+fn build_context_packet(store: &Store, hosts: &maestro_hosts::SurfaceRegistry, args: &ContextArgs) -> ContextPacket {
+    let mut packet = views::context(
+        store,
+        ContextScope {
+            cwd: args.cwd.clone(),
+            project: args.project.clone(),
+            branch: None,
+            initiative: args.initiative.clone(),
+        },
+    );
+
+    let scoped = packet.scope.is_scoped();
+    let live_report = hosts.live_context_report(None, None);
+    let self_ids = self_session_ids(args.session.as_deref());
+    let caller_cwd = packet.scope.cwd.as_deref().filter(|s| !s.is_empty()).map(normalize_lexical);
+    let caller_branch = packet.scope.branch.as_deref().filter(|s| !s.is_empty());
+
+    let mut peers: Vec<PeerSession> = Vec::new();
+    let mut pr_map: std::collections::BTreeMap<(String, u64), PullRequestBrief> = std::collections::BTreeMap::new();
+    for existing in packet.pull_requests.drain(..) {
+        pr_map.insert((existing.repository.to_ascii_lowercase(), existing.number), existing);
+    }
+
+    for live in &live_report.sessions {
+        let session_str = live.session.to_string();
+        let is_self = self_ids.iter().any(|id| id == &live.session.id || id == &session_str);
+        let peer_cwd = (!live.cwd.is_empty()).then(|| normalize_lexical(&live.cwd));
+        let peer_project = (!live.cwd.is_empty())
+            .then(|| views::project_of(std::path::Path::new(&live.cwd), &store.paths.workspace))
+            .flatten();
+        let peer_branch = live.branch.clone().or_else(|| {
+            (!live.cwd.is_empty())
+                .then(|| views::branch_of_in_workspace(std::path::Path::new(&live.cwd), &store.paths.workspace))
+                .flatten()
+        });
+
+        let same_worktree = caller_cwd.is_some() && caller_cwd == peer_cwd;
+        let project_match = !scoped
+            || same_worktree
+            || peer_project.as_deref().is_some_and(|pp| {
+                packet.scope.project.as_deref().is_some_and(|sp| views::matches_project(pp, sp))
+                    || packet.scope.initiative.as_deref().is_some_and(|si| views::matches_project(pp, si))
+            })
+            || live.pull_requests.iter().any(|pr| {
+                pr_is_open(pr.state.as_deref())
+                    && packet.scope.project.as_deref().is_some_and(|sp| views::matches_project(&pr.repository, sp))
+            });
+
+        for pr in &live.pull_requests {
+            if !pr_is_open(pr.state.as_deref()) {
+                continue;
+            }
+            let pr_in_scope = !scoped
+                || packet.scope.project.as_deref().is_some_and(|sp| views::matches_project(&pr.repository, sp))
+                || peer_project
+                    .as_deref()
+                    .is_some_and(|pp| packet.scope.project.as_deref().is_some_and(|sp| views::matches_project(pp, sp)));
+            if !pr_in_scope {
+                continue;
+            }
+            let key = (pr.repository.to_ascii_lowercase(), pr.number);
+            let entry = pr_map.entry(key).or_insert_with(|| PullRequestBrief {
+                repository: pr.repository.clone(),
+                number: pr.number,
+                url: pr.url.clone(),
+                title: pr.title.clone(),
+                branch: pr.branch.clone().or_else(|| peer_branch.clone()),
+                state: pr.state.clone().unwrap_or_else(|| "open".to_string()),
+                checks: pr.checks.clone(),
+                review: pr.review.clone(),
+                mergeable: pr.mergeable.clone(),
+                owner_session: Some(session_str.clone()),
+            });
+            if entry.url.is_none() {
+                entry.url = pr.url.clone();
+            }
+            if entry.title.is_none() {
+                entry.title = pr.title.clone();
+            }
+            if entry.branch.is_none() {
+                entry.branch = pr.branch.clone().or_else(|| peer_branch.clone());
+            }
+            if entry.checks.is_none() {
+                entry.checks = pr.checks.clone();
+            }
+            if entry.review.is_none() {
+                entry.review = pr.review.clone();
+            }
+            if entry.mergeable.is_none() {
+                entry.mergeable = pr.mergeable.clone();
+            }
+            if entry.owner_session.is_none() {
+                entry.owner_session = Some(session_str.clone());
+            }
+        }
+
+        if scoped && project_match {
+            packet.needs.extend(live.needs.iter().cloned());
+        }
+
+        if is_self || !project_match {
+            continue;
+        }
+
+        let mut collisions = Vec::new();
+        if same_worktree {
+            collisions.push("same-worktree".to_string());
+        }
+        if let (Some(cb), Some(pb)) = (caller_branch, peer_branch.as_deref())
+            && cb == pb
+            && (same_worktree || !is_trunk_branch(cb))
+        {
+            collisions.push("same-branch".to_string());
+        }
+        let open_pr_nums: Vec<u64> =
+            live.pull_requests.iter().filter(|pr| pr_is_open(pr.state.as_deref())).map(|pr| pr.number).collect();
+        if let Some(cb) = caller_branch
+            && !is_trunk_branch(cb)
+            && live.pull_requests.iter().any(|pr| pr_is_open(pr.state.as_deref()) && pr.branch.as_deref() == Some(cb))
+        {
+            collisions.push("same-pr".to_string());
+        }
+
+        peers.push(PeerSession {
+            session: session_str,
+            surface: live.session.surface.as_str().to_string(),
+            harness: live.harness.clone(),
+            status: live.status.clone(),
+            title: live.title.clone(),
+            branch: peer_branch,
+            cwd: (!live.cwd.is_empty()).then(|| live.cwd.clone()),
+            pr_numbers: open_pr_nums,
+            collisions,
+        });
+    }
+
+    peers.sort_by(|a, b| {
+        a.collisions
+            .is_empty()
+            .cmp(&b.collisions.is_empty())
+            .then_with(|| {
+                let active = |s: &Option<String>| matches!(s.as_deref(), Some("running" | "working" | "starting"));
+                active(&b.status).cmp(&active(&a.status))
+            })
+            .then_with(|| a.session.cmp(&b.session))
+    });
+    peers.truncate(MAX_PEERS);
+    packet.peers = peers;
+
+    let mut prs: Vec<PullRequestBrief> = pr_map.into_values().collect();
+    prs.sort_by(|a, b| a.repository.cmp(&b.repository).then_with(|| b.number.cmp(&a.number)));
+    prs.truncate(MAX_PULL_REQUESTS);
+    packet.pull_requests = prs;
+
+    let degraded = live_report.permissions.degraded_surfaces();
+    if packet.scope.project.is_none() && packet.scope.initiative.is_none() {
+        packet.needs.extend(live_report.permissions.needs);
+    }
+    if !degraded.is_empty() {
+        packet.needs_complete = false;
+        for (surface, n) in degraded {
+            packet.degraded.push(format!("{} permission prompts ({n} unread)", surface.as_str()));
+        }
+    }
+
+    packet
 }
 
 /// A refused caller, as every caller check reports one.
@@ -1625,7 +1827,7 @@ impl MaestroServer {
             "maestro://snapshot" => Ok((json!(views::snapshot(store)).to_string(), "application/json")),
             "maestro://needs" => Ok((json!(views::snapshot(store).needs).to_string(), "application/json")),
             "maestro://context" => {
-                let packet = views::context(store, ContextScope::default());
+                let packet = build_context_packet(store, &self.hosts, &ContextArgs::default());
                 Ok((packet.render_markdown(8), "text/markdown"))
             }
             maestro_view::page::APP_URI => Ok((maestro_view::page::app(), maestro_view::page::APP_MIME)),
@@ -1721,15 +1923,18 @@ impl ServerHandler for MaestroServer {
         }
         info.server_info = implementation;
         info.instructions = Some(
-            "Maestro reports the governance state of the workspace: what needs the owner, open asks, \
-             work states, loop health, initiatives and the fleet. Call maestro_context at the start of \
-             substantive work and before filing an ask. Agent tools file an ask (maestro_ask_file) or \
-             record a request for the owner (queue work, request an action, close with a receipt, hand \
-             back, escalate); none of them starts anything. The maestro_flow tools run a flow's steps \
-             for a verified session: next and status read, the others write that session's own \
-             instances, and propose_adoption and propose_retirement put a change of owner or a \
-             retirement to the owner as an ask, applied only on the owner's answer. Answering asks, approving work and dispatch are owner actions taken in the \
-             owner's app."
+            "Maestro reports the governance state of the workspace: live peer sessions and collisions, \
+             active PRs, owner holds, recent decisions, standing grants, capacity headroom, papercuts, \
+             active rules, initiatives and loops. Call maestro_context when coordinating across parallel \
+             lanes, before filing an ask or escalating to the owner, or when starting multi-file repo \
+             work that needs peer-collision or decision awareness; skip it on casual or single-turn \
+             prompts. Agent tools file an ask (maestro_ask_file) or record a request for the owner \
+             (queue work, request an action, close with a receipt, hand back, escalate); none of them \
+             starts anything. The maestro_flow tools run a flow's steps for a verified session: next and \
+             status read, the others write that session's own instances, and propose_adoption and \
+             propose_retirement put a change of owner or a retirement to the owner as an ask, applied \
+             only on the owner's answer. Answering asks, approving work and dispatch are owner actions \
+             taken in the owner's app."
                 .to_string(),
         );
         if let Some(note) = setup_note(&self.paths) {
@@ -1867,7 +2072,9 @@ impl ServerHandler for MaestroServer {
     ) -> impl Future<Output = Result<ListPromptsResult, McpError>> + Send + '_ {
         let prompt = Prompt::new(
             "maestro_context",
-            Some("Load the governance context for a session before substantive work."),
+            Some(
+                "Load scope-filtered governance context (peers, PRs, holds, decisions, grants, capacity, papercuts, rules) when coordinating across lanes, before filing an ask, or starting multi-file repo work.",
+            ),
             Some(vec![
                 prompt_arg("cwd", "Working directory of the session"),
                 prompt_arg("project", "Project name, when not inferable from cwd"),
@@ -1889,10 +2096,16 @@ impl ServerHandler for MaestroServer {
             }
             let args = request.arguments.unwrap_or_default();
             let get = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::to_string);
-            let scope = ContextScope { cwd: get("cwd"), project: get("project"), initiative: get("initiative") };
-            let packet = tokio::task::spawn_blocking(move || views::context(&this.store(), scope))
-                .await
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            let ctx_args = ContextArgs {
+                cwd: get("cwd"),
+                project: get("project"),
+                initiative: get("initiative"),
+                ..Default::default()
+            };
+            let packet =
+                tokio::task::spawn_blocking(move || build_context_packet(&this.store(), &this.hosts, &ctx_args))
+                    .await
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             let mut result = GetPromptResult::new(vec![PromptMessage::new_text(Role::User, packet.render_markdown(8))]);
             result.description = Some("Maestro governance context".to_string());
             Ok(result.into())

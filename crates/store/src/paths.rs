@@ -201,6 +201,11 @@ impl Paths {
         self.broomva_home.join(machine_rel("loop_ticks"))
     }
 
+    /// The machine-local papercuts ledger (`$BROOMVA_HOME/ledger/papercuts.jsonl`).
+    pub fn papercuts_ledger(&self) -> PathBuf {
+        self.broomva_home.join("ledger/papercuts.jsonl")
+    }
+
     /// The layout is the location's: `$BROOMVA_HOME/work` is by initiative, any other root flat.
     pub fn work_layout(&self) -> WorkLayout {
         if same_dir(&self.work_root, &self.broomva_home.join(machine_rel("work"))) {

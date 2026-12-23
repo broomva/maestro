@@ -322,7 +322,7 @@ fn a_100_mb_ticks_ledger_is_read_by_its_tail() {
         let out = maestro()
             .env("BROOMVA_HOME", home)
             .args(["context", "--format", "hook", "--cwd"])
-            .arg(fixture().join("workspace/apps/demo"))
+            .arg(fixture().join("workspace"))
             .output()
             .unwrap();
         assert!(out.status.success());

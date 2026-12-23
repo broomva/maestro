@@ -32,7 +32,7 @@ pub use paseo::{
     PARENT_AGENT_LABEL, PaseoAgent, PaseoRegistry, PermissionLike, describe_permission, permission_request_id,
     resolve_real, within,
 };
-pub use t3::{LiveThreads, MAX_T3_ID, Resolution, T3Destination, T3Registry, T3Thread, is_safe_t3_id};
+pub use t3::{LiveThreads, MAX_T3_ID, Resolution, T3Destination, T3PullRequest, T3Registry, T3Thread, is_safe_t3_id};
 
 use maestro_core::SourceError;
 use maestro_core::need::Need;
@@ -1607,18 +1607,21 @@ impl SurfaceRegistry {
     /// a T3 registry that did not read at all. A view must not show the needs as complete while
     /// `unreadable` holds anything.
     pub fn live_permission_report(&self, project: Option<&str>, since: Option<&str>) -> PermissionNeeds {
+        self.live_context_report(project, since).permissions
+    }
+
+    /// Single-pass live enumeration across Paseo, T3, and Direct registries for context packets:
+    /// returns every live session (with cwd, branch, title, harness, and linked PRs), all pending
+    /// permission/question needs, and every unreadable source so callers never read twice or drop
+    /// degraded surfaces.
+    pub fn live_context_report(&self, project: Option<&str>, since: Option<&str>) -> LiveContextReport {
         // The one boundary (BRO-3846): every configured surface's read failure becomes an unread
         // source here: a registry missing, inaccessible or disconnected, or an entry that does not
         // read. A surface with no registry configured has nothing to read and adds nothing.
-        let mut report = PermissionNeeds::default();
+        let mut permissions = PermissionNeeds::default();
+        let mut sessions = Vec::new();
         let (project, since) = (project.map(str::to_string), since.map(str::to_string));
         let mut questions: Vec<Need> = Vec::new();
-        let mut add = |surface: Surface, id: String, prompts: &[PermissionPrompt], environment: Option<String>| {
-            let sref = SessionRef { surface, environment, id };
-            for prompt in prompts {
-                report.needs.push(prompt.to_need(&sref, project.clone(), since.clone()));
-            }
-        };
         let mut unread: Vec<UnreadSource> = Vec::new();
         let mut unreadable = |surface: Surface, list: Vec<(String, String)>| {
             unread.extend(
@@ -1630,7 +1633,23 @@ impl SurfaceRegistry {
             let (agents, failed) = paseo.list_live_report();
             unreadable(Surface::Paseo, failed);
             for agent in agents {
-                add(Surface::Paseo, agent.id, &agent.pending_permissions, None);
+                let sref = SessionRef { surface: Surface::Paseo, environment: None, id: agent.id.clone() };
+                let session_needs: Vec<Need> = agent
+                    .pending_permissions
+                    .iter()
+                    .map(|p| p.to_need(&sref, project.clone(), since.clone()))
+                    .collect();
+                permissions.needs.extend(session_needs.iter().cloned());
+                sessions.push(LiveSession {
+                    session: sref,
+                    cwd: agent.cwd,
+                    harness: agent.provider,
+                    status: agent.status,
+                    title: None,
+                    branch: None,
+                    pull_requests: Vec::new(),
+                    needs: session_needs,
+                });
             }
         }
         if let Some(t3) = &self.t3 {
@@ -1644,21 +1663,57 @@ impl SurfaceRegistry {
                     environment: thread.environment_id.clone(),
                     id: thread.id.clone(),
                 };
-                questions
-                    .extend(thread.pending_questions.iter().map(|q| q.to_need(&sref, project.clone(), since.clone())));
-                add(Surface::T3, thread.id, &thread.pending_permissions, thread.environment_id);
+                let thread_questions: Vec<Need> =
+                    thread.pending_questions.iter().map(|q| q.to_need(&sref, project.clone(), since.clone())).collect();
+                let thread_perms: Vec<Need> = thread
+                    .pending_permissions
+                    .iter()
+                    .map(|p| p.to_need(&sref, project.clone(), since.clone()))
+                    .collect();
+                questions.extend(thread_questions.iter().cloned());
+                permissions.needs.extend(thread_perms.iter().cloned());
+                let mut session_needs = thread_perms;
+                session_needs.extend(thread_questions);
+                let harness = thread.session_harness().or_else(|| thread.harness()).map(|h| h.as_str().to_string());
+                let cwd = thread.worktree_path.clone().unwrap_or(thread.cwd);
+                sessions.push(LiveSession {
+                    session: sref,
+                    cwd,
+                    harness,
+                    status: thread.status,
+                    title: thread.title,
+                    branch: thread.branch,
+                    pull_requests: thread.pull_requests,
+                    needs: session_needs,
+                });
             }
         }
         if let Some(direct) = &self.direct {
-            let (sessions, failed) = direct.list_live_report();
+            let (direct_sessions, failed) = direct.list_live_report();
             unreadable(Surface::Direct, failed);
-            for session in sessions {
-                add(Surface::Direct, session.id, &session.pending_permissions, None);
+            for session in direct_sessions {
+                let sref = SessionRef { surface: Surface::Direct, environment: None, id: session.id.clone() };
+                let session_needs: Vec<Need> = session
+                    .pending_permissions
+                    .iter()
+                    .map(|p| p.to_need(&sref, project.clone(), since.clone()))
+                    .collect();
+                permissions.needs.extend(session_needs.iter().cloned());
+                sessions.push(LiveSession {
+                    session: sref,
+                    cwd: session.cwd,
+                    harness: session.harness.map(|h| h.as_str().to_string()),
+                    status: Some("live".to_string()),
+                    title: None,
+                    branch: None,
+                    pull_requests: Vec::new(),
+                    needs: session_needs,
+                });
             }
         }
-        report.needs.extend(questions);
-        report.unreadable = unread;
-        report
+        permissions.needs.extend(questions);
+        permissions.unreadable = unread;
+        LiveContextReport { sessions, permissions }
     }
 }
 
@@ -1694,4 +1749,24 @@ impl PermissionNeeds {
 pub struct UnreadSource {
     pub surface: Surface,
     pub error: SourceError,
+}
+
+/// One live session enumerated from a surface registry, for peer-collision and PR context.
+#[derive(Debug, Clone)]
+pub struct LiveSession {
+    pub session: SessionRef,
+    pub cwd: String,
+    pub harness: Option<String>,
+    pub status: Option<String>,
+    pub title: Option<String>,
+    pub branch: Option<String>,
+    pub pull_requests: Vec<T3PullRequest>,
+    pub needs: Vec<Need>,
+}
+
+/// Live sessions, permission/question needs, and unreadable surfaces from a single registry pass.
+#[derive(Debug, Clone, Default)]
+pub struct LiveContextReport {
+    pub sessions: Vec<LiveSession>,
+    pub permissions: PermissionNeeds,
 }
