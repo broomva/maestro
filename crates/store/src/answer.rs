@@ -195,8 +195,7 @@ fn edit(source: &str, item: &Item, keys: &[(&str, &str)], replaceable: &[&str], 
         let body =
             if i == 0 { &source[item.start..at + line.len()] } else { line.strip_prefix(pad.as_str()).unwrap_or("") };
         let own = i == 0 || (line.starts_with(pad.as_str()) && !body.starts_with(' '));
-        let hit =
-            own.then(|| keys.iter().find(|(k, _)| body.strip_prefix(k).is_some_and(|r| r.starts_with(':')))).flatten();
+        let hit = own.then(|| keys.iter().find(|(k, _)| matches_yaml_key(body, k))).flatten();
         match hit {
             Some((k, v)) => {
                 let value = body[k.len() + 1..].trim();
@@ -223,6 +222,25 @@ fn edit(source: &str, item: &Item, keys: &[(&str, &str)], replaceable: &[&str], 
     }
     out.push_str(&source[item.end..]);
     Ok(out)
+}
+
+/// Whether `body` starts with the exact YAML mapping key `key`: `key` followed by `:` and then
+/// whitespace or end-of-line (never another key character like `status:source: imported`).
+fn matches_yaml_key(body: &str, key: &str) -> bool {
+    let Some(rest) = body.strip_prefix(key) else { return false };
+    let Some(after_colon) = rest.strip_prefix(':') else { return false };
+    after_colon.is_empty() || matches!(after_colon.as_bytes()[0], b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// Every entry in an ask's parsed YAML row except the three archive fields stamped by dismissal.
+fn non_archive_entries(ask: &Ask) -> Option<std::collections::BTreeMap<&str, &maestro_core::js::JsValue>> {
+    let map = ask.row.as_object()?;
+    Some(
+        map.iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "status" | "archived_at" | "archived_reason"))
+            .map(|(k, v)| (k.as_str(), v))
+            .collect(),
+    )
 }
 
 /// A JSON string, which is a YAML double-quoted scalar with the same value.
@@ -295,7 +313,9 @@ fn verify_dismissed(
             && a.extra.get("archived_reason").and_then(|v| v.as_str()) == Some(reason)
             && a.answer.is_none()
             && a.answer_option.is_none()
-            && a.answered_at.is_none();
+            && a.answered_at.is_none()
+            && non_archive_entries(b).is_some()
+            && non_archive_entries(a) == non_archive_entries(b);
         if !ok {
             return Err(Refusal::Unverified(format!("{} did not read back archived", b.handle())));
         }
@@ -696,5 +716,76 @@ asks:
             assert!(!open_txt.contains("q1\t"), "dismissed ask q1 must not appear in open asks: {open_txt}");
             assert!(open_txt.contains("q2\t"), "untouched ask q2 must remain open: {open_txt}");
         }
+    }
+
+    #[test]
+    fn dismissed_preserves_colon_prefixed_keys_like_status_source_without_data_loss() {
+        use crate::answer::{Dismiss, Select, dismissed};
+        use maestro_core::ask::AskState;
+
+        let source = "\
+arc: colon-keys
+asks:
+  - id: q1
+    ask: \"Does dismiss preserve keys sharing a prefix?\"
+    status:source: imported
+    archived_reason:extra: keep-me
+    custom_note: intact
+    options:
+      - id: yes
+        label: \"Yes\"
+";
+        let before = crate::ask_ledger_of("colon.yaml", source).unwrap();
+        let d = Dismiss { reason: Some("no longer needed"), at: "2026-12-23T15:00:00Z" };
+        let edited = dismissed(source, "colon.yaml", &Select { handle: "q1" }, &before.asks[0].hash(), &d).unwrap();
+        let after = crate::ask_ledger_of("colon.yaml", &edited).unwrap();
+        let ask = &after.asks[0];
+        assert_eq!(ask.state(), AskState::Archived);
+        assert_eq!(ask.status.as_deref(), Some("archived"));
+        assert_eq!(ask.extra.get("archived_at").and_then(|v| v.as_str()), Some("2026-12-23T15:00:00Z"));
+        assert_eq!(ask.extra.get("archived_reason").and_then(|v| v.as_str()), Some("no longer needed"));
+        assert_eq!(
+            ask.extra.get("status:source").and_then(|v| v.as_str()),
+            Some("imported"),
+            "status:source must not be overwritten:\n{edited}"
+        );
+        assert_eq!(
+            ask.extra.get("archived_reason:extra").and_then(|v| v.as_str()),
+            Some("keep-me"),
+            "archived_reason:extra must not be overwritten:\n{edited}"
+        );
+        assert_eq!(ask.extra.get("custom_note").and_then(|v| v.as_str()), Some("intact"));
+    }
+
+    #[test]
+    fn verify_dismissed_refuses_any_drop_or_mutation_of_non_archive_target_fields() {
+        use crate::answer::{Select, verify_dismissed};
+
+        let source = "\
+asks:
+  - id: q1
+    ask: \"Original?\"
+    custom_note: intact
+";
+        let tampered = "\
+asks:
+  - id: q1
+    ask: \"Original?\"
+    custom_note: tampered
+    status: \"archived\"
+    archived_at: \"2026-12-23T15:00:00Z\"
+    archived_reason: \"dismissed by owner\"
+";
+        let before = crate::ask_ledger_of("t.yaml", source).unwrap();
+        let err = verify_dismissed(
+            tampered,
+            "t.yaml",
+            &before,
+            &Select { handle: "q1" },
+            "2026-12-23T15:00:00Z",
+            "dismissed by owner",
+        )
+        .unwrap_err();
+        assert!(matches!(err, crate::answer::Refusal::Unverified(_)), "{err:?}");
     }
 }

@@ -45,8 +45,86 @@
     setTimeout(() => { toastAnnouncer.textContent = msg; }, 0);
   };
 
-  const renderFailureToast = (titleText, url, message) => {
+  // toast:begin
+  const isDismissAction = (meta, receipt) =>
+    meta?.verb === "ask.dismiss" || receipt?.intent?.verb === "ask.dismiss";
+
+  const isWrittenSettled = (meta, receipt) => {
+    if (!receipt || receipt.stage !== "written") return false;
+    if (isDismissAction(meta, receipt)) return Boolean(receipt.landing);
+    return Boolean(receipt.woke && receipt.landing);
+  };
+
+  const failureToastCopy = (titleText, message, isDismiss) => {
+    const fallback = isDismiss ? "Dismissal failed." : "Answer submission failed.";
+    const detail = message || fallback;
+    return {
+      title: isDismiss ? `Could not dismiss · ${titleText}` : `Could not submit · ${titleText}`,
+      sub: detail,
+      announce: isDismiss ? `Could not dismiss ask: ${detail}` : `Could not submit answer: ${detail}`,
+    };
+  };
+
+  const toastInitialCopy = (meta) => {
+    if (isDismissAction(meta)) {
+      const name = meta.title || meta.handle || "ask";
+      return {
+        title: `Dismissing · ${name}`,
+        sub: "Archiving in 8s...",
+        announce: `Dismissing ${name}. Archiving in 8 seconds. Undo is available.`,
+      };
+    }
+    return {
+      title: `Answered · ${meta.optionLabel || meta.option || "saved"}`,
+      sub: "Saving in 8s...",
+      announce: `Answered ${meta.optionLabel || meta.option || ""}. Saving in 8 seconds. Undo is available.`,
+    };
+  };
+
+  const summarizeOutcome = (receipt) => {
+    const parts = [];
+    let warn = false;
+    if (receipt.intent?.verb === "ask.dismiss") {
+      parts.push("Archived · no agent woken");
+    } else if (receipt.delivery === "primary_notified") {
+      parts.push("Agent woken");
+    } else if (receipt.delivery === "fallback_notified") {
+      warn = true;
+      parts.push("Routed to fallback orchestrator");
+    } else if (receipt.woke) {
+      const w = receipt.woke;
+      if (w.startsWith("told T3 thread")) parts.push("Agent woken");
+      else if (w.includes("routed to fallback T3 thread")) {
+        warn = true;
+        parts.push("Routed to fallback orchestrator");
+      } else if (w === "no session is named on the ask") {
+        // Omit noise when no session was attached.
+      } else {
+        warn = true;
+        parts.push(w);
+      }
+    }
+    if (receipt.landing) {
+      const l = receipt.landing;
+      const pr = l.match(/landing PR #(\d+)/);
+      if (l === "local only (not pushed)") parts.push("Saved locally");
+      else if (pr && l.includes("set to merge")) parts.push(`PR #${pr[1]} queued`);
+      else if (pr && l.includes("auto-merge is disabled")) parts.push(`PR #${pr[1]} open`);
+      else if (pr) {
+        warn = true;
+        parts.push(l);
+      } else {
+        warn = true;
+        parts.push(l);
+      }
+    }
+    return { text: parts.join(" · "), warn };
+  };
+  // toast:end
+
+  const renderFailureToast = (titleText, url, message, isDismiss = false) => {
     if (!toastHost) return;
+    const text = failureToastCopy(titleText, message, isDismiss);
     const el = document.createElement("div");
     el.className = "mv-toast";
     el.dataset.tone = "fail";
@@ -56,10 +134,10 @@
     copy.className = "mv-toast-copy";
     const title = document.createElement("p");
     title.className = "mv-toast-title";
-    title.textContent = `Could not submit · ${titleText}`;
+    title.textContent = text.title;
     const sub = document.createElement("p");
     sub.className = "mv-toast-sub";
-    sub.textContent = message || "Answer submission failed.";
+    sub.textContent = text.sub;
     copy.append(title, sub);
     const close = document.createElement("button");
     close.type = "button";
@@ -79,7 +157,7 @@
     }
     el.append(head, actions);
     toastHost.append(el);
-    announceToast(`Could not submit answer: ${message || "Answer submission failed."}`);
+    announceToast(text.announce);
   };
 
   const loadStored = () => {
@@ -149,46 +227,6 @@
     }
   };
 
-  const summarizeOutcome = (receipt) => {
-    const parts = [];
-    let warn = false;
-    if (receipt.intent?.verb === "ask.dismiss") {
-      parts.push("Archived · no agent woken");
-    } else if (receipt.delivery === "primary_notified") {
-      parts.push("Agent woken");
-    } else if (receipt.delivery === "fallback_notified") {
-      warn = true;
-      parts.push("Routed to fallback orchestrator");
-    } else if (receipt.woke) {
-      const w = receipt.woke;
-      if (w.startsWith("told T3 thread")) parts.push("Agent woken");
-      else if (w.includes("routed to fallback T3 thread")) {
-        warn = true;
-        parts.push("Routed to fallback orchestrator");
-      } else if (w === "no session is named on the ask") {
-        // Omit noise when no session was attached.
-      } else {
-        warn = true;
-        parts.push(w);
-      }
-    }
-    if (receipt.landing) {
-      const l = receipt.landing;
-      const pr = l.match(/landing PR #(\d+)/);
-      if (l === "local only (not pushed)") parts.push("Saved locally");
-      else if (pr && l.includes("set to merge")) parts.push(`PR #${pr[1]} queued`);
-      else if (pr && l.includes("auto-merge is disabled")) parts.push(`PR #${pr[1]} open`);
-      else if (pr) {
-        warn = true;
-        parts.push(l);
-      } else {
-        warn = true;
-        parts.push(l);
-      }
-    }
-    return { text: parts.join(" · "), warn };
-  };
-
   const renderToast = (meta, initialReceipt) => {
     if (!toastHost) return null;
     const el = document.createElement("div");
@@ -199,13 +237,14 @@
     head.className = "mv-toast-head";
     const copy = document.createElement("div");
     copy.className = "mv-toast-copy";
+    const initCopy = toastInitialCopy(meta);
     const title = document.createElement("p");
     title.className = "mv-toast-title";
-    title.textContent = `Answered · ${meta.optionLabel || meta.option || "saved"}`;
+    title.textContent = initCopy.title;
     const sub = document.createElement("p");
     sub.className = "mv-toast-sub";
     sub.setAttribute("aria-live", "off");
-    sub.textContent = "Saving in 8s...";
+    sub.textContent = initCopy.sub;
     copy.append(title, sub);
 
     const close = document.createElement("button");
@@ -230,7 +269,7 @@
 
     el.append(head, actions, bar);
     toastHost.append(el);
-    announceToast(`Answered ${meta.optionLabel || meta.option || ""}. Saving in 8 seconds. Undo is available.`);
+    announceToast(initCopy.announce);
 
     const state = { el, meta, settled: false, dismissed: false };
     activeToasts.set(meta.id, state);
@@ -266,13 +305,18 @@
       sub.textContent = "Undoing...";
       try {
         await post("/owner/answer/undo", { id: meta.id });
+        const isDismiss = isDismissAction(meta, initialReceipt);
         state.settled = true;
         if (meta.ledger && meta.handle) inFlightKeys.delete(askKey(meta.ledger, meta.handle));
         saveStored();
         el.dataset.tone = "warn";
-        title.textContent = "Answer undone";
+        title.textContent = isDismiss ? "Dismissal undone" : "Answer undone";
         sub.textContent = "Nothing was written to the ledger.";
-        announceToast("Answer undone. Nothing was written to the ledger.");
+        announceToast(
+          isDismiss
+            ? "Dismissal undone. Nothing was written to the ledger."
+            : "Answer undone. Nothing was written to the ledger.",
+        );
         addOpenLink("Return to decision");
         window.__maestroInvalidate?.();
         syncPendingUi();
@@ -286,10 +330,13 @@
       let receipt = initialReceipt || { id: meta.id, stage: "signed", applies_at_ms: meta.applies_at_ms };
       const started = Date.now();
       for (let i = 0; i < 240 && !state.dismissed; i++) {
+        const isDismiss = isDismissAction(meta, receipt);
         if (receipt.stage === "signed") {
           const leftMs = Math.max(0, receipt.applies_at_ms - (Date.now() + (meta.offset || 0)));
           const leftSec = Math.ceil(leftMs / 1000);
-          sub.textContent = leftSec > 0 ? `Saving in ${leftSec}s · ${meta.title || meta.handle}` : "Writing to ledger...";
+          sub.textContent = isDismiss
+            ? (leftSec > 0 ? `Archiving in ${leftSec}s · ${meta.title || meta.handle}` : "Archiving in ledger...")
+            : (leftSec > 0 ? `Saving in ${leftSec}s · ${meta.title || meta.handle}` : "Writing to ledger...");
           bar.style.transform = `scaleX(${Math.max(0, Math.min(1, leftMs / windowMs))})`;
           if (leftSec === 0) {
             undo.remove();
@@ -297,16 +344,22 @@
         } else if (receipt.stage === "applying") {
           el.dataset.tone = "pending";
           actions.replaceChildren();
-          sub.textContent = `Writing to ledger... ${meta.title || ""}`.trim();
+          sub.textContent = isDismiss
+            ? `Archiving in ledger... ${meta.title || ""}`.trim()
+            : `Writing to ledger... ${meta.title || ""}`.trim();
           bar.style.transform = "scaleX(0.12)";
         } else if (receipt.stage === "written") {
-          const done = Boolean(receipt.woke && receipt.landing);
+          const done = isWrittenSettled(meta, receipt);
           const { text, warn } = summarizeOutcome(receipt);
           el.dataset.tone = warn ? "warn" : "ok";
-          title.textContent = `Saved · ${meta.optionLabel || receipt.label || "answered"}`;
+          title.textContent = isDismiss
+            ? `Dismissed · ${meta.title || meta.handle || "archived"}`
+            : `Saved · ${meta.optionLabel || receipt.label || "answered"}`;
           sub.textContent = done
-            ? (text || "Written to maestro/ledger.")
-            : (text ? `${text} · finishing...` : "Written to ledger · waking agent...");
+            ? (text || (isDismiss ? "Archived in maestro/ledger." : "Written to maestro/ledger."))
+            : (text
+                ? `${text} · finishing...`
+                : (isDismiss ? "Archived in ledger · finishing..." : "Written to ledger · waking agent..."));
           actions.replaceChildren();
           if (done) {
             state.settled = true;
@@ -318,7 +371,11 @@
             saveStored();
             window.__maestroInvalidate?.();
             syncPendingUi();
-            announceToast(`Saved ${meta.optionLabel || receipt.label || "answer"}. ${text || ""}`.trim());
+            announceToast(
+              isDismiss
+                ? `Dismissed ${meta.title || meta.handle || "ask"}. ${text || ""}`.trim()
+                : `Saved ${meta.optionLabel || receipt.label || "answer"}. ${text || ""}`.trim(),
+            );
             if (!warn) setTimeout(() => { if (!state.dismissed) dismiss(); }, 6000);
             return;
           }
@@ -327,9 +384,13 @@
           if (meta.ledger && meta.handle) inFlightKeys.delete(askKey(meta.ledger, meta.handle));
           saveStored();
           el.dataset.tone = "warn";
-          title.textContent = "Answer undone";
+          title.textContent = isDismiss ? "Dismissal undone" : "Answer undone";
           sub.textContent = "Nothing was written to the ledger.";
-          announceToast("Answer undone. Nothing was written to the ledger.");
+          announceToast(
+            isDismiss
+              ? "Dismissal undone. Nothing was written to the ledger."
+              : "Answer undone. Nothing was written to the ledger.",
+          );
           addOpenLink("Return to decision");
           window.__maestroInvalidate?.();
           syncPendingUi();
@@ -339,9 +400,13 @@
           if (meta.ledger && meta.handle) inFlightKeys.delete(askKey(meta.ledger, meta.handle));
           saveStored();
           el.dataset.tone = "fail";
-          title.textContent = "Could not write answer";
+          title.textContent = isDismiss ? "Could not dismiss ask" : "Could not write answer";
           sub.textContent = receipt.error || "Write failed.";
-          announceToast(`Could not write answer: ${receipt.error || "Write failed."}`);
+          announceToast(
+            isDismiss
+              ? `Could not dismiss ask: ${receipt.error || "Write failed."}`
+              : `Could not write answer: ${receipt.error || "Write failed."}`,
+          );
           addOpenLink("Review decision");
           window.__maestroInvalidate?.();
           syncPendingUi();
@@ -691,7 +756,7 @@
           });
         } catch (e) {
           if (signal.aborted) {
-            renderFailureToast(askTitle, askUrl, e?.message);
+            renderFailureToast(askTitle, askUrl, e?.message, true);
             return;
           }
           throw e;
@@ -700,6 +765,7 @@
         const offset = (typeof done.now_ms === "number" ? done.now_ms : Date.now()) - Date.now();
         renderToast({
           id: done.id,
+          verb: "ask.dismiss",
           ledger,
           handle,
           title: askTitle,
@@ -720,7 +786,7 @@
         } else if (nextUrl) {
           location.assign(nextUrl);
         } else {
-          sayDismiss("Dismissed without answer. Saving in background. You can undo from the notification.", "success");
+          sayDismiss("Dismissed without answer. Archiving in background. You can undo from the notification.", "success");
         }
       };
 

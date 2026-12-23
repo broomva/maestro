@@ -3195,7 +3195,7 @@ mutate crates/store/src/health.rs '            let start = size.saturating_sub(T
 # Recorded delivery is not evidence that an agent executed the answer.
 mutate crates/store/src/delivery.rs 'self.stage == Stage::Written' 'true'
 mutate crates/store/src/delivery.rs 'latest.remove(id);' 'let _ = id;'
-mutate crates/store/src/delivery.rs '|| receipt.intent.verb != "ask.answer"' '|| false'
+mutate crates/store/src/delivery.rs '|| !matches!(receipt.intent.verb.as_str(), "ask.answer" | "ask.dismiss")' '|| false'
 mutate crates/store/src/delivery.rs '|| receipt.signed_at.parse::<jiff::Timestamp>().is_err()' '|| false'
 mutate crates/view/src/screens/web_today.rs 'section.errors.iter().take(8)' 'section.errors.iter()'
 mutate crates/view/src/screens/web_today.rs 'section.data.iter().flatten().take(8)' 'section.data.iter().flatten()'
@@ -3307,6 +3307,10 @@ mutate $ow '        if req.hash != ask.hash() {' '        if false {'
 mutate $ow '        if expect_dismiss && intent.verb != "ask.dismiss" {' '        if false {'
 mutate $ow '        if !expect_dismiss && intent.verb == "ask.dismiss" {' '        if false {'
 mutate $ans '            if r.intent.verb == "ask.dismiss" {' '            if false {'
+mutate $sans 'after_colon.is_empty() || matches!(after_colon.as_bytes()[0], b''' ''' | b'''\t''' | b'''\r''' | b'''\n''')' 'true'
+mutate $sans '            && non_archive_entries(a) == non_archive_entries(b);' '            && true;'
+mutate crates/store/src/delivery.rs '                Ok(receipt) if receipt.intent.verb == "ask.dismiss" => {' '                Ok(receipt) if false => {'
+mutate $ow '            && exp_us <= maestro_store::views::timestamp_us(now)' '            && false'
 
 echo "mutation  $killed of $total killed (shard $shard_i/$shard_n of $seen mutants, scope: $scope)"
 # Every shard has work on the full list; under a scope an empty shard is the point.

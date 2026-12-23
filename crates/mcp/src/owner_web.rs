@@ -41,9 +41,23 @@ pub struct Owner {
 
 #[derive(Clone)]
 enum Pending {
-    Push { change: crate::push::Change, challenge: String, at: Instant },
-    Enroll { challenge: String, at: Instant },
-    Answer { intent: Intent, label: String, session: Option<String>, challenge: String, at: Instant },
+    Push {
+        change: crate::push::Change,
+        challenge: String,
+        at: Instant,
+    },
+    Enroll {
+        challenge: String,
+        at: Instant,
+    },
+    Answer {
+        intent: Intent,
+        label: String,
+        session: Option<String>,
+        expires_at_us: Option<i64>,
+        challenge: String,
+        at: Instant,
+    },
 }
 
 impl Pending {
@@ -350,6 +364,7 @@ impl Owner {
         let nonce = passkey::nonce();
         let challenge = passkey::challenge(&intent.canonical(), &nonce);
         let session = ask.origin.as_ref().and_then(|o| o.session.clone());
+        let expires_at_us = ask.expires_at_us();
         self.keep_answer(
             &nonce,
             &req.ledger,
@@ -358,6 +373,7 @@ impl Owner {
                 intent,
                 label: option.label.clone(),
                 session,
+                expires_at_us,
                 challenge: challenge.clone(),
                 at: Instant::now(),
             },
@@ -421,6 +437,7 @@ impl Owner {
                 intent,
                 label: "Dismissed without answer".into(),
                 session: None,
+                expires_at_us: None,
                 challenge: challenge.clone(),
                 at: Instant::now(),
             },
@@ -468,6 +485,7 @@ impl Owner {
                 intent,
                 label: "Abandon this flow instance".into(),
                 session: None,
+                expires_at_us: None,
                 challenge: challenge.clone(),
                 at: Instant::now(),
             },
@@ -493,7 +511,7 @@ impl Owner {
         now: jiff::Timestamp,
         expect_dismiss: bool,
     ) -> Result<Receipt, String> {
-        let Some(Pending::Answer { intent, label, session, challenge, .. }) = self.take(nonce) else {
+        let Some(Pending::Answer { intent, label, session, expires_at_us, challenge, .. }) = self.take(nonce) else {
             return Err("that answer request expired; answer again".into());
         };
         if expect_dismiss && intent.verb != "ask.dismiss" {
@@ -501,6 +519,12 @@ impl Owner {
         }
         if !expect_dismiss && intent.verb == "ask.dismiss" {
             return Err("that dismiss request must finish on the dismiss endpoint".into());
+        }
+        if !expect_dismiss
+            && let Some(exp_us) = expires_at_us
+            && exp_us <= maestro_store::views::timestamp_us(now)
+        {
+            return Err("the ask has expired".into());
         }
         let keyring = Keyring::load(&self.dir)?;
         let cred = passkey::verify(&self.party, &keyring, &challenge, a)?;
@@ -721,6 +745,7 @@ mod tests {
                     intent: intent.clone(),
                     label: "No".into(),
                     session: None,
+                    expires_at_us: None,
                     challenge: c.into(),
                     at: Instant::now(),
                 },
@@ -848,7 +873,14 @@ mod tests {
         // Inserted directly, so no newer request prunes it first.
         o.pending.lock().unwrap().insert(
             "old".into(),
-            Pending::Answer { intent, label: "No".into(), session: None, challenge: challenge.clone(), at },
+            Pending::Answer {
+                intent,
+                label: "No".into(),
+                session: None,
+                expires_at_us: None,
+                challenge: challenge.clone(),
+                at,
+            },
         );
         let now = jiff::Timestamp::from_second(1_800_000_000).unwrap();
         assert!(o.answer_finish("old", &sign(&challenge), now).is_err());
@@ -1118,5 +1150,77 @@ asks:
             )
             .unwrap_err();
         assert!(exp_err.contains("expired"), "{exp_err}");
+    }
+
+    #[tokio::test]
+    async fn prefetched_answer_challenge_is_refused_if_ask_expires_before_finish() {
+        let d = tempfile::tempdir().unwrap();
+        let o = owner(d.path());
+        keyring().save(&o.dir).unwrap();
+        let asks = o.writer.workspace.join(".broomva/asks");
+        std::fs::create_dir_all(&asks).unwrap();
+        std::fs::write(
+            asks.join("ttl.yaml"),
+            "\
+asks:
+  - id: bounded
+    headline: Time-bounded ask
+    ask: Answer before deadline
+    expires_at: \"2099-01-01T00:00:00Z\"
+    options:
+      - id: yes
+        label: Yes
+",
+        )
+        .unwrap();
+        let mut paths = maestro_store::Paths::under(d.path());
+        paths.workspace = o.writer.workspace.clone();
+        let store = maestro_store::Store::new(paths, maestro_store::TreeSource::WorkingTree);
+        let ledger = store.ask_ledger("ttl.yaml").unwrap().unwrap();
+        let ask = &ledger.asks[0];
+
+        // Prefetch challenge while still before expires_at.
+        let begin = o
+            .answer_begin(
+                &store,
+                &AnswerBegin {
+                    ledger: "ttl.yaml".into(),
+                    handle: "bounded".into(),
+                    hash: ask.hash().to_string(),
+                    option: "yes".into(),
+                    note: String::new(),
+                },
+            )
+            .unwrap();
+        let nonce = begin["nonce"].as_str().unwrap();
+        let assertion = sign(begin["challenge"].as_str().unwrap());
+
+        // Finishing at or after expires_at must be refused even though the challenge was prefetched.
+        let at_expiry: jiff::Timestamp = "2099-01-01T00:00:00Z".parse().unwrap();
+        let err = o.answer_finish(nonce, &assertion, at_expiry).unwrap_err();
+        assert!(err.contains("expired"), "expected expiry refusal, got: {err}");
+
+        // Finishing strictly before expires_at succeeds.
+        let begin2 = o
+            .answer_begin(
+                &store,
+                &AnswerBegin {
+                    ledger: "ttl.yaml".into(),
+                    handle: "bounded".into(),
+                    hash: ask.hash().to_string(),
+                    option: "yes".into(),
+                    note: String::new(),
+                },
+            )
+            .unwrap();
+        let before_expiry: jiff::Timestamp = "2098-12-31T23:59:59Z".parse().unwrap();
+        let ok = o
+            .answer_finish(
+                begin2["nonce"].as_str().unwrap(),
+                &sign(begin2["challenge"].as_str().unwrap()),
+                before_expiry,
+            )
+            .unwrap();
+        assert_eq!(ok.stage, Stage::Signed);
     }
 }

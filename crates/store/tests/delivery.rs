@@ -193,3 +193,59 @@ fn delivery_status_distinguishes_written_only_primary_and_fallback_receipts() {
     assert!(!bad.session_notified());
     assert!(!bad.fallback_notified());
 }
+
+#[test]
+fn valid_dismiss_receipts_do_not_degrade_answer_delivery_history() {
+    let (_dir, store) = machine();
+    let answer = receipt("answer1111111111", "written");
+    let dismiss = json!({
+        "id": "dismiss111111111",
+        "intent": {
+            "verb": "ask.dismiss",
+            "ledger": "demo.yaml",
+            "handle": "ask-old",
+            "hash": "entry-hash",
+            "option": "",
+            "note": "no longer needed"
+        },
+        "stage": "written",
+        "signed_at": "2026-11-23T12:05:00Z",
+        "commit": "abcdef0123456789",
+        "woke": null,
+        "delivery": "written_only",
+        "landing": "local only (not pushed)",
+        "error": null
+    });
+    write(&store, &[answer, dismiss]);
+    let read = store.answer_deliveries();
+    assert!(read.errors.is_empty(), "valid dismiss receipt must not emit SourceError: {:?}", read.errors);
+    let rows = read.data.unwrap();
+    assert_eq!(rows.len(), 1, "dismiss receipt must not appear as an unnotified answer delivery");
+    assert_eq!(rows[0].id, "answer1111111111");
+
+    // A malformed dismiss receipt (bad timestamp) still degrades the read fail-closed.
+    let mut bad_dismiss = json!({
+        "id": "baddismiss111111",
+        "intent": {
+            "verb": "ask.dismiss",
+            "ledger": "demo.yaml",
+            "handle": "ask-old",
+            "hash": "entry-hash",
+            "option": "",
+            "note": null
+        },
+        "stage": "written",
+        "signed_at": "not-a-timestamp",
+        "commit": null,
+        "woke": null,
+        "delivery": "written_only",
+        "landing": null,
+        "error": null
+    });
+    write(&store, &[bad_dismiss.clone()]);
+    let bad_read = store.answer_deliveries();
+    assert_eq!(bad_read.errors.len(), 1);
+    bad_dismiss["id"] = json!("short");
+    write(&store, &[bad_dismiss]);
+    assert_eq!(store.answer_deliveries().errors.len(), 1);
+}
