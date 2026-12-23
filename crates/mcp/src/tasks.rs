@@ -75,10 +75,22 @@ pub(crate) struct DecisionView {
 
 impl DecisionView {
     pub fn read(store: &maestro_store::Store, args: DecisionArgs, enabled: bool) -> Self {
+        let origin = crate::owner_web::web_origin();
+        Self::read_at(store, args, enabled, maestro_store::views::now(), origin.as_deref())
+    }
+
+    fn read_at(
+        store: &maestro_store::Store,
+        args: DecisionArgs,
+        enabled: bool,
+        at: jiff::Timestamp,
+        origin: Option<&str>,
+    ) -> Self {
         let DecisionArgs { ledger, id, .. } = args;
         let section = store.asks();
         let (rows, unread) = crate::ask_matches(store, &section, &ledger, &id);
-        let url = crate::owner_web::web_origin()
+        let now_us = maestro_store::views::timestamp_us(at);
+        let url = origin
             .filter(|origin| {
                 origin.starts_with("https://")
                     && origin.parse::<axum::http::Uri>().ok().is_some_and(|uri| uri.host().is_some())
@@ -89,16 +101,15 @@ impl DecisionView {
             _ if section.data.is_none() || !unread.is_empty() => (json!("unreadable"), None),
             [ask] => {
                 let state = ask.state();
-                let decision =
-                    url.as_ref().filter(|_| enabled && state == maestro_core::ask::AskState::Open).map(|url| {
-                        Decision {
-                            ledger: ledger.clone(),
-                            id: id.clone(),
-                            body_hash: maestro_flow::kernel::asks::comparable_hash(&ask.row),
-                            url: url.clone(),
-                        }
-                    });
-                (json!(state), decision)
+                let expired = ask.is_expired_at(now_us);
+                let decision = url.as_ref().filter(|_| enabled && ask.is_open_at(now_us)).map(|url| Decision {
+                    ledger: ledger.clone(),
+                    id: id.clone(),
+                    body_hash: maestro_flow::kernel::asks::comparable_hash(&ask.row),
+                    url: url.clone(),
+                });
+                let reported = if expired { json!("expired") } else { json!(state) };
+                (reported, decision)
             }
             [] => (json!("not_found"), None),
             _ => (json!("ambiguous"), None),
@@ -782,5 +793,52 @@ mod tests {
             .unwrap();
         assert!(matches!(known.payload, TaskPayload::Completed { .. }));
         assert!(store.respond("owner", &id, respond(json!({"action": "accept"}))).is_err());
+    }
+
+    #[test]
+    fn decision_view_does_not_open_interactive_task_for_expired_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let asks = dir.path().join("workspace/.broomva/asks");
+        std::fs::create_dir_all(&asks).unwrap();
+        std::fs::write(
+            asks.join("ttl.yaml"),
+            "\
+asks:
+  - id: past
+    ask: Past TTL ask
+    expires_at: \"2026-12-23T11:00:00Z\"
+  - id: future
+    ask: Future TTL ask
+    expires_at: \"2026-12-23T13:00:00Z\"
+  - id: malformed
+    ask: Malformed TTL ask
+    expires_at: \"not-a-timestamp\"
+",
+        )
+        .unwrap();
+        let store =
+            maestro_store::Store::new(maestro_store::Paths::under(dir.path()), maestro_store::TreeSource::WorkingTree);
+        let at: jiff::Timestamp = "2026-12-23T12:00:00Z".parse().unwrap();
+        let read = |id: &str| {
+            DecisionView::read_at(
+                &store,
+                DecisionArgs { ledger: "ttl.yaml".into(), id: id.into(), interactive: true, retry_key: None },
+                true,
+                at,
+                Some("https://owner.example"),
+            )
+        };
+
+        let past = read("past");
+        assert!(past.decision.is_none(), "expired ask must not create an input_required decision task");
+        assert_eq!(past.state, json!("expired"));
+
+        let future = read("future");
+        assert!(future.decision.is_some(), "future-TTL ask must remain eligible for interactive task");
+        assert_eq!(future.state, json!("open"));
+
+        let malformed = read("malformed");
+        assert!(malformed.decision.is_some(), "malformed expires_at must fail closed and stay open");
+        assert_eq!(malformed.state, json!("open"));
     }
 }

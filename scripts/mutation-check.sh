@@ -3307,10 +3307,13 @@ mutate $ow '        if req.hash != ask.hash() {' '        if false {'
 mutate $ow '        if expect_dismiss && intent.verb != "ask.dismiss" {' '        if false {'
 mutate $ow '        if !expect_dismiss && intent.verb == "ask.dismiss" {' '        if false {'
 mutate $ans '            if r.intent.verb == "ask.dismiss" {' '            if false {'
-mutate $sans 'after_colon.is_empty() || matches!(after_colon.as_bytes()[0], b''' ''' | b'''\t''' | b'''\r''' | b'''\n''')' 'true'
+mutate $sans "after_colon.is_empty() || matches!(after_colon.as_bytes()[0], b' ' | b'\\t' | b'\\r' | b'\\n')" 'true'
 mutate $sans '            && non_archive_entries(a) == non_archive_entries(b);' '            && true;'
 mutate crates/store/src/delivery.rs '                Ok(receipt) if receipt.intent.verb == "ask.dismiss" => {' '                Ok(receipt) if false => {'
 mutate $ow '            && exp_us <= maestro_store::views::timestamp_us(now)' '            && false'
+mutate crates/mcp/src/push.rs '            if remaining_us <= 0 {' '            if false {'
+mutate crates/mcp/src/push.rs '            Some(Duration::from_secs(remaining_secs.min(MAX_PUSH_TTL_SECS)))' '            Some(Duration::from_secs(MAX_PUSH_TTL_SECS))'
+mutate crates/mcp/src/tasks.rs '.filter(|_| enabled && ask.is_open_at(now_us))' '.filter(|_| enabled && state == maestro_core::ask::AskState::Open)'
 
 echo "mutation  $killed of $total killed (shard $shard_i/$shard_n of $seen mutants, scope: $scope)"
 # Every shard has work on the full list; under a scope an empty shard is the point.

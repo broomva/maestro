@@ -86,7 +86,7 @@ pub struct NeedsArgs {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct AsksArgs {
-    /// `open` (default), `answered`, `archived` or `all`.
+    /// `open` (default), `answered`, `archived`, `expired` or `all`.
     pub state: Option<String>,
     pub project: Option<String>,
     /// Only asks that block a lane.

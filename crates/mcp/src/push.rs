@@ -138,7 +138,7 @@ impl Push {
         let snapshot = fresh_snapshot(store).await.ok_or(())?;
         let in_flight = owner.book.in_flight();
         let now = views::now().as_second();
-        let pending: Vec<(String, Vec<Job>)> = {
+        let pending: Vec<(String, Option<i64>, Vec<Job>)> = {
             let mut db = self.db.lock().await;
             enqueue(&mut db, &snapshot, now).map_err(|_| ())?;
             // Only still-actionable asks can be retried. The row remains as a deduplication receipt.
@@ -146,14 +146,17 @@ impl Push {
             for ask in snapshot.iter().filter(|ask| ask.actionable && !in_flight.contains(&ask.locator)) {
                 let jobs = due(&db, &ask.path, now).map_err(|_| ())?;
                 if !jobs.is_empty() {
-                    out.push((ask.path.clone(), jobs));
+                    out.push((ask.path.clone(), ask.expires_at_us, jobs));
                 }
             }
             out
         };
-        for (path, jobs) in pending {
+        for (path, expires_at_us, jobs) in pending {
             for job in jobs {
-                let result = self.deliver(&job.subscription, &path).await;
+                let Some(ttl) = delivery_ttl(expires_at_us, views::timestamp_us(views::now())) else {
+                    break;
+                };
+                let result = self.deliver(&job.subscription, &path, ttl).await;
                 let db = self.db.lock().await;
                 record(&db, &job, &path, now, result).map_err(|_| ())?;
             }
@@ -161,8 +164,8 @@ impl Push {
         Ok(())
     }
 
-    async fn deliver(&self, subscription: &Subscription, path: &str) -> Outcome {
-        let Ok(request) = notification_request(&self.key, &self.contact, subscription, path) else {
+    async fn deliver(&self, subscription: &Subscription, path: &str, ttl: Duration) -> Outcome {
+        let Ok(request) = notification_request(&self.key, &self.contact, subscription, path, ttl) else {
             return Outcome::Retry;
         };
         let Ok(request) = reqwest::Request::try_from(request) else { return Outcome::Retry };
@@ -174,24 +177,41 @@ impl Push {
     }
 }
 
+const MAX_PUSH_TTL_SECS: u64 = 300;
+
+/// Compute the outgoing Web Push TTL against `now_us`, clamped to `remaining_secs.min(300)` when
+/// `expires_at_us` is set. Returns `None` once the ask has expired so delivery is skipped.
+fn delivery_ttl(expires_at_us: Option<i64>, now_us: i64) -> Option<Duration> {
+    match expires_at_us {
+        None => Some(Duration::from_secs(MAX_PUSH_TTL_SECS)),
+        Some(exp_us) => {
+            let remaining_us = exp_us.checked_sub(now_us)?;
+            if remaining_us <= 0 {
+                return None;
+            }
+            let remaining_secs = u64::try_from(remaining_us / 1_000_000).unwrap_or(0);
+            Some(Duration::from_secs(remaining_secs.min(MAX_PUSH_TTL_SECS)))
+        }
+    }
+}
+
 fn notification_request(
     key: &VapidKey,
     contact: &str,
     subscription: &Subscription,
     path: &str,
+    ttl: Duration,
 ) -> Result<axum::http::Request<Vec<u8>>, webpush::Error> {
     let tag = URL_SAFE_NO_PAD.encode(&Sha256::digest(path)[..18]);
     let payload = serde_json::json!({ "path": path, "tag": tag }).to_string();
-    webpush::Client::new(key.clone(), contact)?
-        .with_ttl(Duration::from_secs(300))
-        .with_topic(tag)
-        .request(subscription, payload.as_bytes())
+    webpush::Client::new(key.clone(), contact)?.with_ttl(ttl).with_topic(tag).request(subscription, payload.as_bytes())
 }
 
 struct Ask {
     path: String,
     locator: (String, String),
     actionable: bool,
+    expires_at_us: Option<i64>,
 }
 
 async fn fresh_snapshot(store: &Store) -> Option<Vec<Ask>> {
@@ -237,7 +257,12 @@ fn snapshot_at(store: &Store, at: jiff::Timestamp) -> Option<Vec<Ask>> {
                         && !ask.is_expired_at(now_us)
                         && !ask.options.is_empty()
                         && views::waits(&asks, &waiting, ledger, ask) == Some(false);
-                    Some(Ask { path, locator: (ledger.file.clone(), ask.handle().to_string()), actionable })
+                    Some(Ask {
+                        path,
+                        locator: (ledger.file.clone(), ask.handle().to_string()),
+                        actionable,
+                        expires_at_us: ask.expires_at_us(),
+                    })
                 })
             })
             .collect(),
@@ -380,7 +405,12 @@ mod tests {
     use super::*;
 
     fn ask(id: &str) -> Ask {
-        Ask { path: format!("/decisions/test.yaml/{id}"), locator: ("test.yaml".into(), id.into()), actionable: true }
+        Ask {
+            path: format!("/decisions/test.yaml/{id}"),
+            locator: ("test.yaml".into(), id.into()),
+            actionable: true,
+            expires_at_us: None,
+        }
     }
 
     #[test]
@@ -389,8 +419,22 @@ mod tests {
         let agent = webpush::UserAgent::generate();
         let subscription = agent.subscription("https://web.push.apple.com/test");
         let path = "/decisions/example.yaml/ask%20one";
-        let first = notification_request(&key, "mailto:operator@example.com", &subscription, path).unwrap();
-        let retry = notification_request(&key, "mailto:operator@example.com", &subscription, path).unwrap();
+        let first = notification_request(
+            &key,
+            "mailto:operator@example.com",
+            &subscription,
+            path,
+            Duration::from_secs(MAX_PUSH_TTL_SECS),
+        )
+        .unwrap();
+        let retry = notification_request(
+            &key,
+            "mailto:operator@example.com",
+            &subscription,
+            path,
+            Duration::from_secs(MAX_PUSH_TTL_SECS),
+        )
+        .unwrap();
         assert_eq!(first.headers()["topic"], retry.headers()["topic"]);
         assert_ne!(first.body(), retry.body(), "each attempt encrypts with fresh randomness");
         let data: serde_json::Value = serde_json::from_slice(&agent.decrypt(first.body()).unwrap()).unwrap();
@@ -536,5 +580,24 @@ asks:
         assert!(!by_id("past"), "expired ask must not be actionable for Web Push");
         assert!(by_id("future"), "future expires_at ask must remain actionable for Web Push");
         assert!(by_id("malformed"), "malformed expires_at must fail closed and stay actionable for Web Push");
+    }
+
+    #[test]
+    fn delivery_ttl_skips_expired_asks_and_clamps_ttl_to_remaining_seconds_max_300() {
+        let now_us = 1_800_000_000_000_000i64;
+        assert_eq!(delivery_ttl(None, now_us), Some(Duration::from_secs(300)));
+        assert_eq!(delivery_ttl(Some(now_us), now_us), None, "expires_at == now must skip delivery");
+        assert_eq!(delivery_ttl(Some(now_us - 1), now_us), None, "past expires_at must skip delivery");
+        assert_eq!(delivery_ttl(Some(now_us + 45_000_000), now_us), Some(Duration::from_secs(45)));
+        assert_eq!(delivery_ttl(Some(now_us + 900_000_000), now_us), Some(Duration::from_secs(300)));
+
+        // Verify the clamped TTL header is emitted on the outgoing Web Push request.
+        let key = VapidKey::generate();
+        let agent = webpush::UserAgent::generate();
+        let subscription = agent.subscription("https://web.push.apple.com/test");
+        let ttl = delivery_ttl(Some(now_us + 45_000_000), now_us).unwrap();
+        let req = notification_request(&key, "mailto:operator@example.com", &subscription, "/decisions/a.yaml/q1", ttl)
+            .unwrap();
+        assert_eq!(req.headers()["ttl"], "45");
     }
 }
