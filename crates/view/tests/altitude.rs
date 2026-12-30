@@ -1,7 +1,7 @@
 //! Semantic-altitude container queries (`strip` / `card` / `dossier`) on `ask` and `initiatives`
 //! blocks: one ledger-backed DOM adapts across narrow embeds and wide browser panes with zero JS.
 
-use maestro_store::{Paths, Store, TreeSource};
+use maestro_store::{Paths, Store, TreeSource, broomva_paths};
 use maestro_view::{page, render_at, validate};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -47,7 +47,7 @@ fn css_declares_inline_size_container_and_three_altitude_tiers() {
 fn ask_block_emits_ledger_backed_strip_card_and_dossier_fields() {
     let tmp = tempfile::tempdir().unwrap();
     copy_tree(&fixture(), tmp.path());
-    let ledger = tmp.path().join("workspace/.control/asks/rich-arc.yaml");
+    let ledger = broomva_paths::repo_path("asks", &tmp.path().join("workspace")).unwrap().join("rich-arc.yaml");
     std::fs::write(
         &ledger,
         r#"arc: rich-arc
@@ -116,7 +116,7 @@ asks:
 fn ask_block_omits_optional_altitude_elements_when_absent_and_escapes_text() {
     let tmp = tempfile::tempdir().unwrap();
     copy_tree(&fixture(), tmp.path());
-    let ledger = tmp.path().join("workspace/.control/asks/minimal-arc.yaml");
+    let ledger = broomva_paths::repo_path("asks", &tmp.path().join("workspace")).unwrap().join("minimal-arc.yaml");
     std::fs::write(
         &ledger,
         r#"arc: minimal-arc
@@ -151,7 +151,7 @@ asks:
 fn initiatives_block_emits_ledger_backed_altitude_fields_and_handles_unavailable() {
     let tmp = tempfile::tempdir().unwrap();
     copy_tree(&fixture(), tmp.path());
-    let init_file = tmp.path().join("workspace/.control/initiatives/rich.yaml");
+    let init_file = broomva_paths::repo_path("initiatives", &tmp.path().join("workspace")).unwrap().join("rich.yaml");
     std::fs::write(
         &init_file,
         r#"id: rich
