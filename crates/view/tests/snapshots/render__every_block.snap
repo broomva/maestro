@@ -142,18 +142,25 @@ expression: "portable(&r.html, &root)"
 </header>
 <div class="mv-ask" data-ask="demo-arc.yaml#merge-now" data-hash="5b70dab7a7f0afa6">
 <p class="mv-ask-title">Merge the demo PR now, or hold for review?</p>
-<p class="mv-row-meta bv-meta">open · <span data-tone="attention">blocking</span> · demo</p>
-<ol class="mv-options">
+<p class="mv-row-meta bv-meta">open · <span data-tone="attention">blocking</span>
+<span class="mv-alt-card"> · demo</span>
+</p>
+<p class="mv-ask-rec mv-alt-strip-only">Recommended: Merge now</p>
+<ol class="mv-options mv-alt-card">
 <li class="mv-option" data-option="merge" data-recommended="true">
 <span class="mv-option-label">Merge now</span> <span class="mv-badge" data-tone="info">recommended</span>
-<p class="mv-option-consequence bv-meta">Ships today.</p>
+<p class="mv-option-consequence mv-alt-dossier bv-meta">Ships today.</p>
 </li>
 <li class="mv-option" data-option="hold" data-recommended="false">
 <span class="mv-option-label">Hold</span>
-<p class="mv-option-consequence bv-meta">Nothing changes.</p>
+<p class="mv-option-consequence mv-alt-dossier bv-meta">Nothing changes.</p>
 </li>
 </ol>
-<p class="mv-hash bv-meta">entry <span class="bv-code">5b70dab7a7f0</span>
+<dl class="mv-dossier mv-ask-dossier mv-alt-dossier">
+<dt>Gates</dt>
+<dd>merge</dd>
+</dl>
+<p class="mv-hash mv-alt-dossier bv-meta">entry <span class="bv-code">5b70dab7a7f0</span>
 </p>
 </div>
 <p class="mv-source bv-meta">
@@ -215,14 +222,32 @@ expression: "portable(&r.html, &root)"
 </header>
 <ul class="mv-list">
 <li class="mv-row" data-initiative="demo">
+<div class="mv-row-head">
 <span class="mv-row-title">Demo initiative</span>
 <span class="mv-row-meta bv-meta">active</span>
+</div>
 <p class="mv-row-body">Next: Ship the demo.</p>
+<span class="mv-init-driver mv-alt-card bv-meta">Driver: coordinator:0123abcd</span>
+<dl class="mv-dossier mv-init-dossier mv-alt-dossier">
+<dt>Intent</dt>
+<dd>(not stated verbatim)</dd>
+<dt>Driver</dt>
+<dd>coordinator:0123abcd</dd>
+</dl>
 </li>
 <li class="mv-row" data-initiative="parked">
+<div class="mv-row-head">
 <span class="mv-row-title">Parked initiative</span>
 <span class="mv-row-meta bv-meta">parked</span>
+</div>
 <p class="mv-row-body">Next: Nothing.</p>
+<span class="mv-init-driver mv-alt-card bv-meta">Driver: none</span>
+<dl class="mv-dossier mv-init-dossier mv-alt-dossier">
+<dt>Intent</dt>
+<dd>(not stated verbatim)</dd>
+<dt>Driver</dt>
+<dd>none</dd>
+</dl>
 </li>
 </ul>
 <p class="mv-source bv-meta">
