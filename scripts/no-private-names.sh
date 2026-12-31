@@ -36,11 +36,25 @@ for item in filter(None, os.environ.get("NPN_EXTRA", "").split(",")):
 LENGTHS = range(3, 17)
 NON_ALNUM = re.compile(rb"[^a-z0-9]+")
 TICKET = re.compile(r"([a-z]{2,5})[-_][0-9]+", re.I)
+SEEN_CAP = 250_000
+
+
 BINARY_EXTS = frozenset({
     ".png", ".webp", ".jpg", ".jpeg", ".gif", ".ico",
     ".ttf", ".otf", ".woff", ".woff2",
 })
-SEEN_CAP = 250_000
+
+
+def _is_verified_binary(rel, raw):
+    if os.path.splitext(rel)[1].lower() not in BINARY_EXTS:
+        return False
+    return (
+        raw.startswith(b"\x89PNG\r\n\x1a\n")
+        or raw.startswith(b"\xff\xd8\xff")
+        or (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
+        or raw[:6] in (b"GIF87a", b"GIF89a")
+        or raw[:4] in (b"\x00\x00\x01\x00", b"\x00\x01\x00\x00", b"true", b"OTTO", b"wOFF", b"wOF2")
+    )
 
 
 def _scan_bucket(rels):
@@ -50,7 +64,7 @@ def _scan_bucket(rels):
     lengths = LENGTHS
     non_alnum = NON_ALNUM
     ticket = TICKET
-    binary_exts = BINARY_EXTS
+    seen_cap = SEEN_CAP
     seen_ok = set()
     hits = []
     decode_errors = []
@@ -59,8 +73,6 @@ def _scan_bucket(rels):
         flat = non_alnum.sub(b"", line.lower().encode("utf-8"))
         L = len(flat)
         if L >= 3:
-            if len(seen_ok) > SEEN_CAP:
-                seen_ok.clear()
             for n in lengths:
                 if n > L:
                     break
@@ -69,6 +81,8 @@ def _scan_bucket(rels):
                     if sub not in seen_ok:
                         if sha256(sub).digest() in names:
                             return True
+                        if len(seen_ok) >= seen_cap:
+                            seen_ok.clear()
                         seen_ok.add(sub)
         for m in ticket.finditer(line):
             g = m.group(1).lower()
@@ -80,13 +94,15 @@ def _scan_bucket(rels):
     for rel in rels:
         if private(rel):
             hits.append((rel, 0))
-        if os.path.splitext(rel)[1].lower() in binary_exts:
-            continue
+        # Read every tracked file first so broken symlinks or unreadable paths always fail closed,
+        # and scan any UTF-8-decodable text regardless of filename extension.
         with open(f"{root}/{rel}", "rb") as fh:
             raw = fh.read()
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
+            if _is_verified_binary(rel, raw):
+                continue
             # Scan any valid text around bad bytes before failing closed on unreadable text.
             text = raw.decode("utf-8", errors="replace")
             decode_errors.append(rel)
@@ -139,15 +155,16 @@ else fail "private names found:"; echo "$hits" | sed 's/^/      /'; fi
 # a name inside a camelCase identifier, a ticket key with '_' and a prefix glued on,
 # a Unicode ticket token (dotless i matching re.IGNORECASE), an explicit binary file,
 # and a name in a file path.
-T="$(mktemp -d)"; T_BAD="$(mktemp -d)"; T_ERR="$(mktemp -d)"
-trap 'rm -rf "$T" "$T_BAD" "$T_ERR"' EXIT
+T="$(mktemp -d)"; T_BAD="$(mktemp -d)"; T_ERR="$(mktemp -d)"; T_LONG="$(mktemp -d)"
+trap 'rm -rf "$T" "$T_BAD" "$T_ERR" "$T_LONG"' EXIT
 git -C "$T" init -q
 echo "see myExampleClientRepo here" > "$T/name.md"
 echo "branch myEXA_42 here" > "$T/ticket.md"
 echo "clean contents" > "$T/notes-exampleclient.md"
 echo "unicode ticket ıa-42 stays clean when unbanned" > "$T/unicode.md"
+echo "see ExampleClient in plain utf8 png" > "$T/asset.PnG"
 echo "nothing to see" > "$T/clean.md"
-printf '\x89PNG\r\n\x1a\n\x00\xff' > "$T/asset.png"
+printf '\x89PNG\r\n\x1a\n\x00\xff' > "$T/real.png"
 # Reach 16+ tracked files so the self-test exercises the parallel worker path too.
 for i in 1 2 3 4 5 6 7 8 9 10 11; do
     echo "clean fixture $i" > "$T/clean-$i.md"
@@ -156,9 +173,9 @@ git -C "$T" add -A
 export NPN_EXTRA="name:1d27fdce5f127c274f224a7fd3ce96fb3bd25d2eb71cb1d346f836827cfea43e,prefix:4968d0cf3b24d26d1d37f6f9a34aa0aa8ce76a5ca80fe9b63d7e7ca51c884417"
 found="$(scan "$T" | sort | tr '\n' ' ')"; rc=$?
 unset NPN_EXTRA
-if [ "$rc" -eq 0 ] && [ "$found" = "name.md:1 notes-exampleclient.md:0 ticket.md:1 " ]; then
-    pass "a planted name, ticket key and file path are each found; Unicode ıa-42, binary .png and clean files pass"
-else fail "planted: expected 'name.md:1 notes-exampleclient.md:0 ticket.md:1', got '$found' (exit $rc)"; fi
+if [ "$rc" -eq 0 ] && [ "$found" = "asset.PnG:1 name.md:1 notes-exampleclient.md:0 ticket.md:1 " ]; then
+    pass "planted name, ticket, path and UTF-8 asset.PnG are found; Unicode ıa-42, real .png and clean files pass"
+else fail "planted: expected 'asset.PnG:1 name.md:1 notes-exampleclient.md:0 ticket.md:1', got '$found' (exit $rc)"; fi
 
 # Verify UTF-8 suffix hashing matches a planted Unicode ticket prefix (sha256("ıa")).
 UNI_HASH="$(python3 -c 'import hashlib; print(hashlib.sha256("ıa".encode("utf-8")).hexdigest())')"
@@ -180,15 +197,33 @@ if [ "$bad_rc" -ne 0 ] && [ "$bad_found" = "bad-utf8.txt:1 " ]; then
     pass "invalid UTF-8 in a text file still scans valid text and fails closed"
 else fail "bad-utf8: expected nonzero exit and 'bad-utf8.txt:1', got '$bad_found' (exit $bad_rc)"; fi
 
-# Verify an unreadable tracked file (broken symlink) fails closed instead of being skipped.
+# Verify unreadable tracked files (including binary-extension broken symlinks) fail closed.
 git -C "$T_ERR" init -q
-ln -s /nonexistent-no-private-names-target "$T_ERR/dangling.txt"
+ln -s /nonexistent-no-private-names-target "$T_ERR/missing.WOFF2"
 git -C "$T_ERR" add -A
 if scan "$T_ERR" >/dev/null 2>&1; then
-    fail "unreadable tracked file was silently skipped"
+    fail "dangling .WOFF2 symlink was silently skipped"
 else
-    pass "unreadable tracked file fails closed"
+    pass "dangling .WOFF2 symlink fails closed"
 fi
+
+# Verify a 100,000-char single line detects a planted hit near the end with bounded window cache.
+git -C "$T_LONG" init -q
+python3 - "$T_LONG/long.txt" <<'PY'
+import random, string, sys
+rng = random.Random(42)
+alphabet = string.ascii_lowercase + string.digits
+pad = "".join(rng.choice(alphabet) for _ in range(100_000))
+with open(sys.argv[1], "w", encoding="utf-8") as fh:
+    fh.write(pad + "ExampleClient" + "tail\n")
+PY
+git -C "$T_LONG" add -A
+export NPN_EXTRA="name:1d27fdce5f127c274f224a7fd3ce96fb3bd25d2eb71cb1d346f836827cfea43e"
+long_found="$(scan "$T_LONG" | tr '\n' ' ')"; long_rc=$?
+unset NPN_EXTRA
+if [ "$long_rc" -eq 0 ] && [ "$long_found" = "long.txt:1 " ]; then
+    pass "100,000-char single line detects a planted hit near the end with bounded cache"
+else fail "long line: expected 'long.txt:1', got '$long_found' (exit $long_rc)"; fi
 
 echo "no-private-names: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
