@@ -5,6 +5,10 @@ A mutant's verdict changes only when the guarded code or the tests that kill it 
 request therefore runs:
 
 - the mutants of each crate whose `src/` or `tests/` it changes;
+- for a crate's `assets/` (compiled into that crate via include_str!/include_bytes!, such as
+  `crates/view/assets/*`), the mutants of that crate and every transitive reverse workspace
+  dependent; if the asset is a test pin (`*.sha256`, read by `crates/view/tests/page.rs`), the
+  crate's workspace dependencies and `scripts/` run too as for a modified test file;
 - also those crates' workspace dependencies and every mutant outside the crates (scripts that
   tests read, such as scripts/kernel-ready.py), when it changes an existing file in a touched
   crate's `tests/` in any way: an insertion alone (`#[ignore]`, `|| true`, an early `return`)
@@ -52,12 +56,21 @@ def crate_of(path, deps):
     return m.group(1) if m and m.group(1) in deps else None
 
 
+def reverse_deps(deps):
+    rdeps = {c: [] for c in deps}
+    for crate, ds in deps.items():
+        for dep in ds:
+            rdeps.setdefault(dep, []).append(crate)
+    return {c: sorted(set(rs)) for c, rs in rdeps.items()}
+
+
 def scope_of(changed, deps):
     """`all`, `none`, or the sorted path prefixes. `changed` is (path, status) pairs, status as
     `git diff --name-status` gives it (A added, M modified, D deleted). `deps` maps a crate folder (`crates/x`) to the crate folders it depends on.
     """
     crates = set()
     weakened = set()
+    asset_crates = set()
     for path, status in changed:
         if any(p.search(path) for p in INERT):
             continue
@@ -70,11 +83,30 @@ def scope_of(changed, deps):
             crates.add(crate)
             if not (status == "A" and NEW_TARGET.match(path)):
                 weakened.add(crate)
+        elif path.startswith(f"{crate}/assets/"):
+            crates.add(crate)
+            asset_crates.add(crate)
+            # Test pins inside assets/ (such as bridge.js.sha256, read by crates/view/tests/page.rs)
+            # can weaken an existing test assertion just like editing tests/.
+            if path.endswith(".sha256"):
+                weakened.add(crate)
         else:
-            return "all"  # a manifest, a build script, assets, flows: read beyond the crate's own tests
+            return "all"  # a manifest, a build script, flows, bridge source: read beyond the crate
     if not crates:
         return "none"
     selected = set(crates)
+    if asset_crates:
+        rdeps = reverse_deps(deps)
+        seen_r = set()
+        todo_r = list(asset_crates)
+        while todo_r:
+            crate = todo_r.pop()
+            if crate in seen_r:
+                continue
+            seen_r.add(crate)
+            for rdep in rdeps.get(crate, ()):
+                selected.add(rdep)
+                todo_r.append(rdep)
     seen = set()
     todo = list(weakened)
     while todo:
@@ -151,11 +183,14 @@ def changed_files(base):
 
 
 def selftest():
-    # A chain (cli -> mcp -> store -> core), so dependencies are reached only by walking.
-    deps = {"crates/core": [], "crates/store": ["crates/core"], "crates/mcp": ["crates/store"],
+    # A chain (cli -> mcp -> store -> core, cli -> view -> store, mcp -> view), so forward and
+    # reverse dependencies are reached only by walking.
+    deps = {"crates/core": [], "crates/store": ["crates/core"], "crates/mcp": ["crates/store", "crates/view"],
             "crates/view": ["crates/store"], "crates/cli": ["crates/mcp", "crates/view"]}
     ok = lambda path, status="M": (path, status)  # noqa: E731
     wide = "crates/cli/ crates/core/ crates/mcp/ crates/store/ crates/view/ scripts/"
+    view_rdeps = "crates/cli/ crates/mcp/ crates/view/"
+    view_pin = "crates/cli/ crates/core/ crates/mcp/ crates/store/ crates/view/ scripts/"
     cases = [
         ([ok("crates/store/src/paths.rs")], "crates/store/"),
         ([ok("crates/cli/tests/new_target.rs", "A")], "crates/cli/"),
@@ -164,15 +199,29 @@ def selftest():
         ([ok("crates/cli/tests/common/mod.rs", "A")], wide),
         ([ok("README.md"), ok("docs/x.md"), ok(".github/workflows/release.yml")], "none"),
         ([ok("crates/view/src/a.rs"), ok("AGENTS.md")], "crates/view/"),
+        # Asset paths scope to the owning crate plus its transitive reverse workspace dependents.
+        ([ok("crates/view/assets/view.css")], view_rdeps),
+        ([ok("crates/view/assets/web.css")], view_rdeps),
+        ([ok("crates/view/assets/new.css", "A")], view_rdeps),
+        ([ok("crates/view/assets/old.css", "D")], view_rdeps),
+        ([ok("crates/view/assets/view.css"), ok("crates/view/src/render.rs")], view_rdeps),
+        ([ok("crates/view/assets/view.css"), ok("crates/core/src/ask.rs")], "crates/cli/ crates/core/ crates/mcp/ crates/view/"),
+        # A test pin inside assets/ also runs workspace dependencies and scripts/.
+        ([ok("crates/view/assets/bridge.js.sha256")], view_pin),
+        # Negative cases: manifests, build scripts, non-asset crate subdirs, workflows, scripts, unknown paths still run all.
         ([ok("scripts/mutation-check.sh")], "all"),
         ([ok(".github/workflows/ci.yml")], "all"),
         ([ok("Cargo.lock")], "all"),
         ([ok("crates/store/Cargo.toml")], "all"),
+        ([ok("crates/view/Cargo.toml")], "all"),
         ([ok("crates/cli/build.rs")], "all"),
+        ([ok("crates/view/build.rs")], "all"),
+        ([ok("crates/view/bridge/src/bridge.ts")], "all"),
         ([ok("crates/flow/flows/verify.yaml")], "all"),
         ([ok("agents/verifier.agent.yaml")], "all"),
         ([ok("crates/store/src/a.rs"), ok("fixtures/x.yaml")], "all"),
         ([ok("crates/unknown/src/a.rs")], "all"),
+        ([ok("crates/unknown/assets/view.css")], "all"),
         ([ok("docs/nested/README.md"), ok("crates/README.md")], "all"),
     ]
     failed = 0
@@ -185,6 +234,25 @@ def selftest():
     weak = [ok("crates/cli/tests/a.rs")]
     if set(scope_of(weak, deps).split()) - set(scope_of(weak + [ok("crates/mcp/src/a.rs")], deps).split()):
         print("FAIL adding a path removed a crate from the scope"); failed += 1
+    asset = [ok("crates/view/assets/view.css")]
+    if set(scope_of(asset, deps).split()) - set(scope_of(asset + [ok("crates/mcp/src/a.rs")], deps).split()):
+        print("FAIL adding a path beside an asset removed a crate from the scope"); failed += 1
+    # Live workspace invariant: no crate outside <x> reads <x>/assets/ directly from disk.
+    live_deps = workspace_deps()
+    cross_asset = []
+    for crate_dir in sorted(live_deps):
+        assets_dir = REPO / crate_dir / "assets"
+        if not assets_dir.is_dir():
+            continue
+        needle = f"{Path(crate_dir).name}/assets/"
+        for other_dir in sorted(live_deps):
+            if other_dir == crate_dir:
+                continue
+            for p in (REPO / other_dir).rglob("*.rs"):
+                if needle in p.read_text(errors="ignore"):
+                    cross_asset.append(f"{p.relative_to(REPO)} references {needle}")
+    if cross_asset:
+        print(f"FAIL cross-crate direct asset reads break asset scoping: {cross_asset}"); failed += 1
     head = "set -e\nfailed=0\nmutate() { # the real one\n  local file=$1\n  echo run\n}\n"
     tail = 'echo "mutation  done"\nexit $failed\n'
     old = head + "store=crates/store/src/lib.rs\nmutate $store 'a' 'b'\nmutate crates/flow/src/x.rs 'c' 'd' 'stack overflow'\n" + tail
@@ -205,7 +273,7 @@ def selftest():
     unknown = sorted({f for f in real if not (REPO / f).is_file()})
     if not real or unknown:
         print(f"FAIL mutants name files that do not resolve: {unknown[:5]} of {len(real)}"); failed += 1
-    total = len(cases) + 1 + len(checks) + 1
+    total = len(cases) + 3 + len(checks) + 1
     print(f"mutant-scope selftest: {total - failed} passed, {failed} failed ({len(real)} mutants listed)")
     return 1 if failed else 0
 
