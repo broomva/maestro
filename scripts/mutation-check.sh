@@ -71,9 +71,11 @@ root = pathlib.Path(sys.argv[1]).resolve()
 meta = json.load(sys.stdin)
 pkgs = meta["packages"]
 dir_to_name = {}
+has_lib = {}
 for p in pkgs:
     rel = str(pathlib.Path(p["manifest_path"]).resolve().parent.relative_to(root))
     dir_to_name[rel] = p["name"]
+    has_lib[p["name"]] = any("lib" in t["kind"] for t in p["targets"])
 rdeps = {p["name"]: set() for p in pkgs}
 for p in pkgs:
     for d in p["dependencies"]:
@@ -88,30 +90,34 @@ for rel in sorted(dir_to_name):
             continue
         seen.add(cur)
         todo.extend(rdeps.get(cur, ()))
-    flags = " ".join(f"-p {name}" for name in sorted(seen))
-    print(f"{rel}\t{pkg}\t{flags}")
+    ordered = sorted(seen)
+    flags = " ".join(f"-p {name}" for name in ordered)
+    doc_flags = " ".join(f"-p {name}" for name in ordered if has_lib.get(name))
+    print(f"{rel}|{pkg}|{1 if has_lib[pkg] else 0}|{flags}|{doc_flags}")
 ' "$copy" >"$copy/.crate-map"; then
   echo "cannot read the workspace metadata"; exit 3
 fi
 
 # When reusing a cached target dir (MUTANT_TARGET_DIR), drop only workspace crate artifacts so
 # every test binary compiles fresh from $copy with $copy's CARGO_MANIFEST_DIR, while keeping all
-# precompiled third-party dependencies intact.
+# precompiled third-party dependencies intact. If cargo clean fails, freshness is unproven so fall
+# back to a fresh isolated target dir under $copy.
 if [ -n "${MUTANT_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ]; then
-  ws_clean_flags=$(awk -F'\t' '{printf " -p %s", $2}' "$copy/.crate-map")
+  ws_clean_flags=$(awk -F'|' '{printf " -p %s", $2}' "$copy/.crate-map")
   # shellcheck disable=SC2086
-  cargo clean --locked $ws_clean_flags >/dev/null 2>&1 || true
+  if ! cargo clean --locked $ws_clean_flags >/dev/null 2>&1; then
+    echo "warn: cargo clean failed on MUTANT_TARGET_DIR; falling back to isolated target" >&2
+    export CARGO_TARGET_DIR="$copy/.target"
+  fi
 fi
 
-lookup_crate() { # folder -> prints "<pkg>\t<rdep_flags>"
-  awk -F'\t' -v d="$1" '$1 == d { print $2 "\t" $3; found = 1; exit } END { exit !found }' "$copy/.crate-map"
+lookup_crate() { # folder -> prints "<pkg>|<has_lib>|<rdep_flags>|<rdep_doc_flags>"
+  awk -F'|' -v d="$1" '$1 == d { print $2 "|" $3 "|" $4 "|" $5; found = 1; exit } END { exit !found }' "$copy/.crate-map"
 }
 
 module_probe_for() { # crates/<x>/src/<mod>.rs -> "<mod>::" when the crate has a lib target
-  local file=$1 dir rel stem
-  dir=${file#crates/}
-  dir="crates/${dir%%/*}"
-  [ -f "$dir/src/lib.rs" ] || return 0
+  local file=$1 has_lib=$2 rel stem
+  [ "$has_lib" = 1 ] || return 0
   rel=${file#crates/*/}
   [[ $rel == src/*.rs ]] || return 0
   stem=${rel#src/}
@@ -132,35 +138,38 @@ run_tests() {
 }
 
 run_crate_tests() { # file, crash
-  local file=$1 crash=$2 dir info pkg rdeps probe
+  local file=$1 crash=$2 dir info pkg has_lib rdeps rdep_docs probe
   dir=${file#crates/}
   dir="crates/${dir%%/*}"
   info=$(lookup_crate "$dir") || { run_tests; return $?; }
-  pkg=${info%%	*}
-  rdeps=${info#*	}
+  IFS='|' read -r pkg has_lib rdeps rdep_docs <<<"$info"
   probe=""
   if [ -z "$crash" ]; then
-    probe=$(module_probe_for "$file")
+    probe=$(module_probe_for "$file" "$has_lib")
   fi
   if [ "$have_nextest" = 1 ] && [ -z "$crash" ]; then
     # Run the mutated module's unit tests first, then the crate's full suite (stopping on the
-    # first failure), then doctests, then transitive reverse workspace dependents.
+    # first failure), then doctests (library targets only), then transitive reverse dependents.
     timeout "$limit" bash -c '
       set -euo pipefail
-      pkg=$1; rdeps=$2; probe=$3
+      pkg=$1; has_lib=$2; rdeps=$3; rdep_docs=$4; probe=$5
       nx() { cargo nextest run --locked --fail-fast --no-tests=pass --status-level fail --final-status-level fail --color never "$@"; }
       if [ -n "$probe" ]; then
         nx -p "$pkg" --lib -- "$probe"
       fi
       nx -p "$pkg"
-      cargo test -q --doc --locked -p "$pkg"
+      if [ "$has_lib" = 1 ]; then
+        cargo test -q --doc --locked -p "$pkg"
+      fi
       if [ -n "$rdeps" ]; then
         # shellcheck disable=SC2086
         nx $rdeps
-        # shellcheck disable=SC2086
-        cargo test -q --doc --locked $rdeps
       fi
-    ' _ "$pkg" "$rdeps" "$probe"
+      if [ -n "$rdep_docs" ]; then
+        # shellcheck disable=SC2086
+        cargo test -q --doc --locked $rdep_docs
+      fi
+    ' _ "$pkg" "$has_lib" "$rdeps" "$rdep_docs" "$probe"
   else
     timeout "$limit" bash -c '
       set -euo pipefail
@@ -182,25 +191,32 @@ run_crate_tests() { # file, crash
 # the union of every scoped crate and its transitive reverse dependents (the exact superset of
 # tests any mutant in this shard can invoke).
 baseline() {
-  local need_conformance=1 base_pkgs=""
+  local need_conformance=1 base_pkgs="" base_doc_pkgs=""
   if [ "$scope" != all ]; then
     need_conformance=0
-    local p dir info pkg rdeps all_flags=""
+    local p dir info pkg has_lib rdeps rdep_docs all_flags="" all_doc_flags=""
     for p in $scope; do
       if [[ $p == crates/* ]]; then
         dir=${p#crates/}
         dir="crates/${dir%%/*}"
         if info=$(lookup_crate "$dir"); then
-          pkg=${info%%	*}
-          rdeps=${info#*	}
+          IFS='|' read -r pkg has_lib rdeps rdep_docs <<<"$info"
           all_flags+=" -p $pkg $rdeps"
+          if [ "$has_lib" = 1 ]; then
+            all_doc_flags+=" -p $pkg"
+          fi
+          if [ -n "$rdep_docs" ]; then
+            all_doc_flags+=" $rdep_docs"
+          fi
         else
           all_flags=""
+          all_doc_flags=""
           need_conformance=1
           break
         fi
       else
         all_flags=""
+        all_doc_flags=""
         need_conformance=1
         break
       fi
@@ -208,10 +224,22 @@ baseline() {
     if [ -n "$all_flags" ]; then
       base_pkgs=$(printf '%s\n' $all_flags | awk '/^-p$/{next} !seen[$0]++ {printf " -p %s", $0}')
     fi
+    if [ -n "$all_doc_flags" ]; then
+      base_doc_pkgs=$(printf '%s\n' $all_doc_flags | awk '/^-p$/{next} !seen[$0]++ {printf " -p %s", $0}')
+    fi
   fi
   if [ -n "$base_pkgs" ]; then
     if [ "$have_nextest" = 1 ]; then
-      if ! timeout "$limit" sh -c "cargo nextest run --locked --fail-fast --no-tests=pass --status-level fail --final-status-level fail --color never$base_pkgs && cargo test -q --doc --locked$base_pkgs" >log 2>&1; then
+      if ! timeout "$limit" bash -c '
+        set -euo pipefail
+        base_pkgs=$1; base_doc_pkgs=$2
+        # shellcheck disable=SC2086
+        cargo nextest run --locked --fail-fast --no-tests=pass --status-level fail --final-status-level fail --color never $base_pkgs
+        if [ -n "$base_doc_pkgs" ]; then
+          # shellcheck disable=SC2086
+          cargo test -q --doc --locked $base_doc_pkgs
+        fi
+      ' _ "$base_pkgs" "$base_doc_pkgs" >log 2>&1; then
         echo "baseline is red: fix the suite before reading any mutant verdict"; cat log; exit 2
       fi
     elif ! timeout "$limit" sh -c "cargo test -q --locked$base_pkgs" >log 2>&1; then
