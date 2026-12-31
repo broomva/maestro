@@ -42,46 +42,188 @@ trap 'exit 130' INT TERM
 git ls-files -z --cached --others --exclude-standard \
   | while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done \
   | tar --null -T - -cf - | tar -xf - -C "$copy"
-export CARGO_TARGET_DIR=$copy/.target CARGO_TERM_COLOR=never
+# CI passes MUTANT_TARGET_DIR to reuse Swatinem/rust-cache third-party dependency artifacts instead
+# of compiling every dependency from scratch in each shard; local runs default to $copy/.target so
+# the checkout's own target/ is never touched. Skipping DWARF debug info speeds up test relinking.
+export CARGO_TARGET_DIR="${MUTANT_TARGET_DIR:-$copy/.target}"
+export CARGO_TERM_COLOR=never
+export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 git -C "$copy" init -q
 echo /.target >"$copy/.git/info/exclude"
+echo /.crate-map >>"$copy/.git/info/exclude"
 git -C "$copy" add -A
 git -C "$copy" -c core.hooksPath=/dev/null -c user.name=mutation -c user.email=mutation@localhost commit -qm base
 cd "$copy"
-run_tests() { timeout "$limit" cargo test -q --workspace --locked; }
-# A mutant in crates/flow runs maestro-flow's tests and, only if they all pass, the tests of every
-# package that depends on maestro-flow (BRO-3633 and BRO-3634; the whole-workspace run per mutant
-# no longer fit the CI shards). A mutant is killed when any test fails, so the `&&` gives the
-# verdict of running both, and a mutant the flow tests kill (all of them, so far) costs no
-# dependent build. That verdict holds only while every dependent is listed here: the run refuses
-# to start when the workspace has a dependent this list lacks, or the list names a package that
-# is no longer one.
-flow_dependents="maestro-broker maestro-mcp maestro"
-run_flow_tests() {
-  local deps="" d
-  for d in $flow_dependents; do deps+=" -p $d"; done
-  timeout "$limit" sh -c "cargo test -q -p maestro-flow --locked && cargo test -q --locked$deps"
-}
-if ! dependents=$(cargo metadata -q --format-version 1 --no-deps --locked | python3 -c '
-import json, sys
-m = json.load(sys.stdin)
-print(" ".join(sorted(p["name"] for p in m["packages"]
-               if p["name"] != "maestro-flow" and any(d["name"] == "maestro-flow" for d in p["dependencies"]))))'); then
-  echo "cannot read the workspace metadata"; exit 3
-fi
-listed=$(printf '%s\n' $flow_dependents | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')
-if [ "$dependents" != "$listed" ]; then
-  echo "maestro-flow's dependents are ($dependents), but its mutants run ($listed): update flow_dependents"; exit 3
+
+have_nextest=0
+if [ "${MUTANT_USE_NEXTEST:-1}" != 0 ] && command -v cargo-nextest >/dev/null 2>&1; then
+  have_nextest=1
 fi
 
+# Map every workspace crate folder to its package name and transitive reverse workspace dependents
+# from cargo metadata. A mutant in crates/<x> runs <x>'s tests first and, only if they all pass,
+# every workspace package that transitively depends on <x> (generalizing BRO-3633/BRO-3634 from
+# maestro-flow to every workspace crate). Any package outside that transitive closure cannot
+# import or execute <x>, so the && chain yields the exact verdict of --workspace.
+if ! cargo metadata -q --format-version 1 --no-deps --locked | python3 -c '
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1]).resolve()
+meta = json.load(sys.stdin)
+pkgs = meta["packages"]
+dir_to_name = {}
+for p in pkgs:
+    rel = str(pathlib.Path(p["manifest_path"]).resolve().parent.relative_to(root))
+    dir_to_name[rel] = p["name"]
+rdeps = {p["name"]: set() for p in pkgs}
+for p in pkgs:
+    for d in p["dependencies"]:
+        if d["name"] in rdeps and d["name"] != p["name"]:
+            rdeps[d["name"]].add(p["name"])
+for rel in sorted(dir_to_name):
+    pkg = dir_to_name[rel]
+    seen, todo = set(), list(rdeps[pkg])
+    while todo:
+        cur = todo.pop()
+        if cur in seen or cur == pkg:
+            continue
+        seen.add(cur)
+        todo.extend(rdeps.get(cur, ()))
+    flags = " ".join(f"-p {name}" for name in sorted(seen))
+    print(f"{rel}\t{pkg}\t{flags}")
+' "$copy" >"$copy/.crate-map"; then
+  echo "cannot read the workspace metadata"; exit 3
+fi
+
+# When reusing a cached target dir (MUTANT_TARGET_DIR), drop only workspace crate artifacts so
+# every test binary compiles fresh from $copy with $copy's CARGO_MANIFEST_DIR, while keeping all
+# precompiled third-party dependencies intact.
+if [ -n "${MUTANT_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ]; then
+  ws_clean_flags=$(awk -F'\t' '{printf " -p %s", $2}' "$copy/.crate-map")
+  # shellcheck disable=SC2086
+  cargo clean --locked $ws_clean_flags >/dev/null 2>&1 || true
+fi
+
+lookup_crate() { # folder -> prints "<pkg>\t<rdep_flags>"
+  awk -F'\t' -v d="$1" '$1 == d { print $2 "\t" $3; found = 1; exit } END { exit !found }' "$copy/.crate-map"
+}
+
+module_probe_for() { # crates/<x>/src/<mod>.rs -> "<mod>::" when the crate has a lib target
+  local file=$1 dir rel stem
+  dir=${file#crates/}
+  dir="crates/${dir%%/*}"
+  [ -f "$dir/src/lib.rs" ] || return 0
+  rel=${file#crates/*/}
+  [[ $rel == src/*.rs ]] || return 0
+  stem=${rel#src/}
+  stem=${stem%.rs}
+  case $stem in
+    lib|main) return 0 ;;
+    */mod) stem=${stem%/mod} ;;
+  esac
+  printf '%s::' "${stem//\//::}"
+}
+
+run_tests() {
+  if [ "$have_nextest" = 1 ]; then
+    timeout "$limit" sh -c 'cargo nextest run --locked --fail-fast --no-tests=pass --status-level fail --final-status-level fail --color never --workspace && cargo test -q --doc --workspace --locked'
+  else
+    timeout "$limit" cargo test -q --workspace --locked
+  fi
+}
+
+run_crate_tests() { # file, crash
+  local file=$1 crash=$2 dir info pkg rdeps probe
+  dir=${file#crates/}
+  dir="crates/${dir%%/*}"
+  info=$(lookup_crate "$dir") || { run_tests; return $?; }
+  pkg=${info%%	*}
+  rdeps=${info#*	}
+  probe=""
+  if [ -z "$crash" ]; then
+    probe=$(module_probe_for "$file")
+  fi
+  if [ "$have_nextest" = 1 ] && [ -z "$crash" ]; then
+    # Run the mutated module's unit tests first, then the crate's full suite (stopping on the
+    # first failure), then doctests, then transitive reverse workspace dependents.
+    timeout "$limit" bash -c '
+      set -euo pipefail
+      pkg=$1; rdeps=$2; probe=$3
+      nx() { cargo nextest run --locked --fail-fast --no-tests=pass --status-level fail --final-status-level fail --color never "$@"; }
+      if [ -n "$probe" ]; then
+        nx -p "$pkg" --lib -- "$probe"
+      fi
+      nx -p "$pkg"
+      cargo test -q --doc --locked -p "$pkg"
+      if [ -n "$rdeps" ]; then
+        # shellcheck disable=SC2086
+        nx $rdeps
+        # shellcheck disable=SC2086
+        cargo test -q --doc --locked $rdeps
+      fi
+    ' _ "$pkg" "$rdeps" "$probe"
+  else
+    timeout "$limit" bash -c '
+      set -euo pipefail
+      pkg=$1; rdeps=$2; probe=$3
+      if [ -n "$probe" ]; then
+        cargo test -q -p "$pkg" --lib --locked "$probe"
+      fi
+      cargo test -q -p "$pkg" --locked
+      if [ -n "$rdeps" ]; then
+        # shellcheck disable=SC2086
+        cargo test -q --locked $rdeps
+      fi
+    ' _ "$pkg" "$rdeps" "$probe"
+  fi
+}
+
 # A mutant only counts as killed against a suite that passes unmutated. Run before this shard's
-# first mutant, so a shard the scope leaves empty builds nothing.
+# first mutant, so a shard the scope leaves empty builds nothing. Under a crate-only scope, run
+# the union of every scoped crate and its transitive reverse dependents (the exact superset of
+# tests any mutant in this shard can invoke).
 baseline() {
-  if ! run_tests >log 2>&1; then
+  local need_conformance=1 base_pkgs=""
+  if [ "$scope" != all ]; then
+    need_conformance=0
+    local p dir info pkg rdeps all_flags=""
+    for p in $scope; do
+      if [[ $p == crates/* ]]; then
+        dir=${p#crates/}
+        dir="crates/${dir%%/*}"
+        if info=$(lookup_crate "$dir"); then
+          pkg=${info%%	*}
+          rdeps=${info#*	}
+          all_flags+=" -p $pkg $rdeps"
+        else
+          all_flags=""
+          need_conformance=1
+          break
+        fi
+      else
+        all_flags=""
+        need_conformance=1
+        break
+      fi
+    done
+    if [ -n "$all_flags" ]; then
+      base_pkgs=$(printf '%s\n' $all_flags | awk '/^-p$/{next} !seen[$0]++ {printf " -p %s", $0}')
+    fi
+  fi
+  if [ -n "$base_pkgs" ]; then
+    if [ "$have_nextest" = 1 ]; then
+      if ! timeout "$limit" sh -c "cargo nextest run --locked --fail-fast --no-tests=pass --status-level fail --final-status-level fail --color never$base_pkgs && cargo test -q --doc --locked$base_pkgs" >log 2>&1; then
+        echo "baseline is red: fix the suite before reading any mutant verdict"; cat log; exit 2
+      fi
+    elif ! timeout "$limit" sh -c "cargo test -q --locked$base_pkgs" >log 2>&1; then
+      echo "baseline is red: fix the suite before reading any mutant verdict"; cat log; exit 2
+    fi
+  elif ! run_tests >log 2>&1; then
     echo "baseline is red: fix the suite before reading any mutant verdict"; cat log; exit 2
   fi
-  if ! timeout "$limit" python3 scripts/conformance/test_phase1.py >log 2>&1; then
-    echo "conformance baseline is red"; cat log; exit 2
+  if [ "$need_conformance" = 1 ]; then
+    if ! timeout "$limit" python3 scripts/conformance/test_phase1.py >log 2>&1; then
+      echo "conformance baseline is red"; cat log; exit 2
+    fi
   fi
   echo "baseline  green"
 }
@@ -112,7 +254,7 @@ mutate() { # file, old, new[, crash]: the anchor must occur exactly once. `crash
   fi
   ((total > 0)) || baseline
   total=$((total + 1))
-  git checkout -q -- . && git clean -qfdx -e log -e .target || { echo "cannot reset the copy"; exit 3; }
+  git checkout -q -- . && git clean -qfdx -e log -e .target -e .crate-map || { echo "cannot reset the copy"; exit 3; }
   if ! python3 - "$file" "$old" "$new" <<'PY'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1]); s = p.read_text()
@@ -122,21 +264,25 @@ PY
   then echo "ANCHOR MISSING  $file: $old"; failed=1; return; fi
   case $file in
     scripts/conformance/*) timeout "$limit" python3 scripts/conformance/test_phase1.py >log 2>&1 ;;
-    crates/flow/*) run_flow_tests >log 2>&1 ;;
+    crates/*) run_crate_tests "$file" "$crash" >log 2>&1 ;;
     *) run_tests >log 2>&1 ;;
   esac
   code=$?
   # Killed means a named test failed. A build error, a timeout, a crash or any other exit
   # proves nothing about the guard. `cargo test -q` lists failing tests, indented, after the
-  # second `failures:` line.
+  # second `failures:` line; `cargo nextest` prints `FAIL [ ... ] <bin> <test>` and `Summary`.
   caught=$(awk '/^failures:$/ { n++; next } n >= 2 && /^    [^ ]/ { sub(/^ +/, ""); print; exit }' log)
+  if [ -z "$caught" ] && [ "$have_nextest" = 1 ]; then
+    caught=$(awk '/^[[:space:]]*FAIL \[/ { print $NF; exit }' log)
+  fi
   if [ "$code" = 0 ]; then
     echo "SURVIVED  $file: $old"; failed=1
   elif [[ $file == scripts/conformance/* ]] && [ "$code" = 1 ] && grep -qE '^FAILED \(failures=[0-9]+\)$' log; then
     echo "killed    $file: $old  [conformance guard test]"; killed=$((killed + 1))
   elif grep -qE '^error\[E[0-9]+\]|could not compile|failed to select a version' log; then
     echo "NO BUILD  $file: $old (a mutant that does not build proves nothing)"; failed=1
-  elif [ "$code" != 124 ] && [ -n "$caught" ] && grep -q '^test result: FAILED' log; then
+  elif [ "$code" != 124 ] && [ -n "$caught" ] \
+    && (grep -q '^test result: FAILED' log || grep -qE '^[[:space:]]*Summary \[[^]]+\].*[1-9][0-9]* failed' log); then
     echo "killed    $file: $old  [$caught]"; killed=$((killed + 1))
   # The runtime's line may follow `cargo test -q` progress dots another test thread printed first.
   elif [ "$code" != 124 ] && [ -n "$crash" ] && grep -qE "^[.i]*fatal runtime error: $crash, aborting$" log \
