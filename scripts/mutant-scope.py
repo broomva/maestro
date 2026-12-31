@@ -198,17 +198,25 @@ def changed_files(base):
     return changed
 
 
-INCLUDE_MACRO_RE = re.compile(r"\binclude_(?:str|bytes)!\s*\(")
-INCLUDE_LITERAL_RE = re.compile(r'\binclude_(?:str|bytes)!\s*\(\s*"([^"]+)"\s*\)')
+INCLUDE_MACRO_RE = re.compile(r"\binclude_(?:str|bytes)\s*!\s*[\(\[\{]")
+INCLUDE_LITERAL_RE = re.compile(
+    r'\binclude_(?:str|bytes)\s*!\s*(?:\(\s*"([^"\\]*)"\s*\)|\[\s*"([^"\\]*)"\s*\]|\{\s*"([^"\\]*)"\s*\})'
+)
+
+
+def _literal_include_path(match):
+    return match.group(1) if match.group(1) is not None else (
+        match.group(2) if match.group(2) is not None else match.group(3)
+    )
 
 
 def audit_audited_assets(repo, live_deps):
     """Return a list of invariant violations for AUDITED_ASSETS in `repo`.
 
-    Fails closed when any crate uses a non-literal include_str!/include_bytes! (such as
-    `include_str!(concat!(...))`), when an audited asset is missing or not embedded by its
-    owning crate's src/, or when any test file (including the owning crate's tests/) or any
-    other crate directly reads an audited asset.
+    Fails closed when any crate uses a non-literal or escaped include_str!/include_bytes! (in
+    any Rust macro delimiter `()`, `[]`, `{}`), when an audited asset is missing or not embedded
+    by its owning crate's src/, or when any test file (including the owning crate's tests/) or
+    any other crate directly reads an audited asset.
     """
     errors = []
     repo = Path(repo).resolve()
@@ -224,7 +232,7 @@ def audit_audited_assets(repo, live_deps):
             for p in src_dir.rglob("*.rs"):
                 txt = p.read_text(errors="ignore")
                 for m in INCLUDE_LITERAL_RE.finditer(txt):
-                    embedded.add((p.parent / m.group(1)).resolve())
+                    embedded.add((p.parent / _literal_include_path(m)).resolve())
         for rel in sorted(paths):
             abs_path = (repo / rel).resolve()
             audited_resolved[abs_path] = (crate_dir, rel)
@@ -244,9 +252,9 @@ def audit_audited_assets(repo, live_deps):
             for m in INCLUDE_MACRO_RE.finditer(txt):
                 lit = INCLUDE_LITERAL_RE.match(txt, m.start())
                 if not lit:
-                    errors.append(f"unresolvable non-literal include macro in {rel_p}")
+                    errors.append(f"unresolvable or escaped include macro in {rel_p}")
                     continue
-                target = (p.parent / lit.group(1)).resolve()
+                target = (p.parent / _literal_include_path(lit)).resolve()
                 if target in audited_resolved:
                     owner_dir, asset_rel = audited_resolved[target]
                     if in_tests or crate_dir != owner_dir:
@@ -329,8 +337,11 @@ def selftest():
     if asset_errors:
         print(f"FAIL audited asset invariant broken: {asset_errors}"); failed += 1
     probe_checks = [
-        ("crates/view/tests/probe.rs", 'const _: &str = include_str!(concat!("../assets/", "view.css"));', "owning-crate concat! probe"),
-        ("crates/core/tests/probe.rs", 'const _: &str = include_str!(concat!("../../view/", "assets/", "view.css"));', "cross-crate concat! probe"),
+        ("crates/view/tests/probe.rs", 'const _: &str = include_str!(concat!("../assets/", "view.css"));', "owning-crate paren concat! probe"),
+        ("crates/core/tests/probe.rs", 'const _: &str = include_str!(concat!("../../view/", "assets/", "view.css"));', "cross-crate paren concat! probe"),
+        ("crates/view/tests/probe.rs", 'const _: &str = include_str![concat!("../assets/", "view.css")];', "owning-crate bracket concat! probe"),
+        ("crates/core/tests/probe.rs", 'const _: &[u8] = include_bytes!{concat!("../../view/", "assets/", "view.css")};', "cross-crate brace concat! probe"),
+        ("crates/view/tests/probe.rs", 'const _: &str = include_str!("../ass\\x65ts/view.css");', "owning-crate escaped literal probe"),
         ("crates/view/tests/probe.rs", 'const _: &str = include_str!("../assets/view.css");', "owning-crate literal probe"),
     ]
     for probe_rel, probe_src, label in probe_checks:
