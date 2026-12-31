@@ -14,16 +14,26 @@ rev=$(tr -d '[:space:]' <"$repo/fixtures/parity/plugin-rev")
 [[ $rev =~ ^[0-9a-f]{40}$ ]] || { echo "parity    plugin-rev must be a 40-hex commit, got '$rev'"; exit 1; }
 work=$(mktemp -d)
 driver=""
-trap 'rm -rf "$work" "${driver:-}"' EXIT
+cleanup() {
+  [ -n "${driver:-}" ] && rm -f -- "$driver"
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 if [ -n "${MAESTRO_PASEO_DIR:-}" ]; then
-  plugin=$MAESTRO_PASEO_DIR
+  plugin=$(cd "$MAESTRO_PASEO_DIR" && pwd -P)
   [ "$(git -C "$plugin" rev-parse HEAD)" = "$rev" ] || { echo "parity    $plugin is not at $rev"; exit 1; }
+  [ -z "$(git -C "$plugin" status --porcelain)" ] \
+    || { echo "parity    $plugin has uncommitted or untracked changes"; exit 1; }
   if [ ! -d "$plugin/node_modules" ]; then
     (cd "$plugin" && bun install --frozen-lockfile >"$work/install.log" 2>&1) || { cat "$work/install.log"; exit 1; }
   fi
-  driver="$plugin/.golden-$$.ts"
+  driver=$(python3 -c 'import os, shutil, sys, tempfile
+fd, path = tempfile.mkstemp(prefix=".golden-", suffix=".ts", dir=sys.argv[1])
+os.close(fd)
+shutil.copyfile(sys.argv[2], path)
+print(path)' "$plugin" "$repo/scripts/plugin-golden.ts")
 else
   url=${MAESTRO_PASEO_URL:-https://github.com/broomva/maestro-paseo}
   plugin=$work/plugin
@@ -32,9 +42,9 @@ else
   git -C "$plugin" checkout -q FETCH_HEAD
   (cd "$plugin" && bun install --frozen-lockfile >"$work/install.log" 2>&1) || { cat "$work/install.log"; exit 1; }
   driver="$plugin/.golden.ts"
+  cp "$repo/scripts/plugin-golden.ts" "$driver"
 fi
 
-cp "$repo/scripts/plugin-golden.ts" "$driver"
 # The plugin's yaml package warns on stderr for collection keys; the golden is stdout only.
 (cd "$plugin" && bun "$driver" "$repo/fixtures/parity/workspace/.control/asks") >"$work/golden.json" 2>"$work/stderr.log" \
   || { cat "$work/stderr.log"; exit 1; }

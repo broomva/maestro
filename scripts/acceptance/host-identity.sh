@@ -190,14 +190,20 @@ if [ "$run_mutants" -eq 1 ]; then
   trap 'rm -rf "$copy"' EXIT
   git ls-files -z --cached --others --exclude-standard | while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done | tar --null -T - -cf - | tar -xf - -C "$copy"
   # Reuse cached third-party deps when CI passes MUTANT_TARGET_DIR, while keeping local target/ untouched.
-  export CARGO_TARGET_DIR="${MUTANT_TARGET_DIR:-$copy/.target}" CARGO_TERM_COLOR=never
+  if [ -n "${MUTANT_TARGET_DIR:-}" ]; then
+    MUTANT_TARGET_DIR="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$MUTANT_TARGET_DIR")"
+    export CARGO_TARGET_DIR="$MUTANT_TARGET_DIR"
+  else
+    export CARGO_TARGET_DIR="$copy/.target"
+  fi
+  export CARGO_TERM_COLOR=never
   export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
   git -C "$copy" init -q
   echo /.target > "$copy/.git/info/exclude"
   git -C "$copy" add -A
   git -C "$copy" -c core.hooksPath=/dev/null -c user.name=mutation -c user.email=mutation@localhost commit -qm base
   if [ -n "${MUTANT_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ]; then
-    if ! ( cd "$copy" && cargo clean --locked -p maestro-hosts -p maestro-core >/dev/null 2>&1 ); then
+    if ! ( cd "$copy" && cargo clean --locked -p maestro-hosts -p maestro-core -p maestro-mcp >/dev/null 2>&1 ); then
       echo "warn: cargo clean failed on MUTANT_TARGET_DIR; falling back to isolated target" >&2
       export CARGO_TARGET_DIR="$copy/.target"
     fi
