@@ -36,6 +36,10 @@ for item in filter(None, os.environ.get("NPN_EXTRA", "").split(",")):
 LENGTHS = range(3, 17)
 NON_ALNUM = re.compile(rb"[^a-z0-9]+")
 TICKET = re.compile(r"([a-z]{2,5})[-_][0-9]+", re.I)
+BINARY_EXTS = frozenset({
+    ".png", ".webp", ".jpg", ".jpeg", ".gif", ".ico",
+    ".ttf", ".otf", ".woff", ".woff2",
+})
 SEEN_CAP = 250_000
 
 
@@ -46,8 +50,10 @@ def _scan_bucket(rels):
     lengths = LENGTHS
     non_alnum = NON_ALNUM
     ticket = TICKET
+    binary_exts = BINARY_EXTS
     seen_ok = set()
     hits = []
+    decode_errors = []
 
     def private(line):
         flat = non_alnum.sub(b"", line.lower().encode("utf-8"))
@@ -65,24 +71,29 @@ def _scan_bucket(rels):
                             return True
                         seen_ok.add(sub)
         for m in ticket.finditer(line):
-            g = m.group(1).lower().encode("ascii")
+            g = m.group(1).lower()
             for k in range(2, len(g) + 1):
-                if sha256(g[-k:]).digest() in prefixes:
+                if sha256(g[-k:].encode("utf-8")).digest() in prefixes:
                     return True
         return False
 
     for rel in rels:
         if private(rel):
             hits.append((rel, 0))
-        try:
-            with open(f"{root}/{rel}", encoding="utf-8") as fh:
-                text = fh.read()
-        except (OSError, UnicodeDecodeError):
+        if os.path.splitext(rel)[1].lower() in binary_exts:
             continue
+        with open(f"{root}/{rel}", "rb") as fh:
+            raw = fh.read()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            # Scan any valid text around bad bytes before failing closed on unreadable text.
+            text = raw.decode("utf-8", errors="replace")
+            decode_errors.append(rel)
         for n, line in enumerate(text.splitlines(), 1):
             if private(line):
                 hits.append((rel, n))
-    return hits
+    return hits, decode_errors
 
 
 files = [
@@ -104,13 +115,18 @@ if workers > 1 and len(files) >= 16 and "fork" in multiprocessing.get_all_start_
         loads[idx] += sz
     ctx = multiprocessing.get_context("fork")
     with ctx.Pool(workers) as pool:
-        hits = [h for part in pool.map(_scan_bucket, buckets) for h in part]
-    hits.sort()
+        results = pool.map(_scan_bucket, buckets)
+    hits = sorted(h for part_hits, _ in results for h in part_hits)
+    decode_errors = sorted(e for _, part_errs in results for e in part_errs)
 else:
-    hits = _scan_bucket(files)
+    hits, decode_errors = _scan_bucket(files)
 
 for rel, lineno in hits:
     print(f"{rel}:{lineno}")
+if decode_errors:
+    for rel in decode_errors:
+        print(f"unreadable non-binary file (invalid UTF-8): {rel}", file=sys.stderr)
+    sys.exit(2)
 EOF
 }
 
@@ -121,15 +137,19 @@ else fail "private names found:"; echo "$hits" | sed 's/^/      /'; fi
 
 # The check must be able to fail, on each rule separately, with synthetic tokens:
 # a name inside a camelCase identifier, a ticket key with '_' and a prefix glued on,
+# a Unicode ticket token (dotless i matching re.IGNORECASE), an explicit binary file,
 # and a name in a file path.
-T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+T="$(mktemp -d)"; T_BAD="$(mktemp -d)"; T_ERR="$(mktemp -d)"
+trap 'rm -rf "$T" "$T_BAD" "$T_ERR"' EXIT
 git -C "$T" init -q
 echo "see myExampleClientRepo here" > "$T/name.md"
 echo "branch myEXA_42 here" > "$T/ticket.md"
 echo "clean contents" > "$T/notes-exampleclient.md"
+echo "unicode ticket ıa-42 stays clean when unbanned" > "$T/unicode.md"
 echo "nothing to see" > "$T/clean.md"
-# Reach 16 tracked files so the self-test exercises the parallel worker path too.
-for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+printf '\x89PNG\r\n\x1a\n\x00\xff' > "$T/asset.png"
+# Reach 16+ tracked files so the self-test exercises the parallel worker path too.
+for i in 1 2 3 4 5 6 7 8 9 10 11; do
     echo "clean fixture $i" > "$T/clean-$i.md"
 done
 git -C "$T" add -A
@@ -137,8 +157,38 @@ export NPN_EXTRA="name:1d27fdce5f127c274f224a7fd3ce96fb3bd25d2eb71cb1d346f836827
 found="$(scan "$T" | sort | tr '\n' ' ')"; rc=$?
 unset NPN_EXTRA
 if [ "$rc" -eq 0 ] && [ "$found" = "name.md:1 notes-exampleclient.md:0 ticket.md:1 " ]; then
-    pass "a planted name, ticket key and file path are each found; a clean file is not"
+    pass "a planted name, ticket key and file path are each found; Unicode ıa-42, binary .png and clean files pass"
 else fail "planted: expected 'name.md:1 notes-exampleclient.md:0 ticket.md:1', got '$found' (exit $rc)"; fi
+
+# Verify UTF-8 suffix hashing matches a planted Unicode ticket prefix (sha256("ıa")).
+UNI_HASH="$(python3 -c 'import hashlib; print(hashlib.sha256("ıa".encode("utf-8")).hexdigest())')"
+export NPN_EXTRA="prefix:$UNI_HASH"
+uni_found="$(scan "$T" | sort | tr '\n' ' ')"; uni_rc=$?
+unset NPN_EXTRA
+if [ "$uni_rc" -eq 0 ] && [ "$uni_found" = "unicode.md:1 " ]; then
+    pass "UTF-8 suffix hashing matches a Unicode ticket prefix (ıa-42)"
+else fail "unicode ticket: expected 'unicode.md:1', got '$uni_found' (exit $uni_rc)"; fi
+
+# Verify a non-binary file with an invalid UTF-8 byte still scans valid text and fails closed.
+git -C "$T_BAD" init -q
+printf 'see myExampleClientRepo here\n\xff\xfe\n' > "$T_BAD/bad-utf8.txt"
+git -C "$T_BAD" add -A
+export NPN_EXTRA="name:1d27fdce5f127c274f224a7fd3ce96fb3bd25d2eb71cb1d346f836827cfea43e"
+bad_found="$(scan "$T_BAD" 2>/dev/null | tr '\n' ' ')"; bad_rc=$?
+unset NPN_EXTRA
+if [ "$bad_rc" -ne 0 ] && [ "$bad_found" = "bad-utf8.txt:1 " ]; then
+    pass "invalid UTF-8 in a text file still scans valid text and fails closed"
+else fail "bad-utf8: expected nonzero exit and 'bad-utf8.txt:1', got '$bad_found' (exit $bad_rc)"; fi
+
+# Verify an unreadable tracked file (broken symlink) fails closed instead of being skipped.
+git -C "$T_ERR" init -q
+ln -s /nonexistent-no-private-names-target "$T_ERR/dangling.txt"
+git -C "$T_ERR" add -A
+if scan "$T_ERR" >/dev/null 2>&1; then
+    fail "unreadable tracked file was silently skipped"
+else
+    pass "unreadable tracked file fails closed"
+fi
 
 echo "no-private-names: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
