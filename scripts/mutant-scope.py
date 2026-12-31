@@ -35,6 +35,7 @@ import math
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -197,6 +198,71 @@ def changed_files(base):
     return changed
 
 
+INCLUDE_MACRO_RE = re.compile(r"\binclude_(?:str|bytes)!\s*\(")
+INCLUDE_LITERAL_RE = re.compile(r'\binclude_(?:str|bytes)!\s*\(\s*"([^"]+)"\s*\)')
+
+
+def audit_audited_assets(repo, live_deps):
+    """Return a list of invariant violations for AUDITED_ASSETS in `repo`.
+
+    Fails closed when any crate uses a non-literal include_str!/include_bytes! (such as
+    `include_str!(concat!(...))`), when an audited asset is missing or not embedded by its
+    owning crate's src/, or when any test file (including the owning crate's tests/) or any
+    other crate directly reads an audited asset.
+    """
+    errors = []
+    repo = Path(repo).resolve()
+    asset_ref_re = re.compile(r'assets/([^"\'\\\s)]+)')
+    audited_resolved = {}
+    for crate_dir, paths in sorted(AUDITED_ASSETS.items()):
+        if crate_dir not in live_deps:
+            errors.append(f"audited crate {crate_dir} missing from workspace")
+            continue
+        embedded = set()
+        src_dir = repo / crate_dir / "src"
+        if src_dir.is_dir():
+            for p in src_dir.rglob("*.rs"):
+                txt = p.read_text(errors="ignore")
+                for m in INCLUDE_LITERAL_RE.finditer(txt):
+                    embedded.add((p.parent / m.group(1)).resolve())
+        for rel in sorted(paths):
+            abs_path = (repo / rel).resolve()
+            audited_resolved[abs_path] = (crate_dir, rel)
+            if not abs_path.is_file():
+                errors.append(f"audited asset missing on disk: {rel}")
+            if abs_path not in embedded:
+                errors.append(f"audited asset not embedded by {crate_dir}/src/: {rel}")
+    audited_names = {Path(rel).name for _, rel in audited_resolved.values()}
+    for crate_dir in sorted(live_deps):
+        crate_root = repo / crate_dir
+        if not crate_root.is_dir():
+            continue
+        for p in crate_root.rglob("*.rs"):
+            rel_p = p.relative_to(repo)
+            in_tests = len(rel_p.parts) >= 3 and rel_p.parts[2] == "tests"
+            txt = p.read_text(errors="ignore")
+            for m in INCLUDE_MACRO_RE.finditer(txt):
+                lit = INCLUDE_LITERAL_RE.match(txt, m.start())
+                if not lit:
+                    errors.append(f"unresolvable non-literal include macro in {rel_p}")
+                    continue
+                target = (p.parent / lit.group(1)).resolve()
+                if target in audited_resolved:
+                    owner_dir, asset_rel = audited_resolved[target]
+                    if in_tests or crate_dir != owner_dir:
+                        errors.append(f"direct include of audited asset {asset_rel} in {rel_p}")
+            if in_tests:
+                for m in asset_ref_re.finditer(txt):
+                    if m.group(1) in audited_names:
+                        errors.append(f"test file reads audited asset directly: {rel_p} -> assets/{m.group(1)}")
+            for owner_dir in sorted(AUDITED_ASSETS):
+                if crate_dir != owner_dir:
+                    owner_needle = f"{Path(owner_dir).name}/assets/"
+                    if owner_needle in txt or any(f"assets/{name}" in txt for name in audited_names):
+                        errors.append(f"cross-crate direct asset reference: {rel_p}")
+    return errors
+
+
 def selftest():
     # A chain (cli -> mcp -> store -> core, cli -> view -> store, mcp -> view), so forward and
     # reverse dependencies are reached only by walking.
@@ -256,43 +322,37 @@ def selftest():
     asset = [ok("crates/view/assets/view.css")]
     if set(scope_of(asset, deps).split()) - set(scope_of(asset + [ok("crates/mcp/src/a.rs")], deps).split()):
         print("FAIL adding a path beside an asset removed a crate from the scope"); failed += 1
-    # Live workspace invariant over every crate (including the owning crate's tests/):
-    # 1. Every audited asset exists and is embedded by its owning crate's src/.
-    # 2. No crate's tests/ (including the owning crate's tests/) directly reads an audited asset
-    #    from assets/, and no crate outside the owner directly reads any path under owner/assets/.
+    # Live workspace invariant over every crate (including the owning crate's tests/), plus
+    # negative probe tests proving split-literal include_str!(concat!(...)) and literal reads fail.
     live_deps = workspace_deps()
-    asset_errors = []
-    asset_ref_re = re.compile(r'assets/([^"\'\\\s)]+)')
-    for crate_dir, paths in sorted(AUDITED_ASSETS.items()):
-        if crate_dir not in live_deps:
-            asset_errors.append(f"audited crate {crate_dir} missing from workspace")
-            continue
-        src_text = "\n".join(p.read_text(errors="ignore") for p in (REPO / crate_dir / "src").rglob("*.rs"))
-        audited_names = set()
-        for rel in sorted(paths):
-            name = Path(rel).name
-            audited_names.add(name)
-            if not (REPO / rel).is_file():
-                asset_errors.append(f"audited asset missing on disk: {rel}")
-            if f"assets/{name}" not in src_text:
-                asset_errors.append(f"audited asset not embedded by {crate_dir}/src/: {rel}")
-        # Check every crate's tests/ (including the owning crate itself) for direct reads of audited assets.
-        for other_dir in sorted(live_deps):
-            tests_dir = REPO / other_dir / "tests"
-            if tests_dir.is_dir():
-                for p in tests_dir.rglob("*.rs"):
-                    txt = p.read_text(errors="ignore")
-                    for m in asset_ref_re.finditer(txt):
-                        if m.group(1) in audited_names:
-                            asset_errors.append(f"test file reads audited asset directly: {p.relative_to(REPO)} -> assets/{m.group(1)}")
-            if other_dir != crate_dir:
-                owner_needle = f"{Path(crate_dir).name}/assets/"
-                for p in (REPO / other_dir).rglob("*.rs"):
-                    txt = p.read_text(errors="ignore")
-                    if owner_needle in txt or any(f"assets/{name}" in txt for name in audited_names):
-                        asset_errors.append(f"cross-crate direct asset reference: {p.relative_to(REPO)}")
+    asset_errors = audit_audited_assets(REPO, live_deps)
     if asset_errors:
         print(f"FAIL audited asset invariant broken: {asset_errors}"); failed += 1
+    probe_checks = [
+        ("crates/view/tests/probe.rs", 'const _: &str = include_str!(concat!("../assets/", "view.css"));', "owning-crate concat! probe"),
+        ("crates/core/tests/probe.rs", 'const _: &str = include_str!(concat!("../../view/", "assets/", "view.css"));', "cross-crate concat! probe"),
+        ("crates/view/tests/probe.rs", 'const _: &str = include_str!("../assets/view.css");', "owning-crate literal probe"),
+    ]
+    for probe_rel, probe_src, label in probe_checks:
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            # Minimal clean fixture embedding every audited view asset from crates/view/src/page.rs.
+            (troot / "crates/view/src").mkdir(parents=True)
+            (troot / "crates/view/assets").mkdir(parents=True)
+            (troot / "crates/core/src").mkdir(parents=True)
+            inc_lines = []
+            for rel in sorted(AUDITED_ASSETS["crates/view"]):
+                (troot / rel).write_bytes(b"ok")
+                inc_lines.append(f'const _: &[u8] = include_bytes!("../assets/{Path(rel).name}");')
+            (troot / "crates/view/src/page.rs").write_text("\n".join(inc_lines) + "\n")
+            mini_deps = {"crates/view": [], "crates/core": []}
+            if audit_audited_assets(troot, mini_deps):
+                print(f"FAIL clean fixture for {label} unexpectedly failed"); failed += 1
+            ppath = troot / probe_rel
+            ppath.parent.mkdir(parents=True, exist_ok=True)
+            ppath.write_text(probe_src + "\n")
+            if not audit_audited_assets(troot, mini_deps):
+                print(f"FAIL {label} was not caught by audit_audited_assets"); failed += 1
     head = "set -e\nfailed=0\nmutate() { # the real one\n  local file=$1\n  echo run\n}\n"
     tail = 'echo "mutation  done"\nexit $failed\n'
     old = head + "store=crates/store/src/lib.rs\nmutate $store 'a' 'b'\nmutate crates/flow/src/x.rs 'c' 'd' 'stack overflow'\n" + tail
@@ -313,7 +373,7 @@ def selftest():
     unknown = sorted({f for f in real if not (REPO / f).is_file()})
     if not real or unknown:
         print(f"FAIL mutants name files that do not resolve: {unknown[:5]} of {len(real)}"); failed += 1
-    total = len(cases) + 3 + len(checks) + 1
+    total = len(cases) + 3 + len(probe_checks) + len(checks) + 1
     print(f"mutant-scope selftest: {total - failed} passed, {failed} failed ({len(real)} mutants listed)")
     return 1 if failed else 0
 
