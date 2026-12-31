@@ -1,6 +1,8 @@
-# The required check on main (ruleset `main: required checks`) is the `ci` job. It runs the same
-# gate an agent runs before a PR, scripts/ci.sh (fmt, clippy, tests, mutation, plugin parity),
-# with the mutation step split across the `mutants` shards first (BRO-3446).
+# The required check on main (ruleset `main: required checks`) is the `ci` job. It verifies
+# that every phase of scripts/ci.sh (fast-checks, integration, host-identity) and all fifty-six
+# `mutants` shards passed (BRO-3446). Fast checks run first so fmt, clippy, and unit/integration
+# test failures surface in minutes instead of waiting behind 56 mutant shards; integration and
+# host-identity run in parallel with mutants once fast-checks is green.
 name: ci
 on:
   pull_request:
@@ -13,11 +15,96 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  mutants:
-    name: mutants (${{ strategy.job-index }}/${{ strategy.job-total }})
+  fast-checks:
+    name: fast checks
     # Self-hosted labels (BRO-3227) never run a fork's pull request: this repository is public.
     runs-on: ${{ (vars.CI_RUNNER_LABELS && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.CI_RUNNER_LABELS) || 'ubuntu-latest' }}
-    # Each shard runs a thirty-second of the mutants. Four shards reached 51-59 min of the 60 by
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      # The job runs build scripts: keep the token out of .git/config.
+      # Full history: scripts/ci.sh compares the reader baseline with origin/<base> on a PR.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-test
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # The MCP App bridge is a checked-in bun build; scripts/bridge-check.sh rebuilds it with this bun.
+          bun-version: 1.4.3
+      # The ask validator stub (fixtures/requests) reads YAML with PyYAML, as ask_ledger.py does.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install pyyaml==6.0.2
+      - run: CI_PHASE=fast bash scripts/ci.sh
+  integration:
+    name: integration (parity and bench)
+    needs: fast-checks
+    runs-on: ${{ (vars.CI_RUNNER_LABELS && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.CI_RUNNER_LABELS) || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-integration
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install pyyaml==6.0.2
+      - run: CI_PHASE=integration bash scripts/ci.sh
+  host-identity:
+    name: host identity acceptance
+    needs: fast-checks
+    runs-on: ${{ (vars.CI_RUNNER_LABELS && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.CI_RUNNER_LABELS) || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      MUTANT_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-test
+          save-if: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.3
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install pyyaml==6.0.2
+      - run: CI_PHASE=host-identity bash scripts/ci.sh
+  mutants:
+    name: mutants (${{ strategy.job-index }}/${{ strategy.job-total }})
+    needs: fast-checks
+    # Self-hosted labels (BRO-3227) never run a fork's pull request: this repository is public.
+    runs-on: ${{ (vars.CI_RUNNER_LABELS && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.CI_RUNNER_LABELS) || 'ubuntu-latest' }}
+    # Each shard runs a slice of the mutants. Four shards reached 51-59 min of the 60 by
     # 2026-10-29 and two timed out once BRO-3588 added 13, so there were six. Six ran 47-60 min
     # with the flow kernel's mutants and two timed out on 2026-11-08 (BRO-3633), so there were ten
     # (BRO-3647, owner-approved). Ten ran 42-59 min with the human-step mutants and one timed out
@@ -41,6 +128,8 @@ jobs:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55]
     env:
       CARGO_TERM_COLOR: always
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      MUTANT_TARGET_DIR: ${{ github.workspace }}/target
       # Derived from the matrix, so the shards always cover every mutant.
       MUTANT_SHARD: ${{ strategy.job-index }}/${{ strategy.job-total }}
     steps:
@@ -52,7 +141,11 @@ jobs:
           persist-credentials: false
           fetch-depth: ${{ github.event_name == 'pull_request' && '2' || '1' }}
       - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-test
+          save-if: false
       # The ask validator stub (fixtures/requests) reads YAML with PyYAML, as ask_ledger.py does.
       - uses: actions/setup-python@v5
         with:
@@ -75,40 +168,25 @@ jobs:
       - run: bash scripts/mutation-check.sh
   ci:
     name: ci
-    needs: mutants
+    needs: [fast-checks, integration, host-identity, mutants]
     # always(): a job skipped because a need failed reports success to a required check, so this
-    # job runs anyway and its first step fails unless every shard succeeded.
+    # job runs anyway and fails unless every upstream job succeeded.
     if: ${{ always() }}
     runs-on: ${{ (vars.CI_RUNNER_LABELS && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON(vars.CI_RUNNER_LABELS) || 'ubuntu-latest' }}
-    timeout-minutes: 45
-    env:
-      CARGO_TERM_COLOR: always
+    timeout-minutes: 5
     steps:
-      - name: every mutant shard passed
+      - name: every gate passed
         env:
+          FAST_CHECKS: ${{ needs.fast-checks.result }}
+          INTEGRATION: ${{ needs.integration.result }}
+          HOST_IDENTITY: ${{ needs.host-identity.result }}
           MUTANTS: ${{ needs.mutants.result }}
         run: |
+          echo "fast-checks: $FAST_CHECKS"
+          echo "integration: $INTEGRATION"
+          echo "host-identity: $HOST_IDENTITY"
           echo "mutants: $MUTANTS"
+          test "$FAST_CHECKS" = success
+          test "$INTEGRATION" = success
+          test "$HOST_IDENTITY" = success
           test "$MUTANTS" = success
-      # The job runs build scripts and the plugin's code (parity): keep the token out of .git/config.
-      # Full history: scripts/ci.sh compares the reader baseline with origin/<base> on a PR.
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - uses: oven-sh/setup-bun@v2
-        with:
-          # The MCP App bridge is a checked-in bun build; scripts/bridge-check.sh rebuilds it with this bun.
-          bun-version: 1.4.3
-      # The ask validator stub (fixtures/requests) reads YAML with PyYAML, as ask_ledger.py does.
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python3 -m pip install pyyaml==6.0.2
-      - run: bash scripts/ci.sh
-        env:
-          MUTANTS_SHARDED: 1
