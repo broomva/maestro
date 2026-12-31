@@ -5,7 +5,7 @@
 # Needs bun and network. Rebuild after a change: cd crates/view/bridge && bun install && bun run build
 set -euo pipefail
 cd "$(dirname "$0")/../crates/view/bridge"
-want=$(sed -n 's/^ *bun-version: *//p' ../../../.github/workflows/ci.yml)
+want=$(sed -n 's/^ *bun-version: *//p' ../../../.github/workflows/ci.yml | sort -u)
 have=$(bun --version)
 [ "$have" = "$want" ] || { echo "bridge    bun $have, but the bridge is built with bun $want"; exit 1; }
 bun install --frozen-lockfile --production >/dev/null
