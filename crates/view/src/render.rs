@@ -608,33 +608,67 @@ fn ask(cx: &Ctx, id: &str, ledger: &str, ask_id: &str) -> Markup {
     let scoped = scope_errors(cx, section, ledger);
     let unread = scoped.errors.iter().any(|e| e.at != section.source);
     let body = match matches.as_slice() {
-        [a] => html! {
-            div class="mv-ask" data-ask=(handle) data-hash=(a.hash()) {
-                p class="mv-ask-title" { (a.title()) }
-                p class="mv-row-meta bv-meta" {
-                    (label(&a.state()))
-                    @if a.blocking { " · " span data-tone="attention" { "blocking" } }
-                    @if let Some(p) = &a.project { " · " (p) }
-                    @if let Some(at) = &a.asked_at { " · asked " (at) }
-                }
-                @if let Some(why) = &a.why_you { p class="mv-ask-why" { (why) } }
-                @if !a.options.is_empty() {
-                    ol class="mv-options" {
-                        @for o in &a.options {
-                            li class="mv-option" data-option=(o.id) data-recommended=(o.recommended) {
-                                span class="mv-option-label" { (o.label) }
-                                @if o.recommended { " " span class="mv-badge" data-tone="info" { "recommended" } }
-                                @if let Some(c) = &o.consequence { p class="mv-option-consequence bv-meta" { (c) } }
+        [a] => {
+            let answer = a.answer_option.as_ref().or(a.answer.as_ref());
+            let recommended = a.options.iter().find(|o| o.recommended);
+            let default_val = a.default.as_deref().filter(|s| !s.is_empty());
+            let has_dossier = default_val.is_some() || a.no_default_because.is_some() || !a.gates.is_empty();
+            html! {
+                div class="mv-ask" data-ask=(handle) data-hash=(a.hash()) {
+                    p class="mv-ask-title" { (a.title()) }
+                    p class="mv-row-meta bv-meta" {
+                        (label(&a.state()))
+                        @if a.blocking { " · " span data-tone="attention" { "blocking" } }
+                        @if let Some(p) = &a.project { span class="mv-alt-card" { " · " (p) } }
+                        @if let Some(at) = &a.asked_at { span class="mv-alt-card" { " · asked " (at) } }
+                    }
+                    @if answer.is_none() {
+                        @if let Some(rec) = recommended {
+                            p class="mv-ask-rec mv-alt-strip-only" { "Recommended: " (rec.label) }
+                        }
+                    }
+                    @if let Some(stakes) = a.stakes.as_deref().filter(|s| !s.is_empty()) {
+                        p class="mv-ask-stakes mv-alt-card" { (stakes) }
+                    }
+                    @if let Some(why) = a.why_you.as_deref().filter(|s| !s.is_empty()) {
+                        p class="mv-ask-why mv-alt-card" { (why) }
+                    }
+                    @if !a.options.is_empty() {
+                        ol class="mv-options mv-alt-card" {
+                            @for o in &a.options {
+                                li class="mv-option" data-option=(o.id) data-recommended=(o.recommended) {
+                                    span class="mv-option-label" { (o.label) }
+                                    @if o.recommended { " " span class="mv-badge" data-tone="info" { "recommended" } }
+                                    @if let Some(c) = &o.consequence {
+                                        p class="mv-option-consequence mv-alt-dossier bv-meta" { (c) }
+                                    }
+                                }
                             }
                         }
                     }
+                    @if let Some(answer) = answer {
+                        p class="mv-answer" data-tone="success" { "Answered: " (answer) }
+                    }
+                    @if has_dossier {
+                        dl class="mv-dossier mv-ask-dossier mv-alt-dossier" {
+                            @if let Some(def) = default_val {
+                                dt { "Default" }
+                                dd { (def) }
+                            }
+                            @if let Some(reason) = &a.no_default_because {
+                                dt { "No default" }
+                                dd { (label(reason)) }
+                            }
+                            @if !a.gates.is_empty() {
+                                dt { "Gates" }
+                                dd { (a.gates.join(", ")) }
+                            }
+                        }
+                    }
+                    p class="mv-hash mv-alt-dossier bv-meta" { "entry " span class="bv-code" { (a.hash().get(..12).unwrap_or_default()) } }
                 }
-                @if let Some(answer) = a.answer_option.as_ref().or(a.answer.as_ref()) {
-                    p class="mv-answer" data-tone="success" { "Answered: " (answer) }
-                }
-                p class="mv-hash bv-meta" { "entry " span class="bv-code" { (a.hash().get(..12).unwrap_or_default()) } }
             }
-        },
+        }
         [] if unread => html! {
             p class="mv-note" data-tone="danger" {
                 span class="bv-code" { (handle) } " could not be read. This is not the same as missing."
@@ -734,6 +768,15 @@ pub(crate) fn label<T: Serialize>(v: &T) -> String {
     }
 }
 
+fn json_scalar(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) if s.is_empty() => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        other => Some(other.to_string()),
+    }
+}
+
 fn initiatives(cx: &Ctx, id: &str, all: bool) -> Markup {
     let section = &cx.reads.initiatives;
     let list: Vec<_> = section.data.iter().flatten().filter(|i| all || i.status.is_live()).collect();
@@ -741,10 +784,45 @@ fn initiatives(cx: &Ctx, id: &str, all: bool) -> Markup {
         @if list.is_empty() { (empty("No live initiatives.")) } @else {
             ul class="mv-list" {
                 @for i in list.iter().take(MAX_ROWS) {
+                    @let driver = String::from(i.driver.clone());
+                    @let waiting = i
+                        .waiting_on
+                        .iter()
+                        .map(|w| format!("{}: {}", w.kind, w.reference))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    @let review_by = i.review_by.as_ref().and_then(json_scalar);
+                    @let exit = i.exit.as_deref().filter(|s| !s.is_empty());
                     li class="mv-row" data-initiative=(i.id) {
-                        span class="mv-row-title" { (i.title) }
-                        span class="mv-row-meta bv-meta" { (label(&i.status)) }
+                        div class="mv-row-head" {
+                            span class="mv-row-title" { (i.title) }
+                            span class="mv-row-meta bv-meta" { (label(&i.status)) }
+                        }
                         @if !i.next_action.is_empty() { p class="mv-row-body" { "Next: " (i.next_action) } }
+                        @if let Some(summary) = i.summary.as_deref().filter(|s| !s.is_empty()) {
+                            p class="mv-init-summary mv-alt-card" { (summary) }
+                        }
+                        span class="mv-init-driver mv-alt-card bv-meta" { "Driver: " (driver) }
+                        dl class="mv-dossier mv-init-dossier mv-alt-dossier" {
+                            @if !i.intent.is_empty() {
+                                dt { "Intent" }
+                                dd { (i.intent) }
+                            }
+                            dt { "Driver" }
+                            dd { (driver) }
+                            @if !waiting.is_empty() {
+                                dt { "Waiting on" }
+                                dd { (waiting) }
+                            }
+                            @if let Some(when) = &review_by {
+                                dt { "Review by" }
+                                dd { (when) }
+                            }
+                            @if let Some(exit) = exit {
+                                dt { "Exit" }
+                                dd { (exit) }
+                            }
+                        }
                     }
                 }
             }

@@ -1033,71 +1033,6 @@ pub fn read_work(file: &Path) -> Result<(WorkItem, Vec<SourceError>), String> {
     Ok((WorkItem { slug, title, work_state, front, last_event_at, flag, finished, filed_under: None }, warnings))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frontmatter_delimiter_is_a_whole_line() {
-        let (yaml, body) = split_frontmatter("---\nid: a\nnote: ----\n---\n# T\n").unwrap();
-        assert_eq!(yaml, "id: a\nnote: ----\n");
-        assert_eq!(body, "# T\n");
-        assert!(split_frontmatter("---\nid: a\n----\n").is_err());
-    }
-
-    fn flag(text: &str) -> Option<Flag> {
-        flag_of(&parse_events(text).0)
-    }
-
-    #[test]
-    fn only_a_trailing_flag_counts() {
-        let flagged = "{\"ts\":\"1\",\"type\":\"state\"}\n{\"ts\":\"2\",\"type\":\"loop.flagged\",\"kind\":\"yours\",\"reason\":\"r\"}\n";
-        assert_eq!(flag(flagged).unwrap().kind, FlagKind::Yours);
-        let cleared = "{\"ts\":\"1\",\"type\":\"loop.flagged\",\"kind\":\"yours\"}\n{\"ts\":\"2\",\"type\":\"note\"}\n";
-        assert!(flag(cleared).is_none());
-    }
-
-    #[test]
-    fn a_torn_or_untimed_tail_does_not_hide_the_flag() {
-        let flagged = "{\"ts\":\"1\",\"type\":\"loop.flagged\",\"kind\":\"yours\"}\n";
-        for tail in ["{\"ts\":\"2\",\"type\":\"no", "{\"type\":\"note\"}", "[1,2]", "{\"ts\":3,\"type\":\"note\"}"] {
-            let text = format!("{flagged}{tail}\n");
-            assert_eq!(flag(&text).map(|f| f.kind), Some(FlagKind::Yours), "tail {tail}");
-            assert_eq!(parse_events(&text).1, 1);
-        }
-    }
-
-    #[test]
-    fn a_line_json_parse_accepts_is_an_event_here_too() {
-        // JSON.parse keeps both tails as the last event, so the earlier flag is cleared.
-        let flagged = "{\"ts\":\"1\",\"type\":\"loop.flagged\",\"kind\":\"yours\"}\n";
-        for tail in [
-            "{\"ts\":\"2\",\"type\":\"note\",\"text\":\"cut \\ud83d\"}",
-            "{\"ts\":\"2\",\"type\":\"note\",\"n\":1e400}",
-            "{\"ts\":\"2\",\"type\":\"loop.flagged\",\"kind\":\"yours\",\"type\":\"note\"}",
-        ] {
-            let text = format!("{flagged}{tail}\n");
-            assert!(flag(&text).is_none(), "tail {tail}");
-            assert_eq!(parse_events(&text), (parse_events(&text).0, 0), "tail {tail}");
-        }
-        let (events, _) = parse_events("{\"ts\":\"\\ud83d\",\"type\":\"x\"}");
-        assert_eq!(events[0]["ts"], "\u{FFFD}", "a lone surrogate in ts is still a string");
-    }
-
-    #[test]
-    fn an_unreadable_events_file_is_reported() {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = tmp.path().join("item/_work.md");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "---\nid: x\nkind: task\nstate: running\n---\n# T\n").unwrap();
-        assert!(read_work(&file).unwrap().1.is_empty(), "no events file is not an error");
-        std::fs::create_dir(file.with_file_name("_events.jsonl")).unwrap(); // exists, cannot be read as a file
-        let (item, warnings) = read_work(&file).unwrap();
-        assert_eq!(item.title, "T");
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-    }
-}
-
 /// One active rule row from `rules.yaml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleEntry {
@@ -1326,4 +1261,69 @@ fn reduce_open_papercuts(events: Vec<RawPapercutEvent>) -> Vec<PapercutRecord> {
     let mut out: Vec<PapercutRecord> = open.into_values().map(|a| a.record).collect();
     out.sort_by(|a, b| b.sessions.cmp(&a.sessions).then_with(|| b.latest_at.cmp(&a.latest_at)));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontmatter_delimiter_is_a_whole_line() {
+        let (yaml, body) = split_frontmatter("---\nid: a\nnote: ----\n---\n# T\n").unwrap();
+        assert_eq!(yaml, "id: a\nnote: ----\n");
+        assert_eq!(body, "# T\n");
+        assert!(split_frontmatter("---\nid: a\n----\n").is_err());
+    }
+
+    fn flag(text: &str) -> Option<Flag> {
+        flag_of(&parse_events(text).0)
+    }
+
+    #[test]
+    fn only_a_trailing_flag_counts() {
+        let flagged = "{\"ts\":\"1\",\"type\":\"state\"}\n{\"ts\":\"2\",\"type\":\"loop.flagged\",\"kind\":\"yours\",\"reason\":\"r\"}\n";
+        assert_eq!(flag(flagged).unwrap().kind, FlagKind::Yours);
+        let cleared = "{\"ts\":\"1\",\"type\":\"loop.flagged\",\"kind\":\"yours\"}\n{\"ts\":\"2\",\"type\":\"note\"}\n";
+        assert!(flag(cleared).is_none());
+    }
+
+    #[test]
+    fn a_torn_or_untimed_tail_does_not_hide_the_flag() {
+        let flagged = "{\"ts\":\"1\",\"type\":\"loop.flagged\",\"kind\":\"yours\"}\n";
+        for tail in ["{\"ts\":\"2\",\"type\":\"no", "{\"type\":\"note\"}", "[1,2]", "{\"ts\":3,\"type\":\"note\"}"] {
+            let text = format!("{flagged}{tail}\n");
+            assert_eq!(flag(&text).map(|f| f.kind), Some(FlagKind::Yours), "tail {tail}");
+            assert_eq!(parse_events(&text).1, 1);
+        }
+    }
+
+    #[test]
+    fn a_line_json_parse_accepts_is_an_event_here_too() {
+        // JSON.parse keeps both tails as the last event, so the earlier flag is cleared.
+        let flagged = "{\"ts\":\"1\",\"type\":\"loop.flagged\",\"kind\":\"yours\"}\n";
+        for tail in [
+            "{\"ts\":\"2\",\"type\":\"note\",\"text\":\"cut \\ud83d\"}",
+            "{\"ts\":\"2\",\"type\":\"note\",\"n\":1e400}",
+            "{\"ts\":\"2\",\"type\":\"loop.flagged\",\"kind\":\"yours\",\"type\":\"note\"}",
+        ] {
+            let text = format!("{flagged}{tail}\n");
+            assert!(flag(&text).is_none(), "tail {tail}");
+            assert_eq!(parse_events(&text), (parse_events(&text).0, 0), "tail {tail}");
+        }
+        let (events, _) = parse_events("{\"ts\":\"\\ud83d\",\"type\":\"x\"}");
+        assert_eq!(events[0]["ts"], "\u{FFFD}", "a lone surrogate in ts is still a string");
+    }
+
+    #[test]
+    fn an_unreadable_events_file_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("item/_work.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "---\nid: x\nkind: task\nstate: running\n---\n# T\n").unwrap();
+        assert!(read_work(&file).unwrap().1.is_empty(), "no events file is not an error");
+        std::fs::create_dir(file.with_file_name("_events.jsonl")).unwrap(); // exists, cannot be read as a file
+        let (item, warnings) = read_work(&file).unwrap();
+        assert_eq!(item.title, "T");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
 }

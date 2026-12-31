@@ -304,7 +304,7 @@ pub fn window_average(v: &Map<String, Value>, now: i64) -> Result<Option<f64>, F
         return Err(overflow());
     }
     let open_h = hours_between(now, opened);
-    Ok((MIN_SPAN_H..=(7 * 24) as f64).contains(&open_h).then(|| seven / open_h))
+    Ok((MIN_SPAN_H..=(7 * 24) as f64).contains(&open_h).then_some(seven / open_h))
 }
 
 /// Which accounts decide the capacity gates: readiness()'s bounds, from the balancer's state.
