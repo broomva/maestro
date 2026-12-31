@@ -45,7 +45,12 @@ git ls-files -z --cached --others --exclude-standard \
 # CI passes MUTANT_TARGET_DIR to reuse Swatinem/rust-cache third-party dependency artifacts instead
 # of compiling every dependency from scratch in each shard; local runs default to $copy/.target so
 # the checkout's own target/ is never touched. Skipping DWARF debug info speeds up test relinking.
-export CARGO_TARGET_DIR="${MUTANT_TARGET_DIR:-$copy/.target}"
+if [ -n "${MUTANT_TARGET_DIR:-}" ]; then
+  MUTANT_TARGET_DIR=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$MUTANT_TARGET_DIR")
+  export CARGO_TARGET_DIR="$MUTANT_TARGET_DIR"
+else
+  export CARGO_TARGET_DIR="$copy/.target"
+fi
 export CARGO_TERM_COLOR=never
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 git -C "$copy" init -q
@@ -131,10 +136,29 @@ module_probe_for() { # crates/<x>/src/<mod>.rs -> "<mod>::" when the crate has a
 
 run_tests() {
   if [ "$have_nextest" = 1 ]; then
-    timeout "$limit" sh -c 'cargo nextest run --locked --fail-fast --no-tests=pass --status-level fail --final-status-level fail --color never --workspace && cargo test -q --doc --workspace --locked'
+    timeout "$limit" sh -c 'cargo nextest run --locked --fail-fast --failure-output immediate --no-tests=pass --status-level fail --final-status-level fail --color never --workspace && cargo test -q --doc --workspace --locked'
   else
     timeout "$limit" cargo test -q --workspace --locked
   fi
+}
+
+cargo_baselined_crates=""
+cargo_baseline_for() { # file: when nextest ran baseline, run matching cargo test baseline before a declared crash mutant
+  local file=$1 dir info pkg has_lib rdeps rdep_docs
+  dir=${file#crates/}
+  dir="crates/${dir%%/*}"
+  case " $cargo_baselined_crates " in
+    *" $dir "*) return 0 ;;
+  esac
+  if info=$(lookup_crate "$dir"); then
+    IFS='|' read -r pkg has_lib rdeps rdep_docs <<<"$info"
+    if ! timeout "$limit" sh -c "cargo test -q --locked -p $pkg $rdeps" >log 2>&1; then
+      echo "cargo test baseline is red before crash mutant in $dir: fix the suite before reading any mutant verdict"; cat log; exit 2
+    fi
+  elif ! timeout "$limit" cargo test -q --workspace --locked >log 2>&1; then
+    echo "cargo test baseline is red before crash mutant: fix the suite before reading any mutant verdict"; cat log; exit 2
+  fi
+  cargo_baselined_crates="$cargo_baselined_crates $dir"
 }
 
 run_crate_tests() { # file, crash
@@ -153,7 +177,7 @@ run_crate_tests() { # file, crash
     timeout "$limit" bash -c '
       set -euo pipefail
       pkg=$1; has_lib=$2; rdeps=$3; rdep_docs=$4; probe=$5
-      nx() { cargo nextest run --locked --fail-fast --no-tests=pass --status-level fail --final-status-level fail --color never "$@"; }
+      nx() { cargo nextest run --locked --fail-fast --failure-output immediate --no-tests=pass --status-level fail --final-status-level fail --color never "$@"; }
       if [ -n "$probe" ]; then
         nx -p "$pkg" --lib -- "$probe"
       fi
@@ -234,7 +258,7 @@ baseline() {
         set -euo pipefail
         base_pkgs=$1; base_doc_pkgs=$2
         # shellcheck disable=SC2086
-        cargo nextest run --locked --fail-fast --no-tests=pass --status-level fail --final-status-level fail --color never $base_pkgs
+        cargo nextest run --locked --fail-fast --failure-output immediate --no-tests=pass --status-level fail --final-status-level fail --color never $base_pkgs
         if [ -n "$base_doc_pkgs" ]; then
           # shellcheck disable=SC2086
           cargo test -q --doc --locked $base_doc_pkgs
@@ -283,6 +307,9 @@ mutate() { # file, old, new[, crash]: the anchor must occur exactly once. `crash
   ((total > 0)) || baseline
   total=$((total + 1))
   git checkout -q -- . && git clean -qfdx -e log -e .target -e .crate-map || { echo "cannot reset the copy"; exit 3; }
+  if [ "$have_nextest" = 1 ] && [ -n "$crash" ]; then
+    cargo_baseline_for "$file"
+  fi
   if ! python3 - "$file" "$old" "$new" <<'PY'
 import sys, pathlib
 p = pathlib.Path(sys.argv[1]); s = p.read_text()
@@ -296,21 +323,18 @@ PY
     *) run_tests >log 2>&1 ;;
   esac
   code=$?
-  # Killed means a named test failed. A build error, a timeout, a crash or any other exit
-  # proves nothing about the guard. `cargo test -q` lists failing tests, indented, after the
-  # second `failures:` line; `cargo nextest` prints `FAIL [ ... ] <bin> <test>` and `Summary`.
+  # Killed means a named test completed and failed in libtest (`failures:` + `^test result: FAILED`).
+  # A build error, timeout, premature `process::exit`, crash or any other exit proves nothing about
+  # the guard. Both `cargo test -q` and `cargo nextest run --failure-output immediate` emit libtest's
+  # `failures:` block and `test result: FAILED` line on genuine test failures, never on premature exit.
   caught=$(awk '/^failures:$/ { n++; next } n >= 2 && /^    [^ ]/ { sub(/^ +/, ""); print; exit }' log)
-  if [ -z "$caught" ] && [ "$have_nextest" = 1 ]; then
-    caught=$(awk '/^[[:space:]]*FAIL \[/ { print $NF; exit }' log)
-  fi
   if [ "$code" = 0 ]; then
     echo "SURVIVED  $file: $old"; failed=1
   elif [[ $file == scripts/conformance/* ]] && [ "$code" = 1 ] && grep -qE '^FAILED \(failures=[0-9]+\)$' log; then
     echo "killed    $file: $old  [conformance guard test]"; killed=$((killed + 1))
   elif grep -qE '^error\[E[0-9]+\]|could not compile|failed to select a version' log; then
     echo "NO BUILD  $file: $old (a mutant that does not build proves nothing)"; failed=1
-  elif [ "$code" != 124 ] && [ -n "$caught" ] \
-    && (grep -q '^test result: FAILED' log || grep -qE '^[[:space:]]*Summary \[[^]]+\].*[1-9][0-9]* failed' log); then
+  elif [ "$code" != 124 ] && [ -n "$caught" ] && grep -q '^test result: FAILED' log; then
     echo "killed    $file: $old  [$caught]"; killed=$((killed + 1))
   # The runtime's line may follow `cargo test -q` progress dots another test thread printed first.
   elif [ "$code" != 124 ] && [ -n "$crash" ] && grep -qE "^[.i]*fatal runtime error: $crash, aborting$" log \
