@@ -189,11 +189,16 @@ if [ "$run_mutants" -eq 1 ]; then
   copy="$(mktemp -d "${TMPDIR:-/tmp}/maestro-host-mutants.XXXXXX")"
   trap 'rm -rf "$copy"' EXIT
   git ls-files -z --cached --others --exclude-standard | while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done | tar --null -T - -cf - | tar -xf - -C "$copy"
-  export CARGO_TARGET_DIR="$copy/.target" CARGO_TERM_COLOR=never
+  # Reuse cached third-party deps when CI passes MUTANT_TARGET_DIR, while keeping local target/ untouched.
+  export CARGO_TARGET_DIR="${MUTANT_TARGET_DIR:-$copy/.target}" CARGO_TERM_COLOR=never
+  export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
   git -C "$copy" init -q
   echo /.target > "$copy/.git/info/exclude"
   git -C "$copy" add -A
   git -C "$copy" -c core.hooksPath=/dev/null -c user.name=mutation -c user.email=mutation@localhost commit -qm base
+  if [ -n "${MUTANT_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ]; then
+    ( cd "$copy" && cargo clean --locked -p maestro-hosts -p maestro-core >/dev/null 2>&1 || true )
+  fi
 
   run_suite() {
     ( cd "$copy" && timeout 300 cargo test -q -p maestro-hosts --test identity -p maestro-core --locked )
