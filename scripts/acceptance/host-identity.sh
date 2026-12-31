@@ -197,7 +197,10 @@ if [ "$run_mutants" -eq 1 ]; then
   git -C "$copy" add -A
   git -C "$copy" -c core.hooksPath=/dev/null -c user.name=mutation -c user.email=mutation@localhost commit -qm base
   if [ -n "${MUTANT_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ]; then
-    ( cd "$copy" && cargo clean --locked -p maestro-hosts -p maestro-core >/dev/null 2>&1 || true )
+    if ! ( cd "$copy" && cargo clean --locked -p maestro-hosts -p maestro-core >/dev/null 2>&1 ); then
+      echo "warn: cargo clean failed on MUTANT_TARGET_DIR; falling back to isolated target" >&2
+      export CARGO_TARGET_DIR="$copy/.target"
+    fi
   fi
 
   run_suite() {
