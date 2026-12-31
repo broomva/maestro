@@ -5,10 +5,11 @@ A mutant's verdict changes only when the guarded code or the tests that kill it 
 request therefore runs:
 
 - the mutants of each crate whose `src/` or `tests/` it changes;
-- for a crate's `assets/` (compiled into that crate via include_str!/include_bytes!, such as
-  `crates/view/assets/*`), the mutants of that crate and every transitive reverse workspace
-  dependent; if the asset is a test pin (`*.sha256`, read by `crates/view/tests/page.rs`), the
-  crate's workspace dependencies and `scripts/` run too as for a modified test file;
+- for an audited runtime asset in `AUDITED_ASSETS` (currently the CSS, JS, and icon assets under
+  `crates/view/assets/` compiled into `crates/view/src/page.rs` and verified by `--selftest` not
+  to be read directly by any crate's `tests/`), the mutants of that crate and every transitive
+  reverse workspace dependent; any unlisted asset (including `bridge.js`, `bridge.js.sha256`,
+  test fixtures, new assets, or another crate's `assets/` folder) falls back to `all`;
 - also those crates' workspace dependencies and every mutant outside the crates (scripts that
   tests read, such as scripts/kernel-ready.py), when it changes an existing file in a touched
   crate's `tests/` in any way: an insertion alone (`#[ignore]`, `|| true`, an early `return`)
@@ -49,6 +50,24 @@ INERT = (
 )
 # A new test target keeps its crate alone: a file directly in tests/, not a module beside others.
 NEW_TARGET = re.compile(r"^crates/[^/]+/tests/[^/]+\.rs$")
+# Audited runtime assets compiled into their owning crate's src/ and never read directly by any
+# crate's tests/ (verified by selftest). Any unlisted asset (including bridge.js.sha256, test
+# fixtures, new asset files, or other crates' assets/) falls back to `all`.
+AUDITED_ASSETS = {
+    "crates/view": frozenset({
+        "crates/view/assets/view.css",
+        "crates/view/assets/web.css",
+        "crates/view/assets/flows.css",
+        "crates/view/assets/health.css",
+        "crates/view/assets/today.css",
+        "crates/view/assets/live.js",
+        "crates/view/assets/navigation.js",
+        "crates/view/assets/owner.js",
+        "crates/view/assets/icon-180.png",
+        "crates/view/assets/icon-192.png",
+        "crates/view/assets/icon-512.png",
+    }),
+}
 
 
 def crate_of(path, deps):
@@ -83,15 +102,11 @@ def scope_of(changed, deps):
             crates.add(crate)
             if not (status == "A" and NEW_TARGET.match(path)):
                 weakened.add(crate)
-        elif path.startswith(f"{crate}/assets/"):
+        elif path in AUDITED_ASSETS.get(crate, ()):
             crates.add(crate)
             asset_crates.add(crate)
-            # Test pins inside assets/ (such as bridge.js.sha256, read by crates/view/tests/page.rs)
-            # can weaken an existing test assertion just like editing tests/.
-            if path.endswith(".sha256"):
-                weakened.add(crate)
         else:
-            return "all"  # a manifest, a build script, flows, bridge source: read beyond the crate
+            return "all"  # a manifest, a build script, unaudited assets, flows, bridge source: fail closed
     if not crates:
         return "none"
     selected = set(crates)
@@ -190,7 +205,6 @@ def selftest():
     ok = lambda path, status="M": (path, status)  # noqa: E731
     wide = "crates/cli/ crates/core/ crates/mcp/ crates/store/ crates/view/ scripts/"
     view_rdeps = "crates/cli/ crates/mcp/ crates/view/"
-    view_pin = "crates/cli/ crates/core/ crates/mcp/ crates/store/ crates/view/ scripts/"
     cases = [
         ([ok("crates/store/src/paths.rs")], "crates/store/"),
         ([ok("crates/cli/tests/new_target.rs", "A")], "crates/cli/"),
@@ -199,15 +213,20 @@ def selftest():
         ([ok("crates/cli/tests/common/mod.rs", "A")], wide),
         ([ok("README.md"), ok("docs/x.md"), ok(".github/workflows/release.yml")], "none"),
         ([ok("crates/view/src/a.rs"), ok("AGENTS.md")], "crates/view/"),
-        # Asset paths scope to the owning crate plus its transitive reverse workspace dependents.
+        # Audited view runtime assets scope to crates/view plus transitive reverse dependents.
         ([ok("crates/view/assets/view.css")], view_rdeps),
         ([ok("crates/view/assets/web.css")], view_rdeps),
-        ([ok("crates/view/assets/new.css", "A")], view_rdeps),
-        ([ok("crates/view/assets/old.css", "D")], view_rdeps),
+        ([ok("crates/view/assets/owner.js")], view_rdeps),
+        ([ok("crates/view/assets/icon-192.png")], view_rdeps),
+        ([ok("crates/view/assets/view.css", "D")], view_rdeps),
         ([ok("crates/view/assets/view.css"), ok("crates/view/src/render.rs")], view_rdeps),
         ([ok("crates/view/assets/view.css"), ok("crates/core/src/ask.rs")], "crates/cli/ crates/core/ crates/mcp/ crates/view/"),
-        # A test pin inside assets/ also runs workspace dependencies and scripts/.
-        ([ok("crates/view/assets/bridge.js.sha256")], view_pin),
+        # Unaudited assets, test pins, new asset files, and other crates' assets fall back to all.
+        ([ok("crates/view/assets/bridge.js.sha256")], "all"),
+        ([ok("crates/view/assets/bridge.js")], "all"),
+        ([ok("crates/view/assets/expected.json")], "all"),
+        ([ok("crates/view/assets/new.css", "A")], "all"),
+        ([ok("crates/store/assets/expected.json")], "all"),
         # Negative cases: manifests, build scripts, non-asset crate subdirs, workflows, scripts, unknown paths still run all.
         ([ok("scripts/mutation-check.sh")], "all"),
         ([ok(".github/workflows/ci.yml")], "all"),
@@ -237,22 +256,43 @@ def selftest():
     asset = [ok("crates/view/assets/view.css")]
     if set(scope_of(asset, deps).split()) - set(scope_of(asset + [ok("crates/mcp/src/a.rs")], deps).split()):
         print("FAIL adding a path beside an asset removed a crate from the scope"); failed += 1
-    # Live workspace invariant: no crate outside <x> reads <x>/assets/ directly from disk.
+    # Live workspace invariant over every crate (including the owning crate's tests/):
+    # 1. Every audited asset exists and is embedded by its owning crate's src/.
+    # 2. No crate's tests/ (including the owning crate's tests/) directly reads an audited asset
+    #    from assets/, and no crate outside the owner directly reads any path under owner/assets/.
     live_deps = workspace_deps()
-    cross_asset = []
-    for crate_dir in sorted(live_deps):
-        assets_dir = REPO / crate_dir / "assets"
-        if not assets_dir.is_dir():
+    asset_errors = []
+    asset_ref_re = re.compile(r'assets/([^"\'\\\s)]+)')
+    for crate_dir, paths in sorted(AUDITED_ASSETS.items()):
+        if crate_dir not in live_deps:
+            asset_errors.append(f"audited crate {crate_dir} missing from workspace")
             continue
-        needle = f"{Path(crate_dir).name}/assets/"
+        src_text = "\n".join(p.read_text(errors="ignore") for p in (REPO / crate_dir / "src").rglob("*.rs"))
+        audited_names = set()
+        for rel in sorted(paths):
+            name = Path(rel).name
+            audited_names.add(name)
+            if not (REPO / rel).is_file():
+                asset_errors.append(f"audited asset missing on disk: {rel}")
+            if f"assets/{name}" not in src_text:
+                asset_errors.append(f"audited asset not embedded by {crate_dir}/src/: {rel}")
+        # Check every crate's tests/ (including the owning crate itself) for direct reads of audited assets.
         for other_dir in sorted(live_deps):
-            if other_dir == crate_dir:
-                continue
-            for p in (REPO / other_dir).rglob("*.rs"):
-                if needle in p.read_text(errors="ignore"):
-                    cross_asset.append(f"{p.relative_to(REPO)} references {needle}")
-    if cross_asset:
-        print(f"FAIL cross-crate direct asset reads break asset scoping: {cross_asset}"); failed += 1
+            tests_dir = REPO / other_dir / "tests"
+            if tests_dir.is_dir():
+                for p in tests_dir.rglob("*.rs"):
+                    txt = p.read_text(errors="ignore")
+                    for m in asset_ref_re.finditer(txt):
+                        if m.group(1) in audited_names:
+                            asset_errors.append(f"test file reads audited asset directly: {p.relative_to(REPO)} -> assets/{m.group(1)}")
+            if other_dir != crate_dir:
+                owner_needle = f"{Path(crate_dir).name}/assets/"
+                for p in (REPO / other_dir).rglob("*.rs"):
+                    txt = p.read_text(errors="ignore")
+                    if owner_needle in txt or any(f"assets/{name}" in txt for name in audited_names):
+                        asset_errors.append(f"cross-crate direct asset reference: {p.relative_to(REPO)}")
+    if asset_errors:
+        print(f"FAIL audited asset invariant broken: {asset_errors}"); failed += 1
     head = "set -e\nfailed=0\nmutate() { # the real one\n  local file=$1\n  echo run\n}\n"
     tail = 'echo "mutation  done"\nexit $failed\n'
     old = head + "store=crates/store/src/lib.rs\nmutate $store 'a' 'b'\nmutate crates/flow/src/x.rs 'c' 'd' 'stack overflow'\n" + tail
