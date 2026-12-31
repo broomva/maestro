@@ -123,20 +123,6 @@ pkg_has_lib() { # pkg -> prints 1 or 0
   awk -F'|' -v p="$1" '$2 == p { print $3; exit }' "$copy/.crate-map"
 }
 
-module_probe_for() { # crates/<x>/src/<mod>.rs -> "<mod>::" when the crate has a lib target
-  local file=$1 has_lib=$2 rel stem
-  [ "$has_lib" = 1 ] || return 0
-  rel=${file#crates/*/}
-  [[ $rel == src/*.rs ]] || return 0
-  stem=${rel#src/}
-  stem=${stem%.rs}
-  case $stem in
-    lib|main) return 0 ;;
-    */mod) stem=${stem%/mod} ;;
-  esac
-  printf '%s::' "${stem//\//::}"
-}
-
 run_tests() {
   if [ "$have_nextest" = 1 ]; then
     timeout "$limit" sh -c 'cargo nextest run --locked --fail-fast --failure-output immediate --no-tests=pass --status-level fail --final-status-level fail --color never --workspace && cargo test -q --doc --workspace --locked'
@@ -228,23 +214,20 @@ ensure_baseline_for() { # file, crash (must run on clean unmutated copy)
 }
 
 run_crate_tests() { # file, crash
-  local file=$1 crash=$2 dir info pkg has_lib rdep_names probe runner=cargo
+  local file=$1 crash=$2 dir info pkg has_lib rdep_names runner=cargo
   dir=${file#crates/}
   dir="crates/${dir%%/*}"
   info=$(lookup_crate "$dir") || { run_tests; return $?; }
   IFS='|' read -r pkg has_lib rdep_names <<<"$info"
-  probe=""
-  if [ -z "$crash" ]; then
-    probe=$(module_probe_for "$file" "$has_lib")
-  fi
   if [ "$have_nextest" = 1 ] && [ -z "$crash" ]; then
     runner=nextest
   fi
-  # Every stage runs a single package (`-p <one_pkg>`), matching ensure_pkg_baseline identically
-  # so feature unification and runner environment never differ between baseline and mutant runs.
+  # Every stage runs the exact same single-package command (`-p <one_pkg>`) that
+  # ensure_pkg_baseline verified unmutated, so runner, filter, test order and feature
+  # unification never differ between baseline and mutant runs.
   timeout "$limit" bash -c '
     set -euo pipefail
-    runner=$1; pkg=$2; has_lib=$3; rdep_names=$4; probe=$5; map_file=$6
+    runner=$1; pkg=$2; has_lib=$3; rdep_names=$4; map_file=$5
     nx() { cargo nextest run --locked --fail-fast --failure-output immediate --no-tests=pass --status-level fail --final-status-level fail --color never "$@"; }
     pkg_lib() { awk -F"|" -v p="$1" "\$2 == p { print \$3; exit }" "$map_file"; }
     run_pkg() {
@@ -258,18 +241,11 @@ run_crate_tests() { # file, crash
         cargo test -q --locked -p "$p"
       fi
     }
-    if [ -n "$probe" ]; then
-      if [ "$runner" = nextest ]; then
-        nx -p "$pkg" --lib -- "$probe"
-      else
-        cargo test -q -p "$pkg" --lib --locked "$probe"
-      fi
-    fi
     run_pkg "$pkg" "$has_lib"
     for r in $rdep_names; do
       run_pkg "$r" "$(pkg_lib "$r")"
     done
-  ' _ "$runner" "$pkg" "$has_lib" "$rdep_names" "$probe" "$copy/.crate-map"
+  ' _ "$runner" "$pkg" "$has_lib" "$rdep_names" "$copy/.crate-map"
 }
 
 set +e
