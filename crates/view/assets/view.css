@@ -675,7 +675,7 @@ body {
   unicode-bidi: isolate;
 }
 
-@container mv-block (max-width: 379px) {
+@container mv-block (width < 380px) {
   .mv-alt-card,
   .mv-alt-dossier {
     display: none;
@@ -697,7 +697,7 @@ body {
   }
 }
 
-@container mv-block (min-width: 680px) {
+@container mv-block (width >= 680px) {
   .mv-alt-dossier {
     display: block;
   }

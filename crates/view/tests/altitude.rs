@@ -39,8 +39,8 @@ fn css_declares_inline_size_container_and_three_altitude_tiers() {
     assert!(css.contains("container-type: inline-size;"), "must use inline-size containment");
     assert!(!css.contains("container-type: size;"), "size containment collapses vertical stack height");
     assert!(css.contains("container-name: mv-block;"), "named container missing");
-    assert!(css.contains("@container mv-block (max-width: 379px)"), "strip tier query missing");
-    assert!(css.contains("@container mv-block (min-width: 680px)"), "dossier tier query missing");
+    assert!(css.contains("@container mv-block (width < 380px)"), "strip tier query missing");
+    assert!(css.contains("@container mv-block (width >= 680px)"), "dossier tier query missing");
 }
 
 #[test]
@@ -107,8 +107,8 @@ asks:
 
     // Self-contained snapshot carries CSS container queries and zero script tags.
     let doc = page::snapshot(&rendered.html, Some("dark"));
-    assert!(doc.contains("@container mv-block (max-width: 379px)"));
-    assert!(doc.contains("@container mv-block (min-width: 680px)"));
+    assert!(doc.contains("@container mv-block (width < 380px)"));
+    assert!(doc.contains("@container mv-block (width >= 680px)"));
     assert!(!doc.contains("<script"));
 }
 
