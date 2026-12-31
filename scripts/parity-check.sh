@@ -23,8 +23,11 @@ trap 'exit 130' INT TERM
 
 if [ -n "${MAESTRO_PASEO_DIR:-}" ]; then
   plugin=$(cd "$MAESTRO_PASEO_DIR" && pwd -P)
-  [ "$(git -C "$plugin" rev-parse HEAD)" = "$rev" ] || { echo "parity    $plugin is not at $rev"; exit 1; }
-  [ -z "$(git -C "$plugin" status --porcelain)" ] \
+  plugin_head=$(git -C "$plugin" rev-parse HEAD) || { echo "parity    git rev-parse failed in $plugin"; exit 1; }
+  [ "$plugin_head" = "$rev" ] || { echo "parity    $plugin is not at $rev"; exit 1; }
+  plugin_status=$(git -C "$plugin" status --porcelain --untracked-files=all) \
+    || { echo "parity    git status failed in $plugin"; exit 1; }
+  [ -z "$plugin_status" ] \
     || { echo "parity    $plugin has uncommitted or untracked changes"; exit 1; }
   if [ ! -d "$plugin/node_modules" ]; then
     (cd "$plugin" && bun install --frozen-lockfile >"$work/install.log" 2>&1) || { cat "$work/install.log"; exit 1; }
