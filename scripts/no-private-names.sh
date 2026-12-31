@@ -39,22 +39,30 @@ TICKET = re.compile(r"([a-z]{2,5})[-_][0-9]+", re.I)
 SEEN_CAP = 250_000
 
 
-BINARY_EXTS = frozenset({
-    ".png", ".webp", ".jpg", ".jpeg", ".gif", ".ico",
-    ".ttf", ".otf", ".woff", ".woff2",
-})
-
-
 def _is_verified_binary(rel, raw):
-    if os.path.splitext(rel)[1].lower() not in BINARY_EXTS:
-        return False
-    return (
-        raw.startswith(b"\x89PNG\r\n\x1a\n")
-        or raw.startswith(b"\xff\xd8\xff")
-        or (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP")
-        or raw[:6] in (b"GIF87a", b"GIF89a")
-        or raw[:4] in (b"\x00\x00\x01\x00", b"\x00\x01\x00\x00", b"true", b"OTTO", b"wOFF", b"wOF2")
-    )
+    ext = os.path.splitext(rel)[1].lower()
+    if ext == ".png":
+        # Allow genuine PNG headers, plus JFIF/Exif JPEGs saved with a .png suffix.
+        return raw.startswith(b"\x89PNG\r\n\x1a\n") or (
+            raw.startswith(b"\xff\xd8\xff") and raw[6:10] in (b"JFIF", b"Exif")
+        )
+    if ext in (".jpg", ".jpeg"):
+        return raw.startswith(b"\xff\xd8\xff")
+    if ext == ".webp":
+        return len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+    if ext == ".gif":
+        return raw[:6] in (b"GIF87a", b"GIF89a")
+    if ext == ".ico":
+        return raw[:4] == b"\x00\x00\x01\x00"
+    if ext == ".ttf":
+        return raw[:4] in (b"\x00\x01\x00\x00", b"OTTO")
+    if ext == ".otf":
+        return raw[:4] == b"OTTO"
+    if ext == ".woff":
+        return raw[:4] == b"wOFF"
+    if ext == ".woff2":
+        return raw[:4] == b"wOF2"
+    return False
 
 
 def _scan_bucket(rels):
@@ -66,10 +74,12 @@ def _scan_bucket(rels):
     ticket = TICKET
     seen_cap = SEEN_CAP
     seen_ok = set()
+    peak_seen = 0
     hits = []
     decode_errors = []
 
     def private(line):
+        nonlocal peak_seen
         flat = non_alnum.sub(b"", line.lower().encode("utf-8"))
         L = len(flat)
         if L >= 3:
@@ -84,6 +94,8 @@ def _scan_bucket(rels):
                         if len(seen_ok) >= seen_cap:
                             seen_ok.clear()
                         seen_ok.add(sub)
+                        if len(seen_ok) > peak_seen:
+                            peak_seen = len(seen_ok)
         for m in ticket.finditer(line):
             g = m.group(1).lower()
             for k in range(2, len(g) + 1):
@@ -109,7 +121,7 @@ def _scan_bucket(rels):
         for n, line in enumerate(text.splitlines(), 1):
             if private(line):
                 hits.append((rel, n))
-    return hits, decode_errors
+    return hits, decode_errors, peak_seen
 
 
 files = [
@@ -132,10 +144,16 @@ if workers > 1 and len(files) >= 16 and "fork" in multiprocessing.get_all_start_
     ctx = multiprocessing.get_context("fork")
     with ctx.Pool(workers) as pool:
         results = pool.map(_scan_bucket, buckets)
-    hits = sorted(h for part_hits, _ in results for h in part_hits)
-    decode_errors = sorted(e for _, part_errs in results for e in part_errs)
+    hits = sorted(h for part_hits, _, _ in results for h in part_hits)
+    decode_errors = sorted(e for _, part_errs, _ in results for e in part_errs)
+    peak_seen = max((p for _, _, p in results), default=0)
 else:
-    hits, decode_errors = _scan_bucket(files)
+    hits, decode_errors, peak_seen = _scan_bucket(files)
+
+stats_file = os.environ.get("NPN_STATS_FILE")
+if stats_file:
+    with open(stats_file, "w", encoding="utf-8") as fh:
+        fh.write(f"{peak_seen}\n")
 
 for rel, lineno in hits:
     print(f"{rel}:{lineno}")
@@ -186,16 +204,18 @@ if [ "$uni_rc" -eq 0 ] && [ "$uni_found" = "unicode.md:1 " ]; then
     pass "UTF-8 suffix hashing matches a Unicode ticket prefix (ıa-42)"
 else fail "unicode ticket: expected 'unicode.md:1', got '$uni_found' (exit $uni_rc)"; fi
 
-# Verify a non-binary file with an invalid UTF-8 byte still scans valid text and fails closed.
+# Verify a non-binary file (and a mismatched .PnG starting with ASCII "true") with an invalid
+# UTF-8 byte still scans valid text and fails closed.
 git -C "$T_BAD" init -q
 printf 'see myExampleClientRepo here\n\xff\xfe\n' > "$T_BAD/bad-utf8.txt"
+printf 'true ExampleClient\n\xff' > "$T_BAD/asset.PnG"
 git -C "$T_BAD" add -A
 export NPN_EXTRA="name:1d27fdce5f127c274f224a7fd3ce96fb3bd25d2eb71cb1d346f836827cfea43e"
-bad_found="$(scan "$T_BAD" 2>/dev/null | tr '\n' ' ')"; bad_rc=$?
+bad_found="$(scan "$T_BAD" 2>/dev/null | sort | tr '\n' ' ')"; bad_rc=$?
 unset NPN_EXTRA
-if [ "$bad_rc" -ne 0 ] && [ "$bad_found" = "bad-utf8.txt:1 " ]; then
-    pass "invalid UTF-8 in a text file still scans valid text and fails closed"
-else fail "bad-utf8: expected nonzero exit and 'bad-utf8.txt:1', got '$bad_found' (exit $bad_rc)"; fi
+if [ "$bad_rc" -ne 0 ] && [ "$bad_found" = "asset.PnG:1 bad-utf8.txt:1 " ]; then
+    pass "invalid UTF-8 in text and mismatched .PnG still scans valid text and fails closed"
+else fail "bad-utf8: expected nonzero exit and 'asset.PnG:1 bad-utf8.txt:1', got '$bad_found' (exit $bad_rc)"; fi
 
 # Verify unreadable tracked files (including binary-extension broken symlinks) fail closed.
 git -C "$T_ERR" init -q
@@ -219,11 +239,13 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
 PY
 git -C "$T_LONG" add -A
 export NPN_EXTRA="name:1d27fdce5f127c274f224a7fd3ce96fb3bd25d2eb71cb1d346f836827cfea43e"
+export NPN_STATS_FILE="$T_LONG/.peak"
 long_found="$(scan "$T_LONG" | tr '\n' ' ')"; long_rc=$?
-unset NPN_EXTRA
-if [ "$long_rc" -eq 0 ] && [ "$long_found" = "long.txt:1 " ]; then
-    pass "100,000-char single line detects a planted hit near the end with bounded cache"
-else fail "long line: expected 'long.txt:1', got '$long_found' (exit $long_rc)"; fi
+unset NPN_EXTRA NPN_STATS_FILE
+peak_seen="$(cat "$T_LONG/.peak" 2>/dev/null || echo 0)"
+if [ "$long_rc" -eq 0 ] && [ "$long_found" = "long.txt:1 " ] && [ "$peak_seen" -gt 0 ] && [ "$peak_seen" -le 250000 ]; then
+    pass "100,000-char single line detects a planted hit near the end with peak cache $peak_seen <= 250000"
+else fail "long line: expected 'long.txt:1' and 0 < peak <= 250000, got '$long_found' peak=$peak_seen (exit $long_rc)"; fi
 
 echo "no-private-names: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
