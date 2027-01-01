@@ -202,6 +202,89 @@ INCLUDE_MACRO_RE = re.compile(r"\binclude_(?:str|bytes)\s*!\s*[\(\[\{]")
 INCLUDE_LITERAL_RE = re.compile(
     r'\binclude_(?:str|bytes)\s*!\s*(?:\(\s*"([^"\\]*)"\s*\)|\[\s*"([^"\\]*)"\s*\]|\{\s*"([^"\\]*)"\s*\})'
 )
+ASSETS_TOKEN_RE = re.compile(r'(?:["\']assets["\']|\bassets/)')
+
+
+def _strip_rust_comments(src):
+    """Strip Rust `//` and nested `/* ... */` comments while preserving string/raw-string literals."""
+    out = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        # Line comment
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            out.append(" ")
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        # Nested block comment
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            out.append(" ")
+            i += 2
+            depth = 1
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        # Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+        if ch in ("r", "b", "c"):
+            j = i
+            if ch in ("b", "c") and j + 1 < n and src[j + 1] == "r":
+                j += 1
+            if src[j] == "r" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+                k = j + 1
+                while k < n and src[k] == "#":
+                    k += 1
+                if k < n and src[k] == '"':
+                    hashes = k - (j + 1)
+                    end_delim = '"' + ("#" * hashes)
+                    end_idx = src.find(end_delim, k + 1)
+                    if end_idx == -1:
+                        out.append(src[i:])
+                        break
+                    out.append(src[i : end_idx + len(end_delim)])
+                    i = end_idx + len(end_delim)
+                    continue
+        # Char / byte-char literal (e.g. '"', '\"', b'"') without confusing lifetimes ('a)
+        if ch == "'" or (ch == "b" and i + 1 < n and src[i + 1] == "'" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"))):
+            q = i + 1 if ch == "b" else i
+            if q + 2 < n and src[q + 1] == "\\":
+                end_q = src.find("'", q + 3, min(n, q + 14))
+                if end_q != -1 and "\n" not in src[q : end_q + 1]:
+                    out.append(src[i : end_q + 1])
+                    i = end_q + 1
+                    continue
+            elif q + 2 < n and src[q + 1] != "'" and src[q + 1] != "\n" and src[q + 2] == "'":
+                out.append(src[i : q + 3])
+                i = q + 3
+                continue
+        # Normal / byte / c string literal
+        if ch == '"' or (ch in ("b", "c") and i + 1 < n and src[i + 1] == '"' and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"))):
+            start = i
+            if ch != '"':
+                i += 1
+            i += 1
+            while i < n:
+                if src[i] == "\\":
+                    i += 2
+                    continue
+                if src[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            out.append(src[start:i])
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _literal_include_path(match):
@@ -213,14 +296,14 @@ def _literal_include_path(match):
 def audit_audited_assets(repo, live_deps):
     """Return a list of invariant violations for AUDITED_ASSETS in `repo`.
 
-    Fails closed when any crate uses a non-literal or escaped include_str!/include_bytes! (in
-    any Rust macro delimiter `()`, `[]`, `{}`), when an audited asset is missing or not embedded
-    by its owning crate's src/, or when any test file (including the owning crate's tests/) or
-    any other crate directly reads an audited asset.
+    Fails closed when any crate uses a non-literal, escaped, or comment-separated unresolvable
+    include_str!/include_bytes! (in any Rust macro delimiter `()`, `[]`, `{}`), when an audited
+    asset is missing or not embedded by its owning crate's src/, or when any test file
+    (including the owning crate's tests/) or any other crate directly reads or joins an audited
+    asset path.
     """
     errors = []
     repo = Path(repo).resolve()
-    asset_ref_re = re.compile(r'assets/([^"\'\\\s)]+)')
     audited_resolved = {}
     for crate_dir, paths in sorted(AUDITED_ASSETS.items()):
         if crate_dir not in live_deps:
@@ -230,7 +313,7 @@ def audit_audited_assets(repo, live_deps):
         src_dir = repo / crate_dir / "src"
         if src_dir.is_dir():
             for p in src_dir.rglob("*.rs"):
-                txt = p.read_text(errors="ignore")
+                txt = _strip_rust_comments(p.read_text(errors="ignore"))
                 for m in INCLUDE_LITERAL_RE.finditer(txt):
                     embedded.add((p.parent / _literal_include_path(m)).resolve())
         for rel in sorted(paths):
@@ -240,7 +323,10 @@ def audit_audited_assets(repo, live_deps):
                 errors.append(f"audited asset missing on disk: {rel}")
             if abs_path not in embedded:
                 errors.append(f"audited asset not embedded by {crate_dir}/src/: {rel}")
-    audited_names = {Path(rel).name for _, rel in audited_resolved.values()}
+    audited_names = sorted({Path(rel).name for _, rel in audited_resolved.values()})
+    bare_asset_str_re = re.compile(
+        r'"([^"\n]*?(?:' + "|".join(re.escape(name) for name in audited_names) + r'))"'
+    ) if audited_names else None
     for crate_dir in sorted(live_deps):
         crate_root = repo / crate_dir
         if not crate_root.is_dir():
@@ -248,7 +334,9 @@ def audit_audited_assets(repo, live_deps):
         for p in crate_root.rglob("*.rs"):
             rel_p = p.relative_to(repo)
             in_tests = len(rel_p.parts) >= 3 and rel_p.parts[2] == "tests"
-            txt = p.read_text(errors="ignore")
+            is_owner_src = crate_dir in AUDITED_ASSETS and not in_tests
+            txt = _strip_rust_comments(p.read_text(errors="ignore"))
+            verified_safe_spans = []
             for m in INCLUDE_MACRO_RE.finditer(txt):
                 lit = INCLUDE_LITERAL_RE.match(txt, m.start())
                 if not lit:
@@ -259,15 +347,24 @@ def audit_audited_assets(repo, live_deps):
                     owner_dir, asset_rel = audited_resolved[target]
                     if in_tests or crate_dir != owner_dir:
                         errors.append(f"direct include of audited asset {asset_rel} in {rel_p}")
-            if in_tests:
-                for m in asset_ref_re.finditer(txt):
-                    if m.group(1) in audited_names:
-                        errors.append(f"test file reads audited asset directly: {rel_p} -> assets/{m.group(1)}")
-            for owner_dir in sorted(AUDITED_ASSETS):
-                if crate_dir != owner_dir:
-                    owner_needle = f"{Path(owner_dir).name}/assets/"
-                    if owner_needle in txt or any(f"assets/{name}" in txt for name in audited_names):
-                        errors.append(f"cross-crate direct asset reference: {rel_p}")
+                else:
+                    verified_safe_spans.append((lit.start(), lit.end()))
+            if not is_owner_src:
+                # Mask only verified non-audited include_str!/include_bytes! literal spans
+                # (e.g. `include_str!("../assets/bridge.js.sha256")`), then fail closed on any
+                # remaining `"assets"` / `assets/` token or bare audited asset filename literal.
+                masked = txt
+                for s, e in reversed(verified_safe_spans):
+                    masked = masked[:s] + " " + masked[e:]
+                if ASSETS_TOKEN_RE.search(masked):
+                    errors.append(f"direct assets path reference outside owner src: {rel_p}")
+                if bare_asset_str_re is not None:
+                    for m in bare_asset_str_re.finditer(masked):
+                        lit_val = m.group(1)
+                        # Allow URL routes (`/icon-192.png`) and HTML attributes (`src="/owner.js"`).
+                        if lit_val.startswith("/") or '="/' in lit_val or "='/" in lit_val:
+                            continue
+                        errors.append(f"direct audited asset filename literal outside owner src: {rel_p} -> {lit_val!r}")
     return errors
 
 
@@ -342,6 +439,10 @@ def selftest():
         ("crates/view/tests/probe.rs", 'const _: &str = include_str![concat!("../assets/", "view.css")];', "owning-crate bracket concat! probe"),
         ("crates/core/tests/probe.rs", 'const _: &[u8] = include_bytes!{concat!("../../view/", "assets/", "view.css")};', "cross-crate brace concat! probe"),
         ("crates/view/tests/probe.rs", 'const _: &str = include_str!("../ass\\x65ts/view.css");', "owning-crate escaped literal probe"),
+        ("crates/view/tests/probe.rs", 'const _: &str = include_str! /* fixture */ (concat!("../assets/", "view.css"));', "comment-separated concat! probe"),
+        ("crates/view/tests/probe.rs", 'const _: &str = include_str /* a */ ! /* b */ ("../assets/view.css");', "comment-separated literal probe"),
+        ("crates/view/tests/probe.rs", 'fn t() { let _ = std::fs::read_to_string(std::path::Path::new("assets").join("view.css")); }', "joined assets/view.css path probe"),
+        ("crates/view/tests/probe.rs", 'fn t(d: &std::path::Path) { let _ = std::fs::read_to_string(d.join("view.css")); }', "bare audited asset join probe"),
         ("crates/view/tests/probe.rs", 'const _: &str = include_str!("../assets/view.css");', "owning-crate literal probe"),
     ]
     for probe_rel, probe_src, label in probe_checks:
