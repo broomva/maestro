@@ -202,7 +202,111 @@ INCLUDE_MACRO_RE = re.compile(r"\binclude_(?:str|bytes)\s*!\s*[\(\[\{]")
 INCLUDE_LITERAL_RE = re.compile(
     r'\binclude_(?:str|bytes)\s*!\s*(?:\(\s*"([^"\\]*)"\s*\)|\[\s*"([^"\\]*)"\s*\]|\{\s*"([^"\\]*)"\s*\})'
 )
-ASSETS_TOKEN_RE = re.compile(r'(?:["\']assets["\']|\bassets/)')
+ASSETS_COMPONENT_RE = re.compile(r"(?:^|[/\\])assets(?:[/\\]|$)")
+
+
+def _decode_rust_string(body):
+    """Decode Rust normal/byte/c string escapes to their runtime text value."""
+    simple = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "0": "\0", "'": "'", '"': '"'}
+    out = []
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        nxt = body[i + 1]
+        if nxt in simple:
+            out.append(simple[nxt])
+            i += 2
+        elif nxt == "\n" or (nxt == "\r" and i + 2 < n and body[i + 2] == "\n"):
+            # Rust string line continuation: `\` + newline + following horizontal/vertical whitespace.
+            i += 3 if nxt == "\r" else 2
+            while i < n and body[i] in (" ", "\t", "\n", "\r"):
+                i += 1
+        elif nxt == "x" and i + 3 < n:
+            hex_part = body[i + 2 : i + 4]
+            try:
+                out.append(chr(int(hex_part, 16)))
+                i += 4
+            except ValueError:
+                out.append(body[i : i + 2])
+                i += 2
+        elif nxt == "u" and i + 2 < n and body[i + 2] == "{":
+            end = body.find("}", i + 3)
+            if end != -1:
+                hex_part = body[i + 3 : end].replace("_", "")
+                try:
+                    out.append(chr(int(hex_part, 16)))
+                    i = end + 1
+                    continue
+                except ValueError:
+                    pass
+            out.append(body[i : i + 2])
+            i += 2
+        else:
+            out.append(body[i : i + 2])
+            i += 2
+    return "".join(out)
+
+
+def _iter_rust_string_values(src):
+    """Yield decoded string values for every Rust string/raw/byte/c-string literal in comment-stripped `src`."""
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        # Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+        if ch in ("r", "b", "c"):
+            j = i
+            if ch in ("b", "c") and j + 1 < n and src[j + 1] == "r":
+                j += 1
+            if src[j] == "r" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+                k = j + 1
+                while k < n and src[k] == "#":
+                    k += 1
+                if k < n and src[k] == '"':
+                    hashes = k - (j + 1)
+                    end_delim = '"' + ("#" * hashes)
+                    end_idx = src.find(end_delim, k + 1)
+                    if end_idx == -1:
+                        yield src[k + 1 :]
+                        return
+                    yield src[k + 1 : end_idx]
+                    i = end_idx + len(end_delim)
+                    continue
+        # Char / byte-char literal
+        if ch == "'" or (ch == "b" and i + 1 < n and src[i + 1] == "'" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"))):
+            q = i + 1 if ch == "b" else i
+            if q + 2 < n and src[q + 1] == "\\":
+                end_q = src.find("'", q + 3, min(n, q + 14))
+                if end_q != -1 and "\n" not in src[q : end_q + 1]:
+                    i = end_q + 1
+                    continue
+            elif q + 2 < n and src[q + 1] != "'" and src[q + 1] != "\n" and src[q + 2] == "'":
+                i = q + 3
+                continue
+        # Normal / byte / c string literal
+        if ch == '"' or (ch in ("b", "c") and i + 1 < n and src[i + 1] == '"' and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_"))):
+            if ch != '"':
+                i += 1
+            start = i + 1
+            i = start
+            while i < n:
+                if src[i] == "\\":
+                    i += 2
+                    continue
+                if src[i] == '"':
+                    yield _decode_rust_string(src[start:i])
+                    i += 1
+                    break
+                i += 1
+            else:
+                yield _decode_rust_string(src[start:])
+            continue
+        i += 1
 
 
 def _strip_rust_comments(src):
@@ -324,9 +428,11 @@ def audit_audited_assets(repo, live_deps):
             if abs_path not in embedded:
                 errors.append(f"audited asset not embedded by {crate_dir}/src/: {rel}")
     audited_names = sorted({Path(rel).name for _, rel in audited_resolved.values()})
-    bare_asset_str_re = re.compile(
-        r'"([^"\n]*?(?:' + "|".join(re.escape(name) for name in audited_names) + r'))"'
-    ) if audited_names else None
+    audited_name_path_re = (
+        re.compile(r"(?:^|[/\\])(?:" + "|".join(re.escape(name) for name in audited_names) + r")$")
+        if audited_names
+        else None
+    )
     for crate_dir in sorted(live_deps):
         crate_root = repo / crate_dir
         if not crate_root.is_dir():
@@ -351,18 +457,19 @@ def audit_audited_assets(repo, live_deps):
                     verified_safe_spans.append((lit.start(), lit.end()))
             if not is_owner_src:
                 # Mask only verified non-audited include_str!/include_bytes! literal spans
-                # (e.g. `include_str!("../assets/bridge.js.sha256")`), then fail closed on any
-                # remaining `"assets"` / `assets/` token or bare audited asset filename literal.
+                # (e.g. `include_str!("../assets/bridge.js.sha256")`), then decode every remaining
+                # Rust string literal and fail closed on any `assets` path component (including
+                # terminal `../view/assets`) or bare/relative audited asset filename path.
                 masked = txt
                 for s, e in reversed(verified_safe_spans):
                     masked = masked[:s] + " " + masked[e:]
-                if ASSETS_TOKEN_RE.search(masked):
-                    errors.append(f"direct assets path reference outside owner src: {rel_p}")
-                if bare_asset_str_re is not None:
-                    for m in bare_asset_str_re.finditer(masked):
-                        lit_val = m.group(1)
-                        # Allow URL routes (`/icon-192.png`) and HTML attributes (`src="/owner.js"`).
-                        if lit_val.startswith("/") or '="/' in lit_val or "='/" in lit_val:
+                for lit_val in _iter_rust_string_values(masked):
+                    if ASSETS_COMPONENT_RE.search(lit_val):
+                        errors.append(f"direct assets path reference outside owner src: {rel_p} -> {lit_val!r}")
+                        continue
+                    if audited_name_path_re is not None and audited_name_path_re.search(lit_val):
+                        # Allow HTTP route literals like `"/icon-192.png"` (no parent dir, leading `/`).
+                        if lit_val.startswith("/") and lit_val.count("/") == 1:
                             continue
                         errors.append(f"direct audited asset filename literal outside owner src: {rel_p} -> {lit_val!r}")
     return errors
@@ -442,6 +549,10 @@ def selftest():
         ("crates/view/tests/probe.rs", 'const _: &str = include_str! /* fixture */ (concat!("../assets/", "view.css"));', "comment-separated concat! probe"),
         ("crates/view/tests/probe.rs", 'const _: &str = include_str /* a */ ! /* b */ ("../assets/view.css");', "comment-separated literal probe"),
         ("crates/view/tests/probe.rs", 'fn t() { let _ = std::fs::read_to_string(std::path::Path::new("assets").join("view.css")); }', "joined assets/view.css path probe"),
+        ("crates/core/tests/probe.rs", 'fn t() { let _ = std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../view/assets")); }', "cross-crate terminal ../view/assets dir probe"),
+        ("crates/core/tests/probe.rs", 'fn t() { let _ = std::fs::read_to_string("../view/ass\\x65ts/vi\\x65w.css"); }', "cross-crate hex-escaped runtime read probe"),
+        ("crates/core/tests/probe.rs", 'fn t() { let _ = std::fs::read_to_string("vi\\u{65}w.css"); }', "cross-crate unicode-escaped asset name probe"),
+        ("crates/core/tests/probe.rs", 'fn t() { let _ = std::fs::read_dir(r#"../view/assets"#); }', "cross-crate raw-string assets dir probe"),
         ("crates/view/tests/probe.rs", 'fn t(d: &std::path::Path) { let _ = std::fs::read_to_string(d.join("view.css")); }', "bare audited asset join probe"),
         ("crates/view/tests/probe.rs", 'const _: &str = include_str!("../assets/view.css");', "owning-crate literal probe"),
     ]
