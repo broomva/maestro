@@ -1101,38 +1101,74 @@ fn branch_answer_fixture(case: &str, branch: &str) -> (Fx, InstanceId) {
     (f, fi)
 }
 
-#[test]
-fn remote_branch_answer_needs_a_proof_for_its_row_and_owner() {
-    for case in ["valid", "unsigned", "forged", "option", "note", "party", "unenrolled"] {
-        let (mut f, fi) = branch_answer_fixture(case, "maestro/ledger");
-        let pinned = f.events(&fi).into_iter().find(|e| e["kind"] == "AskPinned").unwrap();
-        let body = &pinned["body"];
-        let before = f.events(&fi);
-        let observer = crate::kernel::asks::observe_answer(
-            &f.paths,
-            "ledger.yaml",
-            body["ask_id"].as_str().unwrap(),
-            body["body_hash"].as_str().unwrap(),
+fn assert_branch_answer_case(case: &str) {
+    let (mut f, fi) = branch_answer_fixture(case, "maestro/ledger");
+    let pinned = f.events(&fi).into_iter().find(|e| e["kind"] == "AskPinned").unwrap();
+    let body = &pinned["body"];
+    let before = f.events(&fi);
+    let observer = crate::kernel::asks::observe_answer(
+        &f.paths,
+        "ledger.yaml",
+        body["ask_id"].as_str().unwrap(),
+        body["body_hash"].as_str().unwrap(),
+    );
+    assert_eq!(f.events(&fi), before, "observing must not consume an answer or append a receipt");
+    if case == "valid" {
+        assert!(observer.unwrap().is_some());
+        assert_eq!(
+            crate::kernel::asks::observe_answer(&f.paths, "ledger.yaml", body["ask_id"].as_str().unwrap(), "stale")
+                .unwrap_err()
+                .code(),
+            "answer_mismatch"
         );
-        assert_eq!(f.events(&fi), before, "observing must not consume an answer or append a receipt");
-        if case == "valid" {
-            assert!(observer.unwrap().is_some());
-            assert_eq!(
-                crate::kernel::asks::observe_answer(&f.paths, "ledger.yaml", body["ask_id"].as_str().unwrap(), "stale")
-                    .unwrap_err()
-                    .code(),
-                "answer_mismatch"
-            );
-        } else {
-            assert_eq!(observer.unwrap_err().code(), "answer_unproven", "{case}");
-        }
-        let result = f.ask(&fi, None);
-        if case == "valid" {
-            assert!(matches!(result, Ok(Asked::Answered { .. })), "{case}: {result:?}");
-        } else {
-            assert_eq!(result.unwrap_err().code(), "answer_unproven", "{case}");
-        }
+    } else {
+        assert_eq!(observer.unwrap_err().code(), "answer_unproven", "{case}");
     }
+    let result = f.ask(&fi, None);
+    if case == "valid" {
+        assert!(matches!(result, Ok(Asked::Answered { .. })), "{case}: {result:?}");
+    } else {
+        assert_eq!(result.unwrap_err().code(), "answer_unproven", "{case}");
+    }
+}
+
+#[test]
+fn remote_branch_answer_valid_proof_resumes_the_flow() {
+    assert_branch_answer_case("valid");
+}
+
+#[test]
+fn remote_branch_answer_rejects_unsigned() {
+    assert_branch_answer_case("unsigned");
+}
+
+#[test]
+fn remote_branch_answer_rejects_forged() {
+    assert_branch_answer_case("forged");
+}
+
+#[test]
+fn remote_branch_answer_rejects_wrong_option() {
+    assert_branch_answer_case("option");
+}
+
+#[test]
+fn remote_branch_answer_rejects_wrong_note() {
+    assert_branch_answer_case("note");
+}
+
+#[test]
+fn remote_branch_answer_rejects_wrong_party() {
+    assert_branch_answer_case("party");
+}
+
+#[test]
+fn remote_branch_answer_rejects_unenrolled() {
+    assert_branch_answer_case("unenrolled");
+}
+
+#[test]
+fn remote_answers_branch_valid_proof_resumes_the_flow() {
     let (mut f, fi) = branch_answer_fixture("valid", "maestro/answers");
     assert!(matches!(f.ask(&fi, None), Ok(Asked::Answered { .. })));
 }
